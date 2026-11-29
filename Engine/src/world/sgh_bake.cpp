@@ -1,38 +1,21 @@
-#include <world/spatial_hierarchy.hpp>
+#include <world/sgh_bake.hpp>
+#include "sgh_internal.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <format>
-#include <intrin.h>
 #include <limits>
 #include <numeric>
 #include <thread>
 #include <vector>
 
-static_assert(std::endian::native == std::endian::little);
-
 namespace sgh
 {
-	static_assert(GROUP_MAX >= 1 && GROUP_MAX <= 65535);
-	static_assert(NODE_WIDTH == 8);
-
 	namespace
 	{
-		void defaultAssertHandler(const char* expr, const char* file, int line)
-		{
-			std::fprintf(stderr, "[sgh] invariant failed: %s (%s:%d)\n", expr, file, line);
-			std::abort();
-		}
-
-		AssertHandler g_assertHandler = &defaultAssertHandler;
-
-#define SGH_VERIFY(cond) do { if (!(cond)) { g_assertHandler(#cond, __FILE__, __LINE__); } } while (0)
-
 		constexpr uint32_t PAR_CHUNK = 64;
 
 		template <typename Fn>
@@ -104,6 +87,7 @@ namespace sgh
 
 		constexpr uint32_t WORLD_EXTENT_LOG2 = 30;
 		constexpr uint32_t MERGE_K_MAX = 3;
+
 		static_assert(MERGE_K_MAX <= (std::numeric_limits<uint64_t>::max)() / (3ull << (2 * WORLD_EXTENT_LOG2)));
 		static_assert(5ull <= (std::numeric_limits<uint64_t>::max)() / (3ull << (2 * WORLD_EXTENT_LOG2)));
 		static_assert(WORLD_EXTENT_LOG2 + MAX_PROMOTE_LEVELS + 1 < 62);
@@ -258,32 +242,6 @@ namespace sgh
 			return roundUp(std::ldexp(static_cast<double>(q), -static_cast<int>(quantShift)));
 		}
 
-		uint64_t fnv1a64(const uint8_t* data, size_t size, uint64_t seed = 0xcbf29ce484222325ull)
-		{
-			uint64_t h = seed;
-			for (size_t i = 0; i < size; ++i)
-			{
-				h ^= static_cast<uint64_t>(data[i]);
-				h *= 0x100000001b3ull;
-			}
-			return h;
-		}
-
-		uint32_t crc32(const uint8_t* data, size_t size)
-		{
-			uint32_t crc = 0xFFFFFFFFu;
-			for (size_t i = 0; i < size; ++i)
-			{
-				crc ^= static_cast<uint32_t>(data[i]);
-				for (int b = 0; b < 8; ++b)
-				{
-					const uint32_t mask = 0u - (crc & 1u);
-					crc = (crc >> 1) ^ (0xEDB88320u & mask);
-				}
-			}
-			return crc ^ 0xFFFFFFFFu;
-		}
-
 		struct ByteWriter
 		{
 			std::vector<uint8_t> bytes;
@@ -305,32 +263,6 @@ namespace sgh
 			}
 		};
 
-		bool isNodeRef(uint32_t ref)
-		{
-			return (ref & (CHILD_LEAF_BIT | CHILD_INST_BIT)) == 0;
-		}
-
-		bool isValidChildRef(uint32_t ref, uint32_t parent, uint32_t nodeCount, uint32_t groupCount, uint32_t instanceCount)
-		{
-			if ((ref & CHILD_LEAF_BIT) != 0)
-			{
-				return (ref & ~CHILD_LEAF_BIT) < groupCount;
-			}
-			if ((ref & CHILD_INST_BIT) != 0)
-			{
-				return (ref & ~CHILD_INST_BIT) < instanceCount;
-			}
-			return ref > parent && ref < nodeCount;
-		}
-
-		FloatBox laneBox(const Node& node, uint32_t lane)
-		{
-			return FloatBox{
-				{ node.minX[lane], node.minY[lane], node.minZ[lane] },
-				{ node.maxX[lane], node.maxY[lane], node.maxZ[lane] }
-			};
-		}
-
 		void setLaneBox(Node& node, uint32_t lane, const FloatBox& box)
 		{
 			node.minX[lane] = box.mn[0];
@@ -339,37 +271,6 @@ namespace sgh
 			node.maxX[lane] = box.mx[0];
 			node.maxY[lane] = box.mx[1];
 			node.maxZ[lane] = box.mx[2];
-		}
-
-		FloatBox emptyLaneBox()
-		{
-			constexpr float INF = std::numeric_limits<float>::infinity();
-			return FloatBox{ { INF, INF, INF }, { -INF, -INF, -INF } };
-		}
-
-		bool isEmptyLaneBox(const FloatBox& box)
-		{
-			constexpr float INF = std::numeric_limits<float>::infinity();
-			for (int a = 0; a < 3; ++a)
-			{
-				if (box.mn[a] != INF || box.mx[a] != -INF)
-				{
-					return false;
-				}
-			}
-			return true;
-		}
-
-		bool isFiniteOrderedBox(const FloatBox& box)
-		{
-			for (int a = 0; a < 3; ++a)
-			{
-				if (!std::isfinite(box.mn[a]) || !std::isfinite(box.mx[a]) || box.mn[a] > box.mx[a])
-				{
-					return false;
-				}
-			}
-			return true;
 		}
 
 		bool containsFloatBox(const FloatBox& outer, const FloatBox& inner)
@@ -382,11 +283,6 @@ namespace sgh
 				}
 			}
 			return true;
-		}
-
-		uint32_t sectionAlignment(SectionId id)
-		{
-			return id == SectionId::Nodes ? 64u : 16u;
 		}
 
 		struct InstRec
@@ -409,17 +305,6 @@ namespace sgh
 				box.mx[a] = roundUp(rec.srcMax[a]);
 			}
 			return box;
-		}
-
-		FloatBox unionFloatBox(const FloatBox& a, const FloatBox& b)
-		{
-			FloatBox r;
-			for (int i = 0; i < 3; ++i)
-			{
-				r.mn[i] = (std::min)(a.mn[i], b.mn[i]);
-				r.mx[i] = (std::max)(a.mx[i], b.mx[i]);
-			}
-			return r;
 		}
 
 		bool containsSource(const FloatBox& outer, const InstRec& rec)
@@ -446,7 +331,6 @@ namespace sgh
 		{
 			uint32_t level = 0;
 			IAabb box{};
-			int64_t cell[3] = {};
 			std::vector<uint32_t> members;
 		};
 
@@ -461,7 +345,6 @@ namespace sgh
 		{
 			uint32_t inst = 0;
 			uint32_t level = 0;
-			int64_t cell[3] = {};
 		};
 
 		struct BuildCtx
@@ -487,14 +370,18 @@ namespace sgh
 			std::vector<FloatBox> instFloat;
 			std::vector<FloatBox> groupFloat;
 			std::vector<FloatBox> nodeFloat;
+			uint32_t maxDepth = 0;
+			BuildStats stats;
 			std::string error;
 		};
 
-		MortonKey mortonKey(const BuildCtx& ctx, uint32_t level, const IAabb& b)
+		uint32_t keyShiftFor(uint32_t expL)
 		{
-			SGH_VERIFY(level < ctx.levelExp.size());
-			const uint32_t expL = ctx.levelExp[level < ctx.levelExp.size() ? level : 0];
-			const uint32_t shift = expL >= 2 ? expL - 2 : 0u;
+			return expL >= 2 ? expL - 2 : 0u;
+		}
+
+		MortonKey centerKey(const BuildCtx& ctx, uint32_t shift, const IAabb& b)
+		{
 			uint64_t q[3] = {};
 			for (int a = 0; a < 3; ++a)
 			{
@@ -509,29 +396,11 @@ namespace sgh
 			return interleave96(qx, qy, qz);
 		}
 
-		uint64_t mortonOfDoubled(const BuildCtx& ctx, uint32_t exp, const int64_t cell[3], const int64_t d2[3])
+		MortonKey mortonKey(const BuildCtx& ctx, uint32_t level, const IAabb& b)
 		{
-			uint64_t s[3] = {};
-			for (int a = 0; a < 3; ++a)
-			{
-				const int64_t c = static_cast<int64_t>(1) << exp;
-				const int64_t dom2 = 2 * (ctx.origin[a] + (cell[a] << exp)) - c;
-				const int64_t rel = d2[a] - dom2;
-				SGH_VERIFY(rel >= 0 && rel <= (static_cast<int64_t>(1) << (exp + 2)));
-				const uint32_t drop = (exp + 3 > 21) ? exp + 3 - 21 : 0;
-				s[a] = static_cast<uint64_t>(rel >> drop);
-			}
-			return morton3(s[0], s[1], s[2]);
-		}
-
-		uint64_t localKey(const BuildCtx& ctx, uint32_t exp, const int64_t cell[3], const IAabb& b)
-		{
-			const int64_t d2[3] = {
-				static_cast<int64_t>(b.mn[0]) + b.mx[0],
-				static_cast<int64_t>(b.mn[1]) + b.mx[1],
-				static_cast<int64_t>(b.mn[2]) + b.mx[2]
-			};
-			return mortonOfDoubled(ctx, exp, cell, d2);
+			SGH_VERIFY(level < ctx.levelExp.size());
+			const uint32_t expL = ctx.levelExp[level < ctx.levelExp.size() ? level : 0];
+			return centerKey(ctx, keyShiftFor(expL), b);
 		}
 
 		bool quantizeInstance(const InstanceIn& in, uint32_t quantShift, InstRec& rec)
@@ -694,26 +563,13 @@ namespace sgh
 			}
 		}
 
-		void finalizeGroup(BuildCtx& ctx, uint32_t level, const IAabb& box,
-			const int64_t cell[3], const std::vector<uint32_t>& mem)
+		void finalizeGroup(BuildCtx& ctx, uint32_t level, const IAabb& box, const std::vector<uint32_t>& mem)
 		{
 			FinalGroup fg;
 			fg.level = level;
 			fg.box = box;
-			for (int a = 0; a < 3; ++a)
-			{
-				fg.cell[a] = cell[a];
-			}
 			fg.members = mem;
 			ctx.groups.push_back(std::move(fg));
-		}
-
-		void centerCell(const BuildCtx& ctx, const IAabb& b, uint32_t exp, int64_t out[3])
-		{
-			for (int a = 0; a < 3; ++a)
-			{
-				out[a] = (((static_cast<int64_t>(b.mn[a]) + b.mx[a]) >> 1) - ctx.origin[a]) >> exp;
-			}
 		}
 
 		struct MergeItem
@@ -862,11 +718,6 @@ namespace sgh
 		};
 
 		constexpr uint32_t NO_BLOCK = (std::numeric_limits<uint32_t>::max)();
-
-		uint32_t keyShiftFor(uint32_t expL)
-		{
-			return expL >= 2 ? expL - 2 : 0u;
-		}
 
 		constexpr uint32_t BLOCK_EDGE_SHIFT = 1;
 
@@ -1085,7 +936,8 @@ namespace sgh
 			return true;
 		}
 
-		BestCand makeCandidate(const std::vector<MergeItem>& pool, uint32_t p, uint32_t j, uint64_t cost)
+		template <typename Item>
+		BestCand makeCandidate(const std::vector<Item>& pool, uint32_t p, uint32_t j, uint64_t cost)
 		{
 			BestCand c;
 			c.valid = true;
@@ -1339,7 +1191,6 @@ namespace sgh
 		{
 			const uint32_t n = static_cast<uint32_t>(pool.size());
 			SGH_VERIFY(best.size() == n && dead.size() == n);
-			const uint32_t cexp = ctx.levelExp[L] + 1;
 			uint32_t merges = 0;
 			uint32_t finalized = 0;
 
@@ -1389,9 +1240,7 @@ namespace sgh
 
 				if (merged.size() == GROUP_MAX)
 				{
-					int64_t cell[3] = {};
-					centerCell(ctx, u, cexp, cell);
-					finalizeGroup(ctx, L, u, cell, merged);
+					finalizeGroup(ctx, L, u, merged);
 					dead[i] = 1;
 					finalized += 1;
 				}
@@ -1532,7 +1381,6 @@ namespace sgh
 		void mergeLevel(BuildCtx& ctx, uint32_t L, std::vector<std::vector<MergeItem>>& pools, GroupTable& gt)
 		{
 			const uint32_t expL = ctx.levelExp[L];
-			const uint32_t cexp = expL + 1;
 			const int64_t sL = static_cast<int64_t>(1) << expL;
 			const uint32_t topLevel = static_cast<uint32_t>(ctx.levelExp.size()) - 1;
 			std::vector<MergeItem>& pool = pools[L];
@@ -1560,7 +1408,26 @@ namespace sgh
 				seenId[it.id] = 1;
 			}
 
+			for (const MergeItem& it : pool)
+			{
+				if (it.count >= 2)
+				{
+					stats.poolGroups += 1;
+				}
+				else if (it.count == 1)
+				{
+					stats.poolSingles += 1;
+				}
+			}
+			SGH_VERIFY(stats.poolGroups + stats.poolSingles == pool.size());
+
 			runRounds<Policy>(ctx, L, pool, gt);
+
+			if (!stats.roundStats.empty())
+			{
+				SGH_VERIFY(stats.roundStats.front().mergedPool == stats.poolGroups
+					&& stats.roundStats.front().unmergedPool == stats.poolSingles);
+			}
 
 			for (MergeItem& it : pool)
 			{
@@ -1595,22 +1462,13 @@ namespace sgh
 				if (it.count >= 2)
 				{
 					gt.release(it.ref);
-				}
-				int64_t cell[3] = {};
-				centerCell(ctx, it.box, cexp, cell);
-				if (it.count >= 2)
-				{
-					finalizeGroup(ctx, L, it.box, cell, mem);
+					finalizeGroup(ctx, L, it.box, mem);
 				}
 				else
 				{
 					ClosedLeaf leaf;
 					leaf.inst = mem[0];
 					leaf.level = L;
-					for (int a = 0; a < 3; ++a)
-					{
-						leaf.cell[a] = cell[a];
-					}
 					ctx.leaves.push_back(leaf);
 				}
 			}
@@ -1710,46 +1568,39 @@ namespace sgh
 				SGH_VERIFY((ls.groupCount == 0) == (ls.groupAreaSum == 0.0));
 			}
 		}
-		void buildBvh(BuildCtx& ctx)
-		{
+
+		void buildNodePass(BuildCtx& ctx)
 		}
+
 		void renumberDfs(BuildCtx& ctx)
 		{
 		}
+
 		void assertInvariants(const BuildCtx& ctx)
 		{
 		}
+		}
+
 		void polishBounds(BuildCtx& ctx)
 		{
 		}
+
 		void buildWideNodes(BuildCtx& ctx)
 		{
 		}
-	void setAssertHandler(AssertHandler handler)
-	{
-		g_assertHandler = (handler != nullptr) ? handler : &defaultAssertHandler;
+
+		void assertWideNodes(const BuildCtx& ctx)
+		{
+		}
+
+		void measureBoundsShrink(const BuildCtx& ctx, BuildStats& stats)
+		{
+		}
+
+		void serialize(const BuildCtx& ctx, std::vector<uint8_t>& out)
+		{
 	}
 
-	uint64_t hashBytes(const std::vector<uint8_t>& bytes)
-	{
-		return fnv1a64(bytes.data(), bytes.size());
-	}
-
-	ReadResult readFile(const std::vector<uint8_t>& bytes)
-	{
-		ReadResult result;
-		result.error = readHeader(bytes, result.file);
-		if (result.error.empty())
-		{
-			result.error = readSections(bytes, result.file);
-		}
-		if (result.error.empty())
-		{
-			result.error = checkStructure(result.file);
-		}
-		result.ok = result.error.empty();
-		return result;
-	}
 	BuildResult build(const std::vector<InstanceIn>& instances, uint32_t levelId, const BuildParams& params)
 	{
 		BuildResult result;
@@ -1759,9 +1610,9 @@ namespace sgh
 			result.error = "bvhWidth must be in [2, 8]";
 			return result;
 		}
-		if (params.quantShift > 16)
+		if (params.quantShift > QUANT_SHIFT_MAX)
 		{
-			result.error = "quantShift must be <= 16";
+			result.error = std::format("quantShift must be <= {}", QUANT_SHIFT_MAX);
 			return result;
 		}
 		if (params.mergeKDen < 1 || params.mergeKNum <= params.mergeKDen || params.mergeKNum > MERGE_K_MAX)
@@ -1772,6 +1623,16 @@ namespace sgh
 		if (params.maxPromoteLevels > MAX_PROMOTE_LEVELS)
 		{
 			result.error = std::format("maxPromoteLevels must be <= {}", MAX_PROMOTE_LEVELS);
+			return result;
+		}
+		if (params.nodeWindow == 0)
+		{
+			result.error = "nodeWindow must be >= 1";
+			return result;
+		}
+		if (params.foldMethod != FoldMethod::LargestArea && params.foldMethod != FoldMethod::CostDp)
+		{
+			result.error = "foldMethod must be LargestArea or CostDp";
 			return result;
 		}
 		if (instances.size() > CHILD_INST_BIT)
@@ -1803,8 +1664,9 @@ namespace sgh
 			sweepStart = std::chrono::steady_clock::now();
 			sweepLevels(ctx);
 			bvhStart = std::chrono::steady_clock::now();
-			buildBvh(ctx);
+			buildNodePass(ctx);
 			renumberDfs(ctx);
+			computeMaxDepth(ctx);
 			assertInvariants(ctx);
 			polishBounds(ctx);
 			buildWideNodes(ctx);
@@ -1821,6 +1683,7 @@ namespace sgh
 			&& check.file.instanceCount == ctx.inst.size()
 			&& check.file.groupCount == ctx.groups.size());
 
+		result.stats = ctx.stats;
 		result.stats.levelCount = static_cast<uint32_t>(ctx.levelExp.size());
 		result.stats.instanceCount = static_cast<uint32_t>(ctx.inst.size());
 		result.stats.groupCount = static_cast<uint32_t>(ctx.groups.size());

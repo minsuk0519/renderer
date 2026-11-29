@@ -134,6 +134,9 @@
     <ClInclude Include="include\world\object.hpp" />
     <ClInclude Include="include\world\world_load.hpp" />
     <ClInclude Include="include\world\spatial_hierarchy.hpp" />
+    <ClInclude Include="include\world\sgh_bake.hpp" />
+    <ClInclude Include="include\world\sgh_format.hpp" />
+    <ClInclude Include="src\world\sgh_internal.hpp" />
     <ClInclude Include="include\world\world.hpp" />
   </ItemGroup>
   <ItemGroup>
@@ -165,7 +168,11 @@
     <ClCompile Include="src\system\mathhelper.cpp" />
     <ClCompile Include="src\system\window.cpp" />
     <ClCompile Include="src\world\object.cpp" />
-    <ClCompile Include="src\world\spatial_hierarchy.cpp">
+    <ClCompile Include="src\world\sgh_bake.cpp">
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_format.cpp">
       <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
       <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
     </ClCompile>

@@ -83,6 +83,15 @@
     <ClInclude Include="include\world\spatial_hierarchy.hpp">
       <Filter>world</Filter>
     </ClInclude>
+    <ClInclude Include="include\world\sgh_bake.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="include\world\sgh_format.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="src\world\sgh_internal.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
     <ClInclude Include="include\world\world.hpp">
       <Filter>world</Filter>
     </ClInclude>
@@ -197,7 +206,11 @@
     <ClCompile Include="src\world\world_load.cpp">
       <Filter>world</Filter>
     </ClCompile>
-    <ClCompile Include="src\world\spatial_hierarchy.cpp">
+    <ClCompile Include="src\world\sgh_bake.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_format.cpp">
+      <Filter>world</Filter>
       <Filter>world</Filter>
     </ClCompile>
     <ClCompile Include="src\system\mathhelper.cpp">
