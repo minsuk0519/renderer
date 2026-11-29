@@ -397,7 +397,10 @@ bool world::buildSpatialHierarchy(const std::string& filePath)
 	TC_LOG(std::format("[SpatialHierarchy] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
 		filePath, r.stats.instanceCount, r.stats.levelCount, r.stats.groupCount, r.stats.nodeCount, r.contentHash).c_str());
 
-	logBuildStats(r, params.nodeWindow);
+	if (params.verbose)
+	{
+		logBuildStats(r, params.nodeWindow);
+	}
 
 	return true;
 }

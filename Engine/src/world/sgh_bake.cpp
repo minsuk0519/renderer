@@ -90,7 +90,8 @@ namespace sgh
 
 		static_assert(MERGE_K_MAX <= (std::numeric_limits<uint64_t>::max)() / (3ull << (2 * WORLD_EXTENT_LOG2)));
 		static_assert(5ull <= (std::numeric_limits<uint64_t>::max)() / (3ull << (2 * WORLD_EXTENT_LOG2)));
-		static_assert(WORLD_EXTENT_LOG2 + MAX_PROMOTE_LEVELS + 1 < 62);
+		static_assert(WORLD_EXTENT_LOG2 + PROMOTE_LEVELS + 1 < 62);
+		static_assert(QUANT_SHIFT <= QUANT_SHIFT_MAX);
 
 		uint64_t surfaceArea(const IAabb& b)
 		{
@@ -352,7 +353,8 @@ namespace sgh
 			BuildParams params;
 			uint32_t levelId = 0;
 			std::vector<InstRec> inst;
-			std::vector<uint32_t> levelExp;
+			uint32_t levelExpMin = 0;
+			uint32_t levelCount = 0;
 			std::vector<LevelStats> levelStats;
 			int64_t worldMin[3] = {};
 			int64_t worldMax[3] = {};
@@ -396,11 +398,15 @@ namespace sgh
 			return interleave96(qx, qy, qz);
 		}
 
+		uint32_t levelExpOf(const BuildCtx& ctx, uint32_t L)
+		{
+			SGH_VERIFY(L < ctx.levelCount);
+			return ctx.levelExpMin + (L < ctx.levelCount ? L : 0u);
+		}
+
 		MortonKey mortonKey(const BuildCtx& ctx, uint32_t level, const IAabb& b)
 		{
-			SGH_VERIFY(level < ctx.levelExp.size());
-			const uint32_t expL = ctx.levelExp[level < ctx.levelExp.size() ? level : 0];
-			return centerKey(ctx, keyShiftFor(expL), b);
+			return centerKey(ctx, keyShiftFor(levelExpOf(ctx, level)), b);
 		}
 
 		bool quantizeInstance(const InstanceIn& in, uint32_t quantShift, InstRec& rec)
@@ -485,7 +491,7 @@ namespace sgh
 						rec.srcMin[a] = in.worldMin[a];
 						rec.srcMax[a] = in.worldMax[a];
 					}
-					failed[k] = quantizeInstance(in, ctx.params.quantShift, rec) ? 0 : 1;
+					failed[k] = quantizeInstance(in, QUANT_SHIFT, rec) ? 0 : 1;
 				}
 			});
 
@@ -538,19 +544,15 @@ namespace sgh
 				eMax = (std::max)(eMax, ctx.inst[k].e);
 			}
 
-			ctx.levelExp.clear();
-			for (uint32_t e = eMin; e <= eMax + ctx.params.maxPromoteLevels; ++e)
+			ctx.levelExpMin = eMin;
+			ctx.levelCount = eMax - eMin + 1 + PROMOTE_LEVELS;
+			ctx.levelStats.assign(ctx.levelCount, LevelStats{});
+			for (uint32_t L = 0; L < ctx.levelCount; ++L)
 			{
-				ctx.levelExp.push_back(e);
-			}
-			SGH_VERIFY(ctx.levelExp.back() == eMax + ctx.params.maxPromoteLevels);
-			ctx.levelStats.assign(ctx.levelExp.size(), LevelStats{});
-			for (uint32_t L = 0; L < ctx.levelExp.size(); ++L)
-			{
-				ctx.levelStats[L].exp = ctx.levelExp[L];
+				ctx.levelStats[L].exp = levelExpOf(ctx, L);
 			}
 
-			const uint32_t eTop = ctx.levelExp.back() + 1;
+			const uint32_t eTop = ctx.levelExpMin + ctx.levelCount;
 			for (int a = 0; a < 3; ++a)
 			{
 				ctx.origin[a] = floorToPow2Multiple(ctx.worldMin[a], eTop);
@@ -989,14 +991,17 @@ namespace sgh
 		};
 
 		template <typename Policy>
-		PairEval evalCandidate(const std::vector<MergeItem>& pool, uint32_t p, uint32_t j, const MergeLimits& lim, BestCand& out)
+		PairEval evalCandidate(const std::vector<MergeItem>& pool, uint32_t p, uint32_t j, const MergeLimits& lim, bool wantGrowthBucket, BestCand& out)
 		{
 			const MergeItem& a = pool[p];
 			const MergeItem& b = pool[j];
 			const IAabb u = unionBox(a.box, b.box);
 			PairEval eval;
 			eval.verdict = Policy::verdict(a, b, u, lim);
-			eval.growthBucket = growthBucket(surfaceArea(u), (std::min)(surfaceArea(a.box), surfaceArea(b.box)));
+			if (wantGrowthBucket)
+			{
+				eval.growthBucket = growthBucket(surfaceArea(u), (std::min)(surfaceArea(a.box), surfaceArea(b.box)));
+			}
 			if (eval.verdict != PairVerdict::Allowed)
 			{
 				return eval;
@@ -1022,18 +1027,79 @@ namespace sgh
 			uint64_t growthHistKTested[GROWTH_BUCKETS] = {};
 		};
 
+		void recordPair(SearchCounters& cnt, const PairEval& eval)
+		{
+			cnt.growthHist[eval.growthBucket] += 1;
+			switch (eval.verdict)
+			{
+			case PairVerdict::CountCap:
+				cnt.rejectCount += 1;
+				break;
+			case PairVerdict::Extent:
+				cnt.rejectExtent += 1;
+				break;
+			case PairVerdict::SizeRatio:
+				cnt.rejectRatio += 1;
+				break;
+			case PairVerdict::Growth:
+				cnt.rejectGrowth += 1;
+				cnt.growthHistKTested[eval.growthBucket] += 1;
+				break;
+			case PairVerdict::Allowed:
+				cnt.growthHistKTested[eval.growthBucket] += 1;
+				cnt.pairEvals += 1;
+				break;
+			}
+		}
+
+		void foldCounters(const std::vector<SearchCounters>& counters, RoundStats& rs)
+		{
+			uint64_t rejectExtent = 0;
+			for (const SearchCounters& cnt : counters)
+			{
+				rs.aabbTests += cnt.aabbTests;
+				rs.aabbPasses += cnt.aabbPasses;
+				rs.pairEvals += cnt.pairEvals;
+				rs.rejectCount += cnt.rejectCount;
+				rejectExtent += cnt.rejectExtent;
+				rs.rejectRatio += cnt.rejectRatio;
+				rs.rejectGrowth += cnt.rejectGrowth;
+				for (uint32_t bucket = 0; bucket < GROWTH_BUCKETS; ++bucket)
+				{
+					rs.growthHist[bucket] += cnt.growthHist[bucket];
+					rs.growthHistKTested[bucket] += cnt.growthHistKTested[bucket];
+				}
+			}
+
+			SGH_VERIFY(rejectExtent == 0);
+			SGH_VERIFY(rs.aabbPasses == rs.rejectCount + rs.rejectRatio + rs.rejectGrowth + rs.pairEvals);
+			SGH_VERIFY(rs.aabbPasses % 2 == 0 && rs.pairEvals % 2 == 0);
+			SGH_VERIFY(rs.rejectCount % 2 == 0 && rs.rejectRatio % 2 == 0 && rs.rejectGrowth % 2 == 0);
+			uint64_t histTotal = 0;
+			uint64_t kTestedTotal = 0;
+			for (uint32_t bucket = 0; bucket < GROWTH_BUCKETS; ++bucket)
+			{
+				SGH_VERIFY(rs.growthHist[bucket] % 2 == 0 && rs.growthHistKTested[bucket] % 2 == 0);
+				histTotal += rs.growthHist[bucket];
+				kTestedTotal += rs.growthHistKTested[bucket];
+			}
+			SGH_VERIFY(histTotal == rs.aabbPasses);
+			SGH_VERIFY(kTestedTotal == rs.rejectGrowth + rs.pairEvals);
+		}
+
 		template <typename Policy>
 		void findBest(const BuildCtx& ctx, const std::vector<MergeItem>& pool, const BlockTable& t, const MergeLimits& lim,
-			std::vector<BestCand>& best, std::vector<uint32_t>* passCount, RoundStats& rs)
+			std::vector<BestCand>& best, std::vector<uint32_t>* passCount, RoundStats* rs)
 		{
 			const uint32_t n = static_cast<uint32_t>(pool.size());
 			SGH_VERIFY(best.size() == n && t.blockOf.size() == n);
 			SGH_VERIFY(passCount == nullptr || passCount->size() == n);
-			std::vector<SearchCounters> counters((static_cast<size_t>(n) + PAR_CHUNK - 1) / PAR_CHUNK);
+			const bool verbose = ctx.params.verbose;
+			std::vector<SearchCounters> counters(verbose ? (static_cast<size_t>(n) + PAR_CHUNK - 1) / PAR_CHUNK : 0);
 
 			runParallelJob(n, ctx.params.threadCount, [&](uint32_t begin, uint32_t end)
 			{
-				SearchCounters& cnt = counters[begin / PAR_CHUNK];
+				SearchCounters* cnt = verbose ? &counters[begin / PAR_CHUNK] : nullptr;
 				for (uint32_t p = begin; p < end; ++p)
 				{
 					const MergeItem& self = pool[p];
@@ -1083,38 +1149,27 @@ namespace sgh
 							{
 								continue;
 							}
-							cnt.aabbTests += 1;
+							if (cnt != nullptr)
+							{
+								cnt->aabbTests += 1;
+							}
 							if (!insideSearchBox(pool[j].box, self.box, lim.sL))
 							{
 								continue;
 							}
-							cnt.aabbPasses += 1;
-							const PairEval eval = evalCandidate<Policy>(pool, p, j, lim, out);
-							cnt.growthHist[eval.growthBucket] += 1;
-							switch (eval.verdict)
+							if (cnt != nullptr)
 							{
-							case PairVerdict::CountCap:
-								cnt.rejectCount += 1;
-								break;
-							case PairVerdict::Extent:
-								cnt.rejectExtent += 1;
-								break;
-							case PairVerdict::SizeRatio:
-								cnt.rejectRatio += 1;
-								break;
-							case PairVerdict::Growth:
-								cnt.rejectGrowth += 1;
-								cnt.growthHistKTested[eval.growthBucket] += 1;
-								break;
-							case PairVerdict::Allowed:
-								cnt.growthHistKTested[eval.growthBucket] += 1;
-								break;
+								cnt->aabbPasses += 1;
+							}
+							const PairEval eval = evalCandidate<Policy>(pool, p, j, lim, verbose, out);
+							if (cnt != nullptr)
+							{
+								recordPair(*cnt, eval);
 							}
 							if (eval.verdict != PairVerdict::Allowed)
 							{
 								continue;
 							}
-							cnt.pairEvals += 1;
 							if (passCount != nullptr)
 							{
 								(*passCount)[p] += 1;
@@ -1125,37 +1180,14 @@ namespace sgh
 				}
 			});
 
-			uint64_t rejectExtent = 0;
-			for (const SearchCounters& cnt : counters)
+			if (verbose)
 			{
-				rs.aabbTests += cnt.aabbTests;
-				rs.aabbPasses += cnt.aabbPasses;
-				rs.pairEvals += cnt.pairEvals;
-				rs.rejectCount += cnt.rejectCount;
-				rejectExtent += cnt.rejectExtent;
-				rs.rejectRatio += cnt.rejectRatio;
-				rs.rejectGrowth += cnt.rejectGrowth;
-				for (uint32_t bucket = 0; bucket < GROWTH_BUCKETS; ++bucket)
+				SGH_VERIFY(rs != nullptr);
+				if (rs != nullptr)
 				{
-					rs.growthHist[bucket] += cnt.growthHist[bucket];
-					rs.growthHistKTested[bucket] += cnt.growthHistKTested[bucket];
+					foldCounters(counters, *rs);
 				}
 			}
-
-			SGH_VERIFY(rejectExtent == 0);
-			SGH_VERIFY(rs.aabbPasses == rs.rejectCount + rs.rejectRatio + rs.rejectGrowth + rs.pairEvals);
-			SGH_VERIFY(rs.aabbPasses % 2 == 0 && rs.pairEvals % 2 == 0);
-			SGH_VERIFY(rs.rejectCount % 2 == 0 && rs.rejectRatio % 2 == 0 && rs.rejectGrowth % 2 == 0);
-			uint64_t histTotal = 0;
-			uint64_t kTestedTotal = 0;
-			for (uint32_t bucket = 0; bucket < GROWTH_BUCKETS; ++bucket)
-			{
-				SGH_VERIFY(rs.growthHist[bucket] % 2 == 0 && rs.growthHistKTested[bucket] % 2 == 0);
-				histTotal += rs.growthHist[bucket];
-				kTestedTotal += rs.growthHistKTested[bucket];
-			}
-			SGH_VERIFY(histTotal == rs.aabbPasses);
-			SGH_VERIFY(kTestedTotal == rs.rejectGrowth + rs.pairEvals);
 		}
 
 		template <typename Policy>
@@ -1176,7 +1208,7 @@ namespace sgh
 						{
 							continue;
 						}
-						if (evalCandidate<Policy>(pool, p, j, lim, out).verdict == PairVerdict::Allowed)
+						if (evalCandidate<Policy>(pool, p, j, lim, false, out).verdict == PairVerdict::Allowed)
 						{
 							passCount[p] += 1;
 						}
@@ -1186,8 +1218,18 @@ namespace sgh
 			});
 		}
 
+		bool canMerge(const std::vector<BestCand>& best, const std::vector<uint8_t>& dead, uint32_t i, uint32_t j)
+		{
+			if (i >= j || j >= best.size() || !best[i].valid || !best[j].valid || best[j].pos != i)
+			{
+				return false;
+			}
+			SGH_VERIFY(dead[i] == 0 && dead[j] == 0);
+			return true;
+		}
+
 		uint32_t applyMerges(BuildCtx& ctx, uint32_t L, std::vector<MergeItem>& pool, GroupTable& gt,
-			const std::vector<BestCand>& best, std::vector<uint8_t>& dead, uint32_t& mergedLive, uint32_t& unmergedLive, RoundStats& rs)
+			const std::vector<BestCand>& best, std::vector<uint8_t>& dead, uint32_t& mergedLive, uint32_t& unmergedLive, RoundStats* rs)
 		{
 			const uint32_t n = static_cast<uint32_t>(pool.size());
 			SGH_VERIFY(best.size() == n && dead.size() == n);
@@ -1196,18 +1238,8 @@ namespace sgh
 
 			for (uint32_t i = 0; i < n; ++i)
 			{
-				if (!best[i].valid)
-				{
-					continue;
-				}
 				const uint32_t j = best[i].pos;
-				if (i >= j || !best[j].valid || best[j].pos != i)
-				{
-					continue;
-				}
-
-				SGH_VERIFY(dead[i] == 0 && dead[j] == 0);
-				if (dead[i] != 0 || dead[j] != 0)
+				if (!canMerge(best, dead, i, j))
 				{
 					continue;
 				}
@@ -1262,17 +1294,19 @@ namespace sgh
 				merges += 1;
 			}
 
-			rs.merges = merges;
-			rs.finalized = finalized;
+			if (rs != nullptr)
+			{
+				rs->merges = merges;
+				rs->finalized = finalized;
+			}
 			return merges;
 		}
 
 		template <typename Policy>
 		void runRounds(BuildCtx& ctx, uint32_t L, std::vector<MergeItem>& pool, GroupTable& gt)
 		{
-			const uint32_t expL = ctx.levelExp[L];
+			const uint32_t expL = levelExpOf(ctx, L);
 			const MergeLimits lim{ static_cast<int64_t>(1) << expL, ctx.params.mergeKNum, ctx.params.mergeKDen };
-			LevelStats& stats = ctx.levelStats[L];
 			BlockTable table;
 			BlockTable previous;
 			uint32_t mergedLive = 0;
@@ -1295,10 +1329,15 @@ namespace sgh
 			{
 				const uint32_t n = static_cast<uint32_t>(pool.size());
 
-				stats.roundStats.emplace_back();
-				RoundStats& rs = stats.roundStats.back();
-				rs.mergedPool = mergedLive;
-				rs.unmergedPool = unmergedLive;
+				RoundStats* rs = nullptr;
+				if (ctx.params.verbose)
+				{
+					std::vector<RoundStats>& roundStats = ctx.levelStats[L].roundStats;
+					roundStats.emplace_back();
+					rs = &roundStats.back();
+					rs->mergedPool = mergedLive;
+					rs->unmergedPool = unmergedLive;
+				}
 
 				std::swap(previous, table);
 				buildBlockTable(ctx, expL, pool, table);
@@ -1311,10 +1350,13 @@ namespace sgh
 					remapNeighbors(previous, table);
 				}
 				previous = BlockTable{};
-				rs.blockCount = static_cast<uint32_t>(table.blocks.size());
-				for (const BlockRange& block : table.blocks)
+				if (rs != nullptr)
 				{
-					rs.maxBlockPop = (std::max)(rs.maxBlockPop, block.end - block.begin);
+					rs->blockCount = static_cast<uint32_t>(table.blocks.size());
+					for (const BlockRange& block : table.blocks)
+					{
+						rs->maxBlockPop = (std::max)(rs->maxBlockPop, block.end - block.begin);
+					}
 				}
 
 				std::vector<BestCand> best(n);
@@ -1351,16 +1393,20 @@ namespace sgh
 				const uint32_t merged = applyMerges(ctx, L, pool, gt, best, dead, mergedLive, unmergedLive, rs);
 				SGH_VERIFY(merged >= 1);
 
-				std::vector<MergeItem> next;
-				next.reserve(n);
+				uint32_t w = 0;
 				for (uint32_t i = 0; i < n; ++i)
 				{
-					if (dead[i] == 0)
+					if (dead[i] != 0)
 					{
-						next.push_back(pool[i]);
+						continue;
 					}
+					if (w != i)
+					{
+						pool[w] = pool[i];
+					}
+					w += 1;
 				}
-				pool.swap(next);
+				pool.resize(w);
 				SGH_VERIFY(mergedLive + unmergedLive == pool.size());
 			}
 
@@ -1380,12 +1426,16 @@ namespace sgh
 		template <typename Policy>
 		void mergeLevel(BuildCtx& ctx, uint32_t L, std::vector<std::vector<MergeItem>>& pools, GroupTable& gt)
 		{
-			const uint32_t expL = ctx.levelExp[L];
-			const int64_t sL = static_cast<int64_t>(1) << expL;
-			const uint32_t topLevel = static_cast<uint32_t>(ctx.levelExp.size()) - 1;
+			const int64_t sL = static_cast<int64_t>(1) << levelExpOf(ctx, L);
+			const uint32_t topLevel = ctx.levelCount - 1;
 			std::vector<MergeItem>& pool = pools[L];
 			LevelStats& stats = ctx.levelStats[L];
-			const auto mergeStart = std::chrono::steady_clock::now();
+			const bool verbose = ctx.params.verbose;
+			std::chrono::steady_clock::time_point mergeStart{};
+			if (verbose)
+			{
+				mergeStart = std::chrono::steady_clock::now();
+			}
 
 			std::sort(pool.begin(), pool.end(), [](const MergeItem& a, const MergeItem& b)
 			{
@@ -1408,22 +1458,25 @@ namespace sgh
 				seenId[it.id] = 1;
 			}
 
-			for (const MergeItem& it : pool)
+			if (verbose)
 			{
-				if (it.count >= 2)
+				for (const MergeItem& it : pool)
 				{
-					stats.poolGroups += 1;
+					if (it.count >= 2)
+					{
+						stats.poolGroups += 1;
+					}
+					else if (it.count == 1)
+					{
+						stats.poolSingles += 1;
+					}
 				}
-				else if (it.count == 1)
-				{
-					stats.poolSingles += 1;
-				}
+				SGH_VERIFY(stats.poolGroups + stats.poolSingles == pool.size());
 			}
-			SGH_VERIFY(stats.poolGroups + stats.poolSingles == pool.size());
 
 			runRounds<Policy>(ctx, L, pool, gt);
 
-			if (!stats.roundStats.empty())
+			if (verbose && !stats.roundStats.empty())
 			{
 				SGH_VERIFY(stats.roundStats.front().mergedPool == stats.poolGroups
 					&& stats.roundStats.front().unmergedPool == stats.poolSingles);
@@ -1432,7 +1485,7 @@ namespace sgh
 			for (MergeItem& it : pool)
 			{
 				SGH_VERIFY(it.count >= 2 || !it.mergedHere);
-				SGH_VERIFY(it.count >= 2 || it.risen <= ctx.params.maxPromoteLevels);
+				SGH_VERIFY(it.count >= 2 || it.risen <= PROMOTE_LEVELS);
 				if (it.count == 1)
 				{
 					SGH_VERIFY(it.ref < ctx.inst.size());
@@ -1445,7 +1498,7 @@ namespace sgh
 				const int64_t longestLength = longestAxis(it.box);
 				SGH_VERIFY(longestLength <= sL);
 
-				const bool moveUp = L < topLevel && (it.count >= 2 ? it.mergedHere : it.risen < ctx.params.maxPromoteLevels);
+				const bool moveUp = L < topLevel && (it.count >= 2 ? it.mergedHere : it.risen < PROMOTE_LEVELS);
 				if (moveUp)
 				{
 					it.mergedHere = false;
@@ -1473,7 +1526,10 @@ namespace sgh
 				}
 			}
 
-			stats.mergeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mergeStart).count();
+			if (verbose)
+			{
+				stats.mergeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mergeStart).count();
+			}
 			pool.clear();
 			pool.shrink_to_fit();
 		}
@@ -1481,7 +1537,7 @@ namespace sgh
 		void sweepLevels(BuildCtx& ctx)
 		{
 			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
-			const uint32_t levelCount = static_cast<uint32_t>(ctx.levelExp.size());
+			const uint32_t levelCount = ctx.levelCount;
 
 			std::vector<std::vector<MergeItem>> pools(levelCount);
 			for (uint32_t k = 0; k < N; ++k)
@@ -1534,73 +1590,174 @@ namespace sgh
 				{
 					continue;
 				}
-				SGH_VERIFY(leaf.level == ctx.inst[leaf.inst].level + ctx.params.maxPromoteLevels);
+				SGH_VERIFY(leaf.level == ctx.inst[leaf.inst].level + PROMOTE_LEVELS);
 			}
 
-			for (const FinalGroup& fg : ctx.groups)
+			if (ctx.params.verbose)
 			{
-				SGH_VERIFY(fg.level < ctx.levelStats.size());
-				SGH_VERIFY(fg.members.size() <= GROUP_MAX);
-				if (fg.level >= ctx.levelStats.size() || fg.members.size() > GROUP_MAX)
+				for (const FinalGroup& fg : ctx.groups)
+				{
+					SGH_VERIFY(fg.level < ctx.levelStats.size());
+					SGH_VERIFY(fg.members.size() <= GROUP_MAX);
+					if (fg.level >= ctx.levelStats.size() || fg.members.size() > GROUP_MAX)
+					{
+						continue;
+					}
+					LevelStats& stats = ctx.levelStats[fg.level];
+					stats.groupCount += 1;
+					stats.fill[fg.members.size()] += 1;
+					stats.areaSum += static_cast<double>(surfaceArea(fg.box));
+					stats.groupAreaSum += static_cast<double>(surfaceArea(fg.box));
+				}
+				for (const ClosedLeaf& leaf : ctx.leaves)
+				{
+					SGH_VERIFY(leaf.level < ctx.levelStats.size());
+					if (leaf.level >= ctx.levelStats.size())
+					{
+						continue;
+					}
+					LevelStats& stats = ctx.levelStats[leaf.level];
+					stats.leafCount += 1;
+					stats.areaSum += static_cast<double>(surfaceArea(ctx.inst[leaf.inst].box));
+				}
+				for (const LevelStats& ls : ctx.levelStats)
+				{
+					SGH_VERIFY(ls.groupAreaSum <= ls.areaSum);
+					SGH_VERIFY((ls.groupCount == 0) == (ls.groupAreaSum == 0.0));
+				}
+			}
+		}
+
+		struct NodeItem
+		{
+			IAabb box{};
+			MortonKey key;
+			uint32_t id = 0;
+			uint32_t ref = 0;
+		};
+
+		struct BinNode
+		{
+			IAabb box{};
+			uint32_t left = 0;
+			uint32_t right = 0;
+		};
+
+		struct FoldEntry
+		{
+			uint32_t bin = 0;
+			uint32_t patchIndex = 0;
+			uint32_t depth = 0;
+		};
+
+		constexpr uint32_t NO_PATCH = (std::numeric_limits<uint32_t>::max)();
+
+		struct FoldPlan
+		{
+			uint32_t width = 0;
+			std::vector<double> cost;
+			std::vector<uint8_t> rootCount;
+			std::vector<uint8_t> split;
+		};
+
+		struct FoldCut
+		{
+			uint32_t ref = 0;
+			uint32_t roots = 0;
+		};
+
+		std::vector<NodeItem> seedNodePool(const BuildCtx& ctx)
+		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			std::vector<NodeItem> pool;
+			pool.reserve(ctx.groups.size() + ctx.leaves.size());
+
+			for (uint32_t g = 0; g < ctx.groups.size(); ++g)
+			{
+				const FinalGroup& fg = ctx.groups[g];
+				SGH_VERIFY(!fg.members.empty());
+				if (fg.members.empty())
 				{
 					continue;
 				}
-				LevelStats& stats = ctx.levelStats[fg.level];
-				stats.groupCount += 1;
-				stats.fill[fg.members.size()] += 1;
-				stats.areaSum += static_cast<double>(surfaceArea(fg.box));
-				stats.groupAreaSum += static_cast<double>(surfaceArea(fg.box));
+				const uint32_t id = *std::min_element(fg.members.begin(), fg.members.end());
+				pool.push_back(NodeItem{ fg.box, centerKey(ctx, 0, fg.box), id, CHILD_LEAF_BIT | g });
 			}
+
 			for (const ClosedLeaf& leaf : ctx.leaves)
 			{
-				SGH_VERIFY(leaf.level < ctx.levelStats.size());
-				if (leaf.level >= ctx.levelStats.size())
+				SGH_VERIFY(leaf.inst < N);
+				if (leaf.inst >= N)
 				{
 					continue;
 				}
-				LevelStats& stats = ctx.levelStats[leaf.level];
-				stats.leafCount += 1;
-				stats.areaSum += static_cast<double>(surfaceArea(ctx.inst[leaf.inst].box));
+				const IAabb& box = ctx.inst[leaf.inst].box;
+				pool.push_back(NodeItem{ box, centerKey(ctx, 0, box), leaf.inst, CHILD_INST_BIT | leaf.inst });
 			}
-			for (const LevelStats& ls : ctx.levelStats)
+
+			std::vector<uint8_t> seenId(N, 0);
+			for (const NodeItem& item : pool)
 			{
-				SGH_VERIFY(ls.groupAreaSum <= ls.areaSum);
-				SGH_VERIFY((ls.groupCount == 0) == (ls.groupAreaSum == 0.0));
+				SGH_VERIFY(item.id < N && seenId[item.id] == 0);
+				if (item.id >= N)
+				{
+					continue;
+				}
+				seenId[item.id] = 1;
+			}
+
+			std::sort(pool.begin(), pool.end(), [](const NodeItem& a, const NodeItem& b)
+			{
+				if (a.key != b.key)
+				{
+					return a.key < b.key;
+				}
+				return a.id < b.id;
+			});
+			return pool;
+		}
+
+		void findBestInWindow(const BuildCtx& ctx, const std::vector<NodeItem>& pool, std::vector<BestCand>& best)
+		{
+			const uint32_t n = static_cast<uint32_t>(pool.size());
+			SGH_VERIFY(best.size() == n);
+			if (best.size() != n)
+			{
+				return;
+			}
+			const uint32_t window = ctx.params.nodeWindow;
+
+			runParallelJob(n, ctx.params.threadCount, [&](uint32_t begin, uint32_t end)
+			{
+				for (uint32_t p = begin; p < end; ++p)
+				{
+					const uint32_t first = p > window ? p - window : 0u;
+					const uint32_t last = static_cast<uint32_t>((std::min)(static_cast<uint64_t>(p) + window + 1, static_cast<uint64_t>(n)));
+					BestCand out;
+					for (uint32_t j = first; j < last; ++j)
+					{
+						if (j == p)
+						{
+							continue;
+						}
+						const BestCand cand = makeCandidate(pool, p, j, surfaceArea(unionBox(pool[p].box, pool[j].box)));
+						if (!out.valid || DefaultMergePolicy::better(cand, out))
+						{
+							out = cand;
+						}
+					}
+					best[p] = out;
+				}
+			});
+
+			for (const BestCand& candidate : best)
+			{
+				SGH_VERIFY(candidate.valid);
 			}
 		}
 
-		void buildNodePass(BuildCtx& ctx)
-		}
-
-		void renumberDfs(BuildCtx& ctx)
+		uint32_t mergeMutualPairs(std::vector<NodeItem>& pool, const std::vector<BestCand>& best, std::vector<BinNode>& binNodes)
 		{
-		}
-
-		void assertInvariants(const BuildCtx& ctx)
-		{
-		}
-		}
-
-		void polishBounds(BuildCtx& ctx)
-		{
-		}
-
-		void buildWideNodes(BuildCtx& ctx)
-		{
-		}
-
-		void assertWideNodes(const BuildCtx& ctx)
-		{
-		}
-
-		void measureBoundsShrink(const BuildCtx& ctx, BuildStats& stats)
-		{
-		}
-
-		void serialize(const BuildCtx& ctx, std::vector<uint8_t>& out)
-		{
-	}
-
 	BuildResult build(const std::vector<InstanceIn>& instances, uint32_t levelId, const BuildParams& params)
 	{
 		BuildResult result;
@@ -1610,19 +1767,9 @@ namespace sgh
 			result.error = "bvhWidth must be in [2, 8]";
 			return result;
 		}
-		if (params.quantShift > QUANT_SHIFT_MAX)
-		{
-			result.error = std::format("quantShift must be <= {}", QUANT_SHIFT_MAX);
-			return result;
-		}
 		if (params.mergeKDen < 1 || params.mergeKNum <= params.mergeKDen || params.mergeKNum > MERGE_K_MAX)
 		{
 			result.error = std::format("merge growth k must satisfy 1 <= mergeKDen < mergeKNum <= {}", MERGE_K_MAX);
-			return result;
-		}
-		if (params.maxPromoteLevels > MAX_PROMOTE_LEVELS)
-		{
-			result.error = std::format("maxPromoteLevels must be <= {}", MAX_PROMOTE_LEVELS);
 			return result;
 		}
 		if (params.nodeWindow == 0)
@@ -1641,7 +1788,12 @@ namespace sgh
 			return result;
 		}
 
-		const auto totalStart = std::chrono::steady_clock::now();
+		const bool verbose = params.verbose;
+		const auto stamp = [verbose]()
+		{
+			return verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+		};
+		const auto totalStart = stamp();
 		BuildCtx ctx;
 		ctx.params = params;
 		ctx.levelId = levelId;
@@ -1652,7 +1804,7 @@ namespace sgh
 			return result;
 		}
 
-		auto sweepStart = std::chrono::steady_clock::now();
+		auto sweepStart = stamp();
 		auto bvhStart = sweepStart;
 		if (ctx.inst.empty())
 		{
@@ -1661,9 +1813,9 @@ namespace sgh
 		else
 		{
 			deriveLevels(ctx);
-			sweepStart = std::chrono::steady_clock::now();
+			sweepStart = stamp();
 			sweepLevels(ctx);
-			bvhStart = std::chrono::steady_clock::now();
+			bvhStart = stamp();
 			buildNodePass(ctx);
 			renumberDfs(ctx);
 			computeMaxDepth(ctx);
@@ -1675,7 +1827,7 @@ namespace sgh
 
 		serialize(ctx, result.bytes);
 		result.contentHash = hashBytes(result.bytes);
-		const auto bvhEnd = std::chrono::steady_clock::now();
+		const auto bvhEnd = stamp();
 
 		const ReadResult check = readFile(result.bytes);
 		SGH_VERIFY(check.ok);
@@ -1684,16 +1836,19 @@ namespace sgh
 			&& check.file.groupCount == ctx.groups.size());
 
 		result.stats = ctx.stats;
-		result.stats.levelCount = static_cast<uint32_t>(ctx.levelExp.size());
+		result.stats.levelCount = ctx.levelCount;
 		result.stats.instanceCount = static_cast<uint32_t>(ctx.inst.size());
 		result.stats.groupCount = static_cast<uint32_t>(ctx.groups.size());
 		result.stats.nodeCount = static_cast<uint32_t>(ctx.nodes.size());
-		result.stats.levels = ctx.levelStats;
 		result.stats.threadCount = params.threadCount;
-		result.stats.sweepMs = std::chrono::duration<double, std::milli>(bvhStart - sweepStart).count();
-		result.stats.bvhMs = std::chrono::duration<double, std::milli>(bvhEnd - bvhStart).count();
-		result.stats.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
-		measureBoundsShrink(ctx, result.stats);
+		if (verbose)
+		{
+			result.stats.levels = ctx.levelStats;
+			result.stats.sweepMs = std::chrono::duration<double, std::milli>(bvhStart - sweepStart).count();
+			result.stats.bvhMs = std::chrono::duration<double, std::milli>(bvhEnd - bvhStart).count();
+			result.stats.totalMs = std::chrono::duration<double, std::milli>(stamp() - totalStart).count();
+			measureBoundsShrink(ctx, result.stats);
+		}
 		result.ok = true;
 		return result;
 	}

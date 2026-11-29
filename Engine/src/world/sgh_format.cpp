@@ -63,7 +63,7 @@ namespace sgh
 			{
 				file.origin[a] = takeValue<int64_t>(bytes, cursor);
 			}
-			file.levelCount = takeValue<uint32_t>(bytes, cursor);
+			const uint32_t reservedZero = takeValue<uint32_t>(bytes, cursor);
 			file.instanceCount = takeValue<uint32_t>(bytes, cursor);
 			file.groupCount = takeValue<uint32_t>(bytes, cursor);
 			file.nodeCount = takeValue<uint32_t>(bytes, cursor);
@@ -85,6 +85,10 @@ namespace sgh
 			if (file.headerCrc != headerCrcOf(bytes))
 			{
 				return "header crc mismatch";
+			}
+			if (reservedZero != 0)
+			{
+				return "header reserved field is not zero";
 			}
 			if (file.maxDepth > file.nodeCount)
 			{
@@ -143,7 +147,6 @@ namespace sgh
 			decode(SectionId::InstanceBoxes, file.instanceCount, file.instanceBoxes);
 			decode(SectionId::InstanceCullFlags, file.instanceCount, file.cullFlags);
 			decode(SectionId::GroupSlotBegin, static_cast<uint64_t>(file.groupCount) + 1, file.groupSlotBegin);
-			decode(SectionId::LevelExp, file.levelCount, file.levelExp);
 			decode(SectionId::GroupLevel, file.groupCount, file.groupLevel);
 			decode(SectionId::SlotInstance, file.instanceCount, file.slotInstance);
 			decode(SectionId::SlotKey, file.instanceCount, file.slotKey);
@@ -239,10 +242,6 @@ namespace sgh
 			if (file.groupCount != 0)
 			{
 				return "empty file declares groups";
-			}
-			if (file.levelCount != 0)
-			{
-				return "empty file declares levels";
 			}
 			if (file.rootRef != CHILD_EMPTY)
 			{

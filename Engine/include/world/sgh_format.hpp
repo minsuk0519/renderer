@@ -22,8 +22,8 @@ namespace sgh
 	constexpr uint32_t CHILD_INST_BIT = 0x40000000u;
 	constexpr uint32_t CHILD_EMPTY = 0xFFFFFFFFu;
 	constexpr uint32_t NODE_WIDTH = 8;
-	constexpr uint32_t FILE_VERSION = 5;
-	constexpr uint32_t SECTION_COUNT = 9;
+	constexpr uint32_t FILE_VERSION = 6;
+	constexpr uint32_t SECTION_COUNT = 8;
 	constexpr uint32_t HEADER_SIZE = 104;
 	constexpr uint32_t SECTION_ENTRY_SIZE = 24;
 
@@ -33,7 +33,6 @@ namespace sgh
 		InstanceBoxes,
 		InstanceCullFlags,
 		GroupSlotBegin,
-		LevelExp,
 		GroupLevel,
 		SlotInstance,
 		SlotKey,
@@ -99,7 +98,6 @@ namespace sgh
 		uint32_t levelId = 0;
 		uint32_t quantShift = 0;
 		int64_t origin[3] = {};
-		uint32_t levelCount = 0;
 		uint32_t instanceCount = 0;
 		uint32_t groupCount = 0;
 		uint32_t nodeCount = 0;
@@ -112,7 +110,6 @@ namespace sgh
 		std::vector<FloatBox> instanceBoxes;
 		std::vector<uint32_t> cullFlags;
 		std::vector<uint32_t> groupSlotBegin;
-		std::vector<uint32_t> levelExp;
 		std::vector<uint32_t> groupLevel;
 		std::vector<uint32_t> slotInstance;
 		std::vector<uint64_t> slotKey;

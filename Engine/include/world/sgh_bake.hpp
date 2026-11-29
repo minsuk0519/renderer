@@ -23,18 +23,18 @@ namespace sgh
 
 	struct BuildParams
 	{
-		uint32_t quantShift = 8;
 		uint32_t bvhWidth = 8;
 		uint32_t threadCount = 1;
 		uint32_t mergeKNum = 2;
 		uint32_t mergeKDen = 1;
 		bool crossCheckBrute = false;
-		uint32_t maxPromoteLevels = 2;
 		uint32_t nodeWindow = 16;
 		FoldMethod foldMethod = FoldMethod::LargestArea;
+		bool verbose = false;
 	};
 
-	constexpr uint32_t MAX_PROMOTE_LEVELS = 8;
+	constexpr uint32_t QUANT_SHIFT = 8;
+	constexpr uint32_t PROMOTE_LEVELS = 2;
 	constexpr uint32_t MERGE_SIZE_RATIO = 2;
 	constexpr uint32_t GROWTH_BUCKETS = 6;
 
