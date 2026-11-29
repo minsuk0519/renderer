@@ -77,15 +77,31 @@ namespace
 		return std::format("{:.2f}% shrink", 100.0 * (quantizedArea - finalArea) / quantizedArea);
 	}
 
-	void logBuildStats(const sgh::BuildResult& r)
+	template <size_t Count>
+	std::string histogramText(const uint32_t (&counts)[Count])
+	{
+		std::string text;
+		for (size_t k = 0; k < Count; ++k)
+		{
+			if (counts[k] != 0)
+			{
+				if (!text.empty())
+				{
+					text += ' ';
+				}
+				text += std::format("{}:{}", k, counts[k]);
+			}
+		}
+		return text;
+	}
+
+	void logBuildStats(const sgh::BuildResult& r, uint32_t nodeWindow)
 	{
 		uint64_t totalLeaves = 0;
 		double totalAreaSum = 0.0;
 		double totalGroupAreaSum = 0.0;
 		for (const sgh::LevelStats& ls : r.stats.levels)
 		{
-			const uint32_t poolGroups = ls.roundStats.empty() ? 0u : ls.roundStats.front().mergedPool;
-			const uint32_t poolSingles = ls.roundStats.empty() ? 0u : ls.roundStats.front().unmergedPool;
 			uint32_t maxBlockPop = 0;
 			uint64_t poolSum = 0;
 			uint64_t blockSum = 0;
@@ -106,21 +122,10 @@ namespace
 				occupancy = std::format(", block occupancy max {} mean {:.2f}", maxBlockPop, static_cast<double>(poolSum) / static_cast<double>(blockSum));
 			}
 
-			std::string fill;
-			for (uint32_t k = 0; k <= sgh::GROUP_MAX; ++k)
-			{
-				if (ls.fill[k] != 0)
-				{
-					if (!fill.empty())
-					{
-						fill += ' ';
-					}
-					fill += std::format("{}:{}", k, ls.fill[k]);
-				}
-			}
+			const std::string fill = histogramText(ls.fill);
 
 			TC_LOG(std::format("[SpatialHierarchy] level exp {}: pool {} groups + {} singles, {} groups, {} leaves, {} rounds{}, aabb tests {}, pair evals {}, area sum {:.0f}, group area sum {:.0f}, fill [{}], merge {:.2f} ms",
-				ls.exp, poolGroups, poolSingles, ls.groupCount, ls.leafCount, ls.roundStats.size(), occupancy, aabbTests, pairEvals, ls.areaSum, ls.groupAreaSum, fill, ls.mergeMs).c_str());
+				ls.exp, ls.poolGroups, ls.poolSingles, ls.groupCount, ls.leafCount, ls.roundStats.size(), occupancy, aabbTests, pairEvals, ls.areaSum, ls.groupAreaSum, fill, ls.mergeMs).c_str());
 
 			totalLeaves += ls.leafCount;
 			totalAreaSum += ls.areaSum;
@@ -129,6 +134,10 @@ namespace
 
 		TC_LOG(std::format("[SpatialHierarchy] threads {}: groups {}, leaves {}, area sum {:.0f}, group area sum {:.0f}, sweep {:.2f} ms, bvh {:.2f} ms, total {:.2f} ms, hash {:016x}",
 			r.stats.threadCount, r.stats.groupCount, totalLeaves, totalAreaSum, totalGroupAreaSum, r.stats.sweepMs, r.stats.bvhMs, r.stats.totalMs, r.contentHash).c_str());
+
+		const std::string nodeFill = histogramText(r.stats.nodeFill);
+		TC_LOG(std::format("[SpatialHierarchy] node pass: window {}, {} rounds, {} nodes, depth {}, fill [{}], {:.2f} ms",
+			nodeWindow, r.stats.nodeRounds, r.stats.nodeCount, r.stats.treeDepth, nodeFill, r.stats.nodePassMs).c_str());
 
 		TC_LOG(std::format("[SpatialHierarchy] bounds: lane area {:.3f} of {:.3f} ({}), instance area {:.3f} of {:.3f} ({})",
 			r.stats.laneAreaFinal, r.stats.laneAreaQuantized, shrinkText(r.stats.laneAreaFinal, r.stats.laneAreaQuantized),
@@ -388,7 +397,7 @@ bool world::buildSpatialHierarchy(const std::string& filePath)
 	TC_LOG(std::format("[SpatialHierarchy] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
 		filePath, r.stats.instanceCount, r.stats.levelCount, r.stats.groupCount, r.stats.nodeCount, r.contentHash).c_str());
 
-	logBuildStats(r);
+	logBuildStats(r, params.nodeWindow);
 
 	return true;
 }
