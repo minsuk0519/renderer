@@ -10,9 +10,15 @@
 
 namespace sgh
 {
+#if ENGINE_VALIDATOR_ON
 	extern AssertHandler g_assertHandler;
 
 #define SGH_VERIFY(cond) do { if (!(cond)) { g_assertHandler(#cond, __FILE__, __LINE__); } } while (0)
+#else
+	void invariantFailed(const char* expr, const char* file, int line);
+
+#define SGH_VERIFY(cond) do { if (!(cond)) { invariantFailed(#cond, __FILE__, __LINE__); } } while (0)
+#endif // ENGINE_VALIDATOR_ON
 
 	constexpr uint32_t QUANT_SHIFT_MAX = 16;
 	constexpr size_t HEADER_CRC_OFFSET = HEADER_SIZE - sizeof(uint32_t);

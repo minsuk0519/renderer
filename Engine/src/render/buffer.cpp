@@ -1172,6 +1172,7 @@ bool arena_free_list::release(uint start, uint size)
     return true;
 }
 
+#if ENGINE_DEBUG_RESOURCEVIEW || ENGINE_VALIDATOR_ON
 uint arena_free_list::capacity() const
 {
     return capacityBytes;
@@ -1207,6 +1208,7 @@ bool arena_free_list::block(uint index, uint& start, uint& size) const
     size = 0;
     return false;
 }
+#endif // ENGINE_DEBUG_RESOURCEVIEW || ENGINE_VALIDATOR_ON
 
 void buffer_allocator::freeInternal(uint startPos, uint size, uint bufferId)
 {

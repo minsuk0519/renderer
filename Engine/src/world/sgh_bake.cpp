@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <bit>
+#if ENGINE_VALIDATOR_ON
 #include <chrono>
+#endif // ENGINE_VALIDATOR_ON
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -320,6 +322,7 @@ namespace sgh
 			return true;
 		}
 
+#if ENGINE_VALIDATOR_ON
 		double floatBoxArea(const FloatBox& box)
 		{
 			const double dx = static_cast<double>(box.mx[0]) - static_cast<double>(box.mn[0]);
@@ -328,6 +331,7 @@ namespace sgh
 			return dx * dy + dy * dz + dz * dx;
 		}
 
+#endif // ENGINE_VALIDATOR_ON
 		struct FinalGroup
 		{
 			uint32_t level = 0;
@@ -355,7 +359,9 @@ namespace sgh
 			std::vector<InstRec> inst;
 			uint32_t levelExpMin = 0;
 			uint32_t levelCount = 0;
+#if ENGINE_VALIDATOR_ON
 			std::vector<LevelStats> levelStats;
+#endif // ENGINE_VALIDATOR_ON
 			int64_t worldMin[3] = {};
 			int64_t worldMax[3] = {};
 			int64_t origin[3] = {};
@@ -373,7 +379,9 @@ namespace sgh
 			std::vector<FloatBox> groupFloat;
 			std::vector<FloatBox> nodeFloat;
 			uint32_t maxDepth = 0;
+#if ENGINE_VALIDATOR_ON
 			BuildStats stats;
+#endif // ENGINE_VALIDATOR_ON
 			std::string error;
 		};
 
@@ -546,11 +554,13 @@ namespace sgh
 
 			ctx.levelExpMin = eMin;
 			ctx.levelCount = eMax - eMin + 1 + PROMOTE_LEVELS;
+#if ENGINE_VALIDATOR_ON
 			ctx.levelStats.assign(ctx.levelCount, LevelStats{});
 			for (uint32_t L = 0; L < ctx.levelCount; ++L)
 			{
 				ctx.levelStats[L].exp = levelExpOf(ctx, L);
 			}
+#endif // ENGINE_VALIDATOR_ON
 
 			const uint32_t eTop = ctx.levelExpMin + ctx.levelCount;
 			for (int a = 0; a < 3; ++a)
@@ -953,6 +963,7 @@ namespace sgh
 			return c;
 		}
 
+#if ENGINE_VALIDATOR_ON
 		uint32_t growthBucket(uint64_t saUnion, uint64_t saMin)
 		{
 			static_assert(GROWTH_BUCKETS == 6);
@@ -984,36 +995,27 @@ namespace sgh
 			return 5;
 		}
 
-		struct PairEval
-		{
-			PairVerdict verdict = PairVerdict::Allowed;
-			uint32_t growthBucket = 0;
-		};
-
+#endif // ENGINE_VALIDATOR_ON
 		template <typename Policy>
-		PairEval evalCandidate(const std::vector<MergeItem>& pool, uint32_t p, uint32_t j, const MergeLimits& lim, bool wantGrowthBucket, BestCand& out)
+		PairVerdict evalCandidate(const std::vector<MergeItem>& pool, uint32_t p, uint32_t j, const MergeLimits& lim, BestCand& out)
 		{
 			const MergeItem& a = pool[p];
 			const MergeItem& b = pool[j];
 			const IAabb u = unionBox(a.box, b.box);
-			PairEval eval;
-			eval.verdict = Policy::verdict(a, b, u, lim);
-			if (wantGrowthBucket)
+			const PairVerdict verdict = Policy::verdict(a, b, u, lim);
+			if (verdict != PairVerdict::Allowed)
 			{
-				eval.growthBucket = growthBucket(surfaceArea(u), (std::min)(surfaceArea(a.box), surfaceArea(b.box)));
-			}
-			if (eval.verdict != PairVerdict::Allowed)
-			{
-				return eval;
+				return verdict;
 			}
 			const BestCand cand = makeCandidate(pool, p, j, Policy::cost(a, b, u));
 			if (!out.valid || Policy::better(cand, out))
 			{
 				out = cand;
 			}
-			return eval;
+			return verdict;
 		}
 
+#if ENGINE_VALIDATOR_ON
 		struct SearchCounters
 		{
 			uint64_t aabbTests = 0;
@@ -1027,10 +1029,10 @@ namespace sgh
 			uint64_t growthHistKTested[GROWTH_BUCKETS] = {};
 		};
 
-		void recordPair(SearchCounters& cnt, const PairEval& eval)
+		void recordPair(SearchCounters& cnt, uint32_t bucket, PairVerdict verdict)
 		{
-			cnt.growthHist[eval.growthBucket] += 1;
-			switch (eval.verdict)
+			cnt.growthHist[bucket] += 1;
+			switch (verdict)
 			{
 			case PairVerdict::CountCap:
 				cnt.rejectCount += 1;
@@ -1043,10 +1045,10 @@ namespace sgh
 				break;
 			case PairVerdict::Growth:
 				cnt.rejectGrowth += 1;
-				cnt.growthHistKTested[eval.growthBucket] += 1;
+				cnt.growthHistKTested[bucket] += 1;
 				break;
 			case PairVerdict::Allowed:
-				cnt.growthHistKTested[eval.growthBucket] += 1;
+				cnt.growthHistKTested[bucket] += 1;
 				cnt.pairEvals += 1;
 				break;
 			}
@@ -1087,19 +1089,55 @@ namespace sgh
 			SGH_VERIFY(kTestedTotal == rs.rejectGrowth + rs.pairEvals);
 		}
 
-		template <typename Policy>
+		struct CountingSearchProbe
+		{
+			std::vector<SearchCounters> counters;
+			std::vector<uint32_t>* passCount = nullptr;
+
+			void aabbTest(uint32_t chunk)
+			{
+				counters[chunk].aabbTests += 1;
+			}
+
+			void aabbPass(uint32_t chunk)
+			{
+				counters[chunk].aabbPasses += 1;
+			}
+
+			void pair(uint32_t chunk, const MergeItem& a, const MergeItem& b, PairVerdict verdict)
+			{
+				const uint32_t bucket = growthBucket(surfaceArea(unionBox(a.box, b.box)), (std::min)(surfaceArea(a.box), surfaceArea(b.box)));
+				recordPair(counters[chunk], bucket, verdict);
+			}
+
+			void allowed(uint32_t p)
+			{
+				if (passCount != nullptr)
+				{
+					(*passCount)[p] += 1;
+				}
+			}
+		};
+
+#endif // ENGINE_VALIDATOR_ON
+		struct NoSearchProbe
+		{
+			void aabbTest(uint32_t) {}
+			void aabbPass(uint32_t) {}
+			void pair(uint32_t, const MergeItem&, const MergeItem&, PairVerdict) {}
+			void allowed(uint32_t) {}
+		};
+
+		template <typename Policy, typename Probe>
 		void findBest(const BuildCtx& ctx, const std::vector<MergeItem>& pool, const BlockTable& t, const MergeLimits& lim,
-			std::vector<BestCand>& best, std::vector<uint32_t>* passCount, RoundStats* rs)
+			std::vector<BestCand>& best, Probe& probe)
 		{
 			const uint32_t n = static_cast<uint32_t>(pool.size());
 			SGH_VERIFY(best.size() == n && t.blockOf.size() == n);
-			SGH_VERIFY(passCount == nullptr || passCount->size() == n);
-			const bool verbose = ctx.params.verbose;
-			std::vector<SearchCounters> counters(verbose ? (static_cast<size_t>(n) + PAR_CHUNK - 1) / PAR_CHUNK : 0);
 
 			runParallelJob(n, ctx.params.threadCount, [&](uint32_t begin, uint32_t end)
 			{
-				SearchCounters* cnt = verbose ? &counters[begin / PAR_CHUNK] : nullptr;
+				const uint32_t chunk = begin / PAR_CHUNK;
 				for (uint32_t p = begin; p < end; ++p)
 				{
 					const MergeItem& self = pool[p];
@@ -1149,47 +1187,26 @@ namespace sgh
 							{
 								continue;
 							}
-							if (cnt != nullptr)
-							{
-								cnt->aabbTests += 1;
-							}
+							probe.aabbTest(chunk);
 							if (!insideSearchBox(pool[j].box, self.box, lim.sL))
 							{
 								continue;
 							}
-							if (cnt != nullptr)
+							probe.aabbPass(chunk);
+							const PairVerdict verdict = evalCandidate<Policy>(pool, p, j, lim, out);
+							probe.pair(chunk, self, pool[j], verdict);
+							if (verdict == PairVerdict::Allowed)
 							{
-								cnt->aabbPasses += 1;
-							}
-							const PairEval eval = evalCandidate<Policy>(pool, p, j, lim, verbose, out);
-							if (cnt != nullptr)
-							{
-								recordPair(*cnt, eval);
-							}
-							if (eval.verdict != PairVerdict::Allowed)
-							{
-								continue;
-							}
-							if (passCount != nullptr)
-							{
-								(*passCount)[p] += 1;
+								probe.allowed(p);
 							}
 						}
 					}
 					best[p] = out;
 				}
 			});
-
-			if (verbose)
-			{
-				SGH_VERIFY(rs != nullptr);
-				if (rs != nullptr)
-				{
-					foldCounters(counters, *rs);
-				}
-			}
 		}
 
+#if ENGINE_VALIDATOR_ON
 		template <typename Policy>
 		void findBestBrute(const BuildCtx& ctx, const std::vector<MergeItem>& pool, const MergeLimits& lim,
 			std::vector<BestCand>& best, std::vector<uint32_t>& passCount)
@@ -1208,7 +1225,7 @@ namespace sgh
 						{
 							continue;
 						}
-						if (evalCandidate<Policy>(pool, p, j, lim, false, out).verdict == PairVerdict::Allowed)
+						if (evalCandidate<Policy>(pool, p, j, lim, out) == PairVerdict::Allowed)
 						{
 							passCount[p] += 1;
 						}
@@ -1218,6 +1235,54 @@ namespace sgh
 			});
 		}
 
+		template <typename Policy>
+		void findBestChecked(const BuildCtx& ctx, const std::vector<MergeItem>& pool, const BlockTable& t, const MergeLimits& lim,
+			std::vector<BestCand>& best, RoundStats* rs)
+		{
+			const bool verbose = ctx.params.verbose;
+			const bool crossCheck = ctx.params.crossCheckBrute;
+			if (!verbose && !crossCheck)
+			{
+				NoSearchProbe probe;
+				findBest<Policy>(ctx, pool, t, lim, best, probe);
+				return;
+			}
+
+			const uint32_t n = static_cast<uint32_t>(pool.size());
+			std::vector<uint32_t> bestPass;
+			if (crossCheck)
+			{
+				bestPass.assign(n, 0);
+			}
+			CountingSearchProbe probe{ std::vector<SearchCounters>((static_cast<size_t>(n) + PAR_CHUNK - 1) / PAR_CHUNK),
+				crossCheck ? &bestPass : nullptr };
+			SGH_VERIFY(probe.passCount == nullptr || probe.passCount->size() == n);
+			findBest<Policy>(ctx, pool, t, lim, best, probe);
+
+			if (verbose)
+			{
+				SGH_VERIFY(rs != nullptr);
+				if (rs != nullptr)
+				{
+					foldCounters(probe.counters, *rs);
+				}
+			}
+
+			if (crossCheck)
+			{
+				std::vector<BestCand> bruteBest(n);
+				std::vector<uint32_t> brutePass(n, 0);
+				findBestBrute<Policy>(ctx, pool, lim, bruteBest, brutePass);
+				for (uint32_t p = 0; p < n; ++p)
+				{
+					SGH_VERIFY(bestPass[p] == brutePass[p]);
+					SGH_VERIFY(best[p].valid == bruteBest[p].valid);
+					SGH_VERIFY(!best[p].valid || best[p].pos == bruteBest[p].pos);
+				}
+			}
+		}
+
+#endif // ENGINE_VALIDATOR_ON
 		bool canMerge(const std::vector<BestCand>& best, const std::vector<uint8_t>& dead, uint32_t i, uint32_t j)
 		{
 			if (i >= j || j >= best.size() || !best[i].valid || !best[j].valid || best[j].pos != i)
@@ -1228,13 +1293,18 @@ namespace sgh
 			return true;
 		}
 
-		uint32_t applyMerges(BuildCtx& ctx, uint32_t L, std::vector<MergeItem>& pool, GroupTable& gt,
-			const std::vector<BestCand>& best, std::vector<uint8_t>& dead, uint32_t& mergedLive, uint32_t& unmergedLive, RoundStats* rs)
+		struct MergeCounts
+		{
+			uint32_t merges = 0;
+			uint32_t finalized = 0;
+		};
+
+		MergeCounts applyMerges(BuildCtx& ctx, uint32_t L, std::vector<MergeItem>& pool, GroupTable& gt,
+			const std::vector<BestCand>& best, std::vector<uint8_t>& dead, uint32_t& mergedLive, uint32_t& unmergedLive)
 		{
 			const uint32_t n = static_cast<uint32_t>(pool.size());
 			SGH_VERIFY(best.size() == n && dead.size() == n);
-			uint32_t merges = 0;
-			uint32_t finalized = 0;
+			MergeCounts counts;
 
 			for (uint32_t i = 0; i < n; ++i)
 			{
@@ -1274,7 +1344,7 @@ namespace sgh
 				{
 					finalizeGroup(ctx, L, u, merged);
 					dead[i] = 1;
-					finalized += 1;
+					counts.finalized += 1;
 				}
 				else
 				{
@@ -1291,15 +1361,10 @@ namespace sgh
 					mergedLive += 1;
 				}
 				dead[j] = 1;
-				merges += 1;
+				counts.merges += 1;
 			}
 
-			if (rs != nullptr)
-			{
-				rs->merges = merges;
-				rs->finalized = finalized;
-			}
-			return merges;
+			return counts;
 		}
 
 		template <typename Policy>
@@ -1329,6 +1394,7 @@ namespace sgh
 			{
 				const uint32_t n = static_cast<uint32_t>(pool.size());
 
+#if ENGINE_VALIDATOR_ON
 				RoundStats* rs = nullptr;
 				if (ctx.params.verbose)
 				{
@@ -1338,6 +1404,7 @@ namespace sgh
 					rs->mergedPool = mergedLive;
 					rs->unmergedPool = unmergedLive;
 				}
+#endif // ENGINE_VALIDATOR_ON
 
 				std::swap(previous, table);
 				buildBlockTable(ctx, expL, pool, table);
@@ -1350,6 +1417,7 @@ namespace sgh
 					remapNeighbors(previous, table);
 				}
 				previous = BlockTable{};
+#if ENGINE_VALIDATOR_ON
 				if (rs != nullptr)
 				{
 					rs->blockCount = static_cast<uint32_t>(table.blocks.size());
@@ -1358,27 +1426,15 @@ namespace sgh
 						rs->maxBlockPop = (std::max)(rs->maxBlockPop, block.end - block.begin);
 					}
 				}
+#endif // ENGINE_VALIDATOR_ON
 
 				std::vector<BestCand> best(n);
-				std::vector<uint32_t> bestPass;
-				if (ctx.params.crossCheckBrute)
-				{
-					bestPass.assign(n, 0);
-				}
-				findBest<Policy>(ctx, pool, table, lim, best, ctx.params.crossCheckBrute ? &bestPass : nullptr, rs);
-
-				if (ctx.params.crossCheckBrute)
-				{
-					std::vector<BestCand> bruteBest(n);
-					std::vector<uint32_t> brutePass(n, 0);
-					findBestBrute<Policy>(ctx, pool, lim, bruteBest, brutePass);
-					for (uint32_t p = 0; p < n; ++p)
-					{
-						SGH_VERIFY(bestPass[p] == brutePass[p]);
-						SGH_VERIFY(best[p].valid == bruteBest[p].valid);
-						SGH_VERIFY(!best[p].valid || best[p].pos == bruteBest[p].pos);
-					}
-				}
+#if ENGINE_VALIDATOR_ON
+				findBestChecked<Policy>(ctx, pool, table, lim, best, rs);
+#else
+				NoSearchProbe probe;
+				findBest<Policy>(ctx, pool, table, lim, best, probe);
+#endif // ENGINE_VALIDATOR_ON
 
 				const bool anyValid = std::any_of(best.begin(), best.end(), [](const BestCand& c)
 				{
@@ -1390,8 +1446,15 @@ namespace sgh
 				}
 
 				std::vector<uint8_t> dead(n, 0);
-				const uint32_t merged = applyMerges(ctx, L, pool, gt, best, dead, mergedLive, unmergedLive, rs);
-				SGH_VERIFY(merged >= 1);
+				const MergeCounts counts = applyMerges(ctx, L, pool, gt, best, dead, mergedLive, unmergedLive);
+				SGH_VERIFY(counts.merges >= 1);
+#if ENGINE_VALIDATOR_ON
+				if (rs != nullptr)
+				{
+					rs->merges = counts.merges;
+					rs->finalized = counts.finalized;
+				}
+#endif // ENGINE_VALIDATOR_ON
 
 				uint32_t w = 0;
 				for (uint32_t i = 0; i < n; ++i)
@@ -1410,6 +1473,7 @@ namespace sgh
 				SGH_VERIFY(mergedLive + unmergedLive == pool.size());
 			}
 
+#if ENGINE_VALIDATOR_ON
 			if (ctx.params.crossCheckBrute && pool.size() >= 2)
 			{
 				const uint32_t n = static_cast<uint32_t>(pool.size());
@@ -1421,6 +1485,7 @@ namespace sgh
 					SGH_VERIFY(!bruteBest[p].valid);
 				}
 			}
+#endif // ENGINE_VALIDATOR_ON
 		}
 
 		template <typename Policy>
@@ -1429,6 +1494,7 @@ namespace sgh
 			const int64_t sL = static_cast<int64_t>(1) << levelExpOf(ctx, L);
 			const uint32_t topLevel = ctx.levelCount - 1;
 			std::vector<MergeItem>& pool = pools[L];
+#if ENGINE_VALIDATOR_ON
 			LevelStats& stats = ctx.levelStats[L];
 			const bool verbose = ctx.params.verbose;
 			std::chrono::steady_clock::time_point mergeStart{};
@@ -1436,6 +1502,7 @@ namespace sgh
 			{
 				mergeStart = std::chrono::steady_clock::now();
 			}
+#endif // ENGINE_VALIDATOR_ON
 
 			std::sort(pool.begin(), pool.end(), [](const MergeItem& a, const MergeItem& b)
 			{
@@ -1458,6 +1525,7 @@ namespace sgh
 				seenId[it.id] = 1;
 			}
 
+#if ENGINE_VALIDATOR_ON
 			if (verbose)
 			{
 				for (const MergeItem& it : pool)
@@ -1473,14 +1541,17 @@ namespace sgh
 				}
 				SGH_VERIFY(stats.poolGroups + stats.poolSingles == pool.size());
 			}
+#endif // ENGINE_VALIDATOR_ON
 
 			runRounds<Policy>(ctx, L, pool, gt);
 
+#if ENGINE_VALIDATOR_ON
 			if (verbose && !stats.roundStats.empty())
 			{
 				SGH_VERIFY(stats.roundStats.front().mergedPool == stats.poolGroups
 					&& stats.roundStats.front().unmergedPool == stats.poolSingles);
 			}
+#endif // ENGINE_VALIDATOR_ON
 
 			for (MergeItem& it : pool)
 			{
@@ -1526,10 +1597,12 @@ namespace sgh
 				}
 			}
 
+#if ENGINE_VALIDATOR_ON
 			if (verbose)
 			{
 				stats.mergeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mergeStart).count();
 			}
+#endif // ENGINE_VALIDATOR_ON
 			pool.clear();
 			pool.shrink_to_fit();
 		}
@@ -1593,6 +1666,7 @@ namespace sgh
 				SGH_VERIFY(leaf.level == ctx.inst[leaf.inst].level + PROMOTE_LEVELS);
 			}
 
+#if ENGINE_VALIDATOR_ON
 			if (ctx.params.verbose)
 			{
 				for (const FinalGroup& fg : ctx.groups)
@@ -1626,6 +1700,7 @@ namespace sgh
 					SGH_VERIFY((ls.groupCount == 0) == (ls.groupAreaSum == 0.0));
 				}
 			}
+#endif // ENGINE_VALIDATOR_ON
 		}
 
 		struct NodeItem
@@ -1758,6 +1833,41 @@ namespace sgh
 
 		uint32_t mergeMutualPairs(std::vector<NodeItem>& pool, const std::vector<BestCand>& best, std::vector<BinNode>& binNodes)
 		{
+
+		}
+		{
+		}
+
+		{
+
+		}
+
+		{
+		}
+		{
+
+
+		void buildNodePass(BuildCtx& ctx)
+		{
+		}
+
+		void renumberDfs(BuildCtx& ctx)
+		{
+		}
+
+		void assertInvariants(const BuildCtx& ctx)
+		{
+		}
+
+		void polishBounds(BuildCtx& ctx)
+		{
+		}
+		void buildWideNodes(BuildCtx& ctx)
+		{
+		}
+		void assertWideNodes(const BuildCtx& ctx)
+		{
+		}
 	BuildResult build(const std::vector<InstanceIn>& instances, uint32_t levelId, const BuildParams& params)
 	{
 		BuildResult result;
@@ -1788,12 +1898,14 @@ namespace sgh
 			return result;
 		}
 
+#if ENGINE_VALIDATOR_ON
 		const bool verbose = params.verbose;
 		const auto stamp = [verbose]()
 		{
 			return verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 		};
 		const auto totalStart = stamp();
+#endif // ENGINE_VALIDATOR_ON
 		BuildCtx ctx;
 		ctx.params = params;
 		ctx.levelId = levelId;
@@ -1804,8 +1916,10 @@ namespace sgh
 			return result;
 		}
 
+#if ENGINE_VALIDATOR_ON
 		auto sweepStart = stamp();
 		auto bvhStart = sweepStart;
+#endif // ENGINE_VALIDATOR_ON
 		if (ctx.inst.empty())
 		{
 			ctx.rootRef = CHILD_EMPTY;
@@ -1813,9 +1927,13 @@ namespace sgh
 		else
 		{
 			deriveLevels(ctx);
+#if ENGINE_VALIDATOR_ON
 			sweepStart = stamp();
+#endif // ENGINE_VALIDATOR_ON
 			sweepLevels(ctx);
+#if ENGINE_VALIDATOR_ON
 			bvhStart = stamp();
+#endif // ENGINE_VALIDATOR_ON
 			buildNodePass(ctx);
 			renumberDfs(ctx);
 			computeMaxDepth(ctx);
@@ -1827,7 +1945,9 @@ namespace sgh
 
 		serialize(ctx, result.bytes);
 		result.contentHash = hashBytes(result.bytes);
+#if ENGINE_VALIDATOR_ON
 		const auto bvhEnd = stamp();
+#endif // ENGINE_VALIDATOR_ON
 
 		const ReadResult check = readFile(result.bytes);
 		SGH_VERIFY(check.ok);
@@ -1835,6 +1955,7 @@ namespace sgh
 			&& check.file.instanceCount == ctx.inst.size()
 			&& check.file.groupCount == ctx.groups.size());
 
+#if ENGINE_VALIDATOR_ON
 		result.stats = ctx.stats;
 		result.stats.levelCount = ctx.levelCount;
 		result.stats.instanceCount = static_cast<uint32_t>(ctx.inst.size());
@@ -1849,6 +1970,12 @@ namespace sgh
 			result.stats.totalMs = std::chrono::duration<double, std::milli>(stamp() - totalStart).count();
 			measureBoundsShrink(ctx, result.stats);
 		}
+#else
+		result.stats.levelCount = ctx.levelCount;
+		result.stats.instanceCount = static_cast<uint32_t>(ctx.inst.size());
+		result.stats.groupCount = static_cast<uint32_t>(ctx.groups.size());
+		result.stats.nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+#endif // ENGINE_VALIDATOR_ON
 		result.ok = true;
 		return result;
 	}

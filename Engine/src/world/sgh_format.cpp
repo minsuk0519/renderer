@@ -10,6 +10,8 @@
 #include <format>
 #include <vector>
 
+#include <system/logger.hpp>
+
 static_assert(std::endian::native == std::endian::little);
 
 namespace sgh
@@ -19,12 +21,14 @@ namespace sgh
 
 	namespace
 	{
+#if ENGINE_VALIDATOR_ON
 		void defaultAssertHandler(const char* expr, const char* file, int line)
 		{
 			std::fprintf(stderr, "[sgh] invariant failed: %s (%s:%d)\n", expr, file, line);
 			std::abort();
 		}
 
+#endif // ENGINE_VALIDATOR_ON
 		template <typename T>
 		T takeValue(const std::vector<uint8_t>& bytes, size_t& cursor)
 		{
@@ -400,7 +404,15 @@ namespace sgh
 		}
 	}
 
+#if ENGINE_VALIDATOR_ON
 	AssertHandler g_assertHandler = &defaultAssertHandler;
+#else
+	void invariantFailed(const char* expr, const char* file, int line)
+	{
+		TC_LOG_ERROR(std::format("[SpatialHierarchy] invariant failed: {} ({}:{})", expr, file, line).c_str());
+		TC_ASSERT(false);
+	}
+#endif // ENGINE_VALIDATOR_ON
 
 	uint64_t fnv1a64(const uint8_t* data, size_t size, uint64_t seed)
 	{
@@ -441,11 +453,13 @@ namespace sgh
 		return crc32(covered.data(), covered.size());
 	}
 
+#if ENGINE_VALIDATOR_ON
 	void setAssertHandler(AssertHandler handler)
 	{
 		g_assertHandler = (handler != nullptr) ? handler : &defaultAssertHandler;
 	}
 
+#endif // ENGINE_VALIDATOR_ON
 	uint64_t hashBytes(const std::vector<uint8_t>& bytes)
 	{
 		return fnv1a64(bytes.data(), bytes.size());

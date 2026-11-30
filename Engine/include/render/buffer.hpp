@@ -129,10 +129,12 @@ public:
 	void reset(uint capacity);
 	bool reserve(uint size, uint& start);
 	bool release(uint start, uint size);
+#if ENGINE_DEBUG_RESOURCEVIEW || ENGINE_VALIDATOR_ON
 	uint capacity() const;
 	uint usedBytes() const;
 	uint blockCount() const;
 	bool block(uint index, uint& start, uint& size) const;
+#endif // ENGINE_DEBUG_RESOURCEVIEW || ENGINE_VALIDATOR_ON
 };
 
 class buffer_id_source

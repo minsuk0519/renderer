@@ -27,15 +27,19 @@ namespace sgh
 		uint32_t threadCount = 1;
 		uint32_t mergeKNum = 2;
 		uint32_t mergeKDen = 1;
-		bool crossCheckBrute = false;
 		uint32_t nodeWindow = 16;
 		FoldMethod foldMethod = FoldMethod::LargestArea;
+#if ENGINE_VALIDATOR_ON
+		bool crossCheckBrute = false;
 		bool verbose = false;
+#endif // ENGINE_VALIDATOR_ON
 	};
 
 	constexpr uint32_t QUANT_SHIFT = 8;
 	constexpr uint32_t PROMOTE_LEVELS = 2;
 	constexpr uint32_t MERGE_SIZE_RATIO = 2;
+
+#if ENGINE_VALIDATOR_ON
 	constexpr uint32_t GROWTH_BUCKETS = 6;
 
 	struct RoundStats
@@ -69,6 +73,7 @@ namespace sgh
 		std::vector<RoundStats> roundStats;
 		double mergeMs = 0.0;
 	};
+#endif // ENGINE_VALIDATOR_ON
 
 	struct BuildStats
 	{
@@ -76,6 +81,7 @@ namespace sgh
 		uint32_t instanceCount = 0;
 		uint32_t groupCount = 0;
 		uint32_t nodeCount = 0;
+#if ENGINE_VALIDATOR_ON
 		uint32_t threadCount = 0;
 		double sweepMs = 0.0;
 		double bvhMs = 0.0;
@@ -91,6 +97,7 @@ namespace sgh
 		double nodePassMs = 0.0;
 		double foldCost = 0.0;
 		double foldMs = 0.0;
+#endif // ENGINE_VALIDATOR_ON
 	};
 
 	struct BuildResult

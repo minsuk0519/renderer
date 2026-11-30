@@ -5,6 +5,8 @@
 #include <type_traits>
 #include <vector>
 
+#include <system/defines.hpp>
+
 #ifndef USE_WAVE64
 #define USE_WAVE64 0
 #endif
@@ -123,9 +125,11 @@ namespace sgh
 		File file;
 	};
 
+#if ENGINE_VALIDATOR_ON
 	using AssertHandler = void(*)(const char* expr, const char* file, int line);
 
 	void setAssertHandler(AssertHandler handler);
+#endif // ENGINE_VALIDATOR_ON
 	uint64_t hashBytes(const std::vector<uint8_t>& bytes);
 	ReadResult readFile(const std::vector<uint8_t>& bytes);
 }
