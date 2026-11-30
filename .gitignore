@@ -34,6 +34,8 @@
 .vs/
 Debug/
 Release/
+Debug-Validator/
+Release-Validator/
 packages/
 external/*
 !external/include/glaze/

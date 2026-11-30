@@ -60,6 +60,11 @@
     <EnableClangTidyCodeAnalysis>true</EnableClangTidyCodeAnalysis>
     <ClangTidyChecks />
   </PropertyGroup>
+  <PropertyGroup Condition="'$(EngineValidator)'=='true'">
+    <OutDir>$(SolutionDir)$(Configuration)-Validator\</OutDir>
+    <IntDir>$(Configuration)-Validator\</IntDir>
+    <AddSyntheticProjectReferencesForSolutionDependencies>false</AddSyntheticProjectReferencesForSolutionDependencies>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
@@ -95,6 +100,11 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(EngineValidator)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>ENGINE_VALIDATOR_ON=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="include\engine.hpp" />
