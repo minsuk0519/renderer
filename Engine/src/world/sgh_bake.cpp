@@ -2575,13 +2575,64 @@ namespace sgh
 
 		void polishBounds(BuildCtx& ctx)
 		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+
+			ctx.instFloat.assign(N, emptyLaneBox());
+			for (uint32_t k = 0; k < N; ++k)
+			{
+				ctx.instFloat[k] = sourceFloatBox(ctx.inst[k]);
+			}
+
+			ctx.groupFloat.assign(groupCount, emptyLaneBox());
+			for (uint32_t g = 0; g < groupCount; ++g)
+			{
+				for (const uint32_t member : ctx.groups[g].members)
+				{
+					TC_ASSERT(member < N);
+					ctx.groupFloat[g] = unionFloatBox(ctx.groupFloat[g], ctx.instFloat[member]);
+				}
+			}
+
+			ctx.nodeFloat.assign(nodeCount, emptyLaneBox());
+			for (uint32_t remaining = nodeCount; remaining > 0; --remaining)
+			{
+				const uint32_t n = remaining - 1;
+				const BvhNode& node = ctx.nodes[n];
+				TC_ASSERT(hasValidChildSpan(ctx, node));
+				for (uint32_t k = 0; k < node.childCount; ++k)
+				{
+					const uint32_t ref = ctx.childRefs[node.firstChild + k];
+					TC_ASSERT(isValidChildRef(ref, n, nodeCount, groupCount, N));
+					ctx.nodeFloat[n] = unionFloatBox(ctx.nodeFloat[n], refFloatBox(ctx, ref));
+				}
+			}
 		}
+
 		void buildWideNodes(BuildCtx& ctx)
 		{
 		}
 		void assertWideNodes(const BuildCtx& ctx)
 		{
 		}
+	namespace
+	{
+		bool failBuildOnInvariantFailures(const BuildFailureCounter& counter, BuildResult& result)
+		{
+			const uint32_t failures = counter.load(std::memory_order_relaxed);
+			if (failures == 0)
+			{
+				return false;
+			}
+			result.ok = false;
+			result.bytes.clear();
+			result.contentHash = 0;
+			result.error = std::format("{} invariant check(s) failed during build", failures);
+			return true;
+		}
+	}
+
 	BuildResult build(const std::vector<InstanceIn>& instances, uint32_t levelId, const BuildParams& params)
 	{
 		BuildResult result;
@@ -2620,6 +2671,9 @@ namespace sgh
 		};
 		const auto totalStart = stamp();
 #endif // ENGINE_VALIDATOR_ON
+		BuildFailureCounter failureCounter{ 0 };
+		const BuildFailureScope failureScope(&failureCounter);
+
 		BuildCtx ctx;
 		ctx.params = params;
 		ctx.levelId = levelId;
@@ -2645,16 +2699,43 @@ namespace sgh
 			sweepStart = stamp();
 #endif // ENGINE_VALIDATOR_ON
 			sweepLevels(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 #if ENGINE_VALIDATOR_ON
 			bvhStart = stamp();
 #endif // ENGINE_VALIDATOR_ON
 			buildNodePass(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 			renumberDfs(ctx);
-			computeMaxDepth(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 			assertInvariants(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 			polishBounds(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 			buildWideNodes(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 			assertWideNodes(ctx);
+			if (failBuildOnInvariantFailures(failureCounter, result))
+			{
+				return result;
+			}
 		}
 
 		serialize(ctx, result.bytes);
@@ -2668,6 +2749,10 @@ namespace sgh
 		SGH_VERIFY(check.file.nodeCount == ctx.nodes.size()
 			&& check.file.instanceCount == ctx.inst.size()
 			&& check.file.groupCount == ctx.groups.size());
+		if (failBuildOnInvariantFailures(failureCounter, result))
+		{
+			return result;
+		}
 
 #if ENGINE_VALIDATOR_ON
 		result.stats = ctx.stats;
