@@ -75,11 +75,12 @@ namespace sgh
 			return r;
 		}
 
-		bool containsBox(const IAabb& outer, const IAabb& inner)
+		template <typename Box>
+		bool sameBounds(const Box& a, const Box& b)
 		{
-			for (int a = 0; a < 3; ++a)
+			for (int i = 0; i < 3; ++i)
 			{
-				if (outer.mn[a] > inner.mn[a] || outer.mx[a] < inner.mx[a])
+				if (a.mn[i] != b.mn[i] || a.mx[i] != b.mx[i])
 				{
 					return false;
 				}
@@ -2096,12 +2097,13 @@ namespace sgh
 				ctx.nodes.push_back(node);
 				ctx.childRefs.insert(ctx.childRefs.end(), children.begin(), children.end());
 				filledLanes += children.size();
+				ctx.maxDepth = (std::max)(ctx.maxDepth, entry.depth);
 #if ENGINE_VALIDATOR_ON
 				if (ctx.params.verbose)
 				{
 					ctx.stats.foldCost += static_cast<double>(surfaceArea(binary.box));
 					ctx.stats.nodeFill[children.size()] += 1;
-					ctx.stats.treeDepth = (std::max)(ctx.stats.treeDepth, entry.depth);
+					ctx.stats.treeDepth = ctx.maxDepth;
 				}
 #endif // ENGINE_VALIDATOR_ON
 
@@ -2361,30 +2363,85 @@ namespace sgh
 			}
 		}
 
-
-		}
+		const IAabb& refBox(const BuildCtx& ctx, uint32_t ref)
 		{
-		}
-
-		{
-
-		}
-
-		{
-		}
-		{
-
-
-		void buildNodePass(BuildCtx& ctx)
-		{
-		}
-
-		void renumberDfs(BuildCtx& ctx)
-		{
+			if ((ref & CHILD_LEAF_BIT) != 0)
+			{
+				return ctx.groups[ref & ~CHILD_LEAF_BIT].box;
+			}
+			if ((ref & CHILD_INST_BIT) != 0)
+			{
+				return ctx.inst[ctx.slotInst[ref & ~CHILD_INST_BIT]].box;
+			}
+			return ctx.nodes[ref].box;
 		}
 
 		void assertInvariants(const BuildCtx& ctx)
 		{
+
+		}
+
+		const FloatBox& refFloatBox(const BuildCtx& ctx, uint32_t ref)
+		{
+			if ((ref & CHILD_LEAF_BIT) != 0)
+			{
+				return ctx.groupFloat[ref & ~CHILD_LEAF_BIT];
+			}
+			if ((ref & CHILD_INST_BIT) != 0)
+			{
+				return ctx.instFloat[ctx.slotInst[ref & ~CHILD_INST_BIT]];
+			}
+			return ctx.nodeFloat[ref];
+		}
+
+		FloatBox rootFloatBox(const BuildCtx& ctx)
+		{
+			if (ctx.rootRef == CHILD_EMPTY)
+			{
+				return emptyLaneBox();
+			}
+			return refFloatBox(ctx, ctx.rootRef);
+		}
+
+		void floatBox(const IAabb& b, uint32_t quantShift, float out[6])
+		{
+			for (int a = 0; a < 3; ++a)
+			{
+				out[a] = toFloatDown(static_cast<int64_t>(b.mn[a]), quantShift);
+				out[3 + a] = toFloatUp(static_cast<int64_t>(b.mx[a]), quantShift);
+			}
+		}
+
+		FloatBox toFloatBox(const IAabb& b, uint32_t quantShift)
+		{
+			float f[6] = {};
+			floatBox(b, quantShift, f);
+			return FloatBox{ { f[0], f[1], f[2] }, { f[3], f[4], f[5] } };
+		}
+
+		struct SubtreeCount
+		{
+			uint32_t groups = 0;
+			uint32_t leaves = 0;
+		};
+
+		SubtreeCount subtreeCount(uint32_t ref, const std::vector<SubtreeCount>& nodeCounts)
+		{
+			if (isNodeRef(ref))
+			{
+				return nodeCounts[ref];
+			}
+			if ((ref & CHILD_LEAF_BIT) != 0)
+			{
+				return SubtreeCount{ 1, 0 };
+			}
+			return SubtreeCount{ 0, 1 };
+		}
+
+		bool hasValidChildSpan(const BuildCtx& ctx, const BvhNode& node)
+		{
+			return node.childCount <= NODE_WIDTH
+				&& static_cast<size_t>(node.firstChild) + node.childCount <= ctx.childRefs.size();
 		}
 
 		void polishBounds(BuildCtx& ctx)
