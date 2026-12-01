@@ -24,8 +24,8 @@ namespace sgh
 	constexpr uint32_t CHILD_INST_BIT = 0x40000000u;
 	constexpr uint32_t CHILD_EMPTY = 0xFFFFFFFFu;
 	constexpr uint32_t NODE_WIDTH = 8;
-	constexpr uint32_t FILE_VERSION = 6;
-	constexpr uint32_t SECTION_COUNT = 8;
+	constexpr uint32_t FILE_VERSION = 7;
+	constexpr uint32_t SECTION_COUNT = 9;
 	constexpr uint32_t HEADER_SIZE = 104;
 	constexpr uint32_t SECTION_ENTRY_SIZE = 24;
 
@@ -38,7 +38,8 @@ namespace sgh
 		GroupLevel,
 		SlotInstance,
 		SlotKey,
-		KeyToSlot
+		KeyToSlot,
+		GroupBoxes
 	};
 
 	struct FloatBox
@@ -116,6 +117,7 @@ namespace sgh
 		std::vector<uint32_t> slotInstance;
 		std::vector<uint64_t> slotKey;
 		std::vector<KeySlot> keyToSlot;
+		std::vector<FloatBox> groupBoxes;
 	};
 
 	struct ReadResult

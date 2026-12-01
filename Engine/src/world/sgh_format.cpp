@@ -182,6 +182,7 @@ namespace sgh
 			decode(SectionId::SlotInstance, file.instanceCount, file.slotInstance);
 			decode(SectionId::SlotKey, file.instanceCount, file.slotKey);
 			decode(SectionId::KeyToSlot, file.instanceCount, file.keyToSlot);
+			decode(SectionId::GroupBoxes, file.groupCount, file.groupBoxes);
 			return error;
 		}
 
@@ -211,6 +212,13 @@ namespace sgh
 			return node.leafBegin[k] == slot && node.leafBegin[k + 1] == slot + 1 && noGroups;
 		}
 
+		using BoxBits = std::array<uint32_t, sizeof(FloatBox) / sizeof(uint32_t)>;
+
+		bool sameBoxBits(const FloatBox& a, const FloatBox& b)
+		{
+			return std::bit_cast<BoxBits>(a) == std::bit_cast<BoxBits>(b);
+		}
+
 		std::string checkNode(const File& file, uint32_t n)
 		{
 			const Node& node = file.nodes[n];
@@ -234,6 +242,10 @@ namespace sgh
 					if (!isFiniteOrderedBox(box))
 					{
 						return std::format("node {} lane {} has a non-finite or inverted box", n, k);
+					}
+					if ((ref & CHILD_LEAF_BIT) != 0 && !sameBoxBits(box, file.groupBoxes[ref & ~CHILD_LEAF_BIT]))
+					{
+						return std::format("node {} lane {} box differs from its group box", n, k);
 					}
 				}
 				if (node.groupBegin[k] > node.groupBegin[k + 1] || node.leafBegin[k] > node.leafBegin[k + 1])
@@ -305,19 +317,11 @@ namespace sgh
 				return content;
 			}
 
-			uint32_t begin = file.rootRef & ~CHILD_INST_BIT;
-			uint32_t end = begin + 1;
 			if ((file.rootRef & CHILD_LEAF_BIT) != 0)
 			{
-				const uint32_t g = file.rootRef & ~CHILD_LEAF_BIT;
-				begin = file.groupSlotBegin[g];
-				end = file.groupSlotBegin[static_cast<size_t>(g) + 1];
+				return file.groupBoxes[file.rootRef & ~CHILD_LEAF_BIT];
 			}
-			for (uint32_t slot = begin; slot < end; ++slot)
-			{
-				content = unionFloatBox(content, file.instanceBoxes[slot]);
-			}
-			return content;
+			return unionFloatBox(content, file.instanceBoxes[file.rootRef & ~CHILD_INST_BIT]);
 		}
 
 		std::string checkStructure(const File& file)
@@ -359,10 +363,31 @@ namespace sgh
 				{
 					return "group slot table is decreasing";
 				}
+				const uint32_t span = file.groupSlotBegin[g] - file.groupSlotBegin[g - 1];
+				if (span < 2 || span > GROUP_MAX)
+				{
+					return std::format("group {} has {} members, outside [2, {}]", g - 1, span, GROUP_MAX);
+				}
 			}
 			if (file.groupSlotBegin.back() > file.instanceCount)
 			{
 				return "group slot table exceeds the instance count";
+			}
+			for (uint32_t g = 0; g < file.groupCount; ++g)
+			{
+				if (!isFiniteOrderedBox(file.groupBoxes[g]))
+				{
+					return std::format("group box {} is non-finite or inverted", g);
+				}
+				FloatBox memberUnion = emptyLaneBox();
+				for (uint32_t slot = file.groupSlotBegin[g]; slot < file.groupSlotBegin[static_cast<size_t>(g) + 1]; ++slot)
+				{
+					memberUnion = unionFloatBox(memberUnion, file.instanceBoxes[slot]);
+				}
+				if (!sameBoxBits(file.groupBoxes[g], memberUnion))
+				{
+					return std::format("group box {} is not the union of its members", g);
+				}
 			}
 			if (file.nodeCount == 0 && (file.rootRef & CHILD_LEAF_BIT) == 0
 				&& (file.rootRef & ~CHILD_INST_BIT) < file.groupSlotBegin.back())
@@ -422,8 +447,7 @@ namespace sgh
 					return "key table slot is out of range";
 				}
 			}
-			using BoxBits = std::array<uint32_t, sizeof(FloatBox) / sizeof(uint32_t)>;
-			if (std::bit_cast<BoxBits>(file.rootBox) != std::bit_cast<BoxBits>(rootContentBox(file)))
+			if (!sameBoxBits(file.rootBox, rootContentBox(file)))
 			{
 				return "header rootBox is not the union of the root's content";
 			}

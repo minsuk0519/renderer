@@ -2795,6 +2795,13 @@ namespace sgh
 			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
 			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
 
+			const bool groupBoxesComplete = ctx.groupFloat.size() == groupCount;
+			SGH_VERIFY(groupBoxesComplete);
+			if (!groupBoxesComplete)
+			{
+				return;
+			}
+
 			std::vector<ByteWriter> sec(SECTION_COUNT);
 			const auto section = [&](SectionId id) -> ByteWriter&
 			{
@@ -2819,6 +2826,7 @@ namespace sgh
 			{
 				section(SectionId::GroupSlotBegin).put<uint32_t>(ctx.groupInstBegin[g]);
 				section(SectionId::GroupLevel).put<uint32_t>(ctx.groups[g].level);
+				section(SectionId::GroupBoxes).put<FloatBox>(ctx.groupFloat[g]);
 			}
 			section(SectionId::GroupSlotBegin).put<uint32_t>(ctx.chunkSlotCount);
 
