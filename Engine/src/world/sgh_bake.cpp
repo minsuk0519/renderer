@@ -239,14 +239,14 @@ namespace sgh
 			return f;
 		}
 
-		float toFloatDown(int64_t q, uint32_t quantShift)
+		float toFloatDown(int64_t q)
 		{
-			return roundDown(std::ldexp(static_cast<double>(q), -static_cast<int>(quantShift)));
+			return roundDown(std::ldexp(static_cast<double>(q), -static_cast<int>(QUANT_SHIFT)));
 		}
 
-		float toFloatUp(int64_t q, uint32_t quantShift)
+		float toFloatUp(int64_t q)
 		{
-			return roundUp(std::ldexp(static_cast<double>(q), -static_cast<int>(quantShift)));
+			return roundUp(std::ldexp(static_cast<double>(q), -static_cast<int>(QUANT_SHIFT)));
 		}
 
 		struct ByteWriter
@@ -421,11 +421,11 @@ namespace sgh
 			return centerKey(ctx, keyShiftFor(levelExpOf(ctx, level)), b);
 		}
 
-		bool quantizeInstance(const InstanceIn& in, uint32_t quantShift, InstRec& rec)
+		bool quantizeInstance(const InstanceIn& in, InstRec& rec)
 		{
 			const double lowBound = static_cast<double>((std::numeric_limits<int32_t>::min)());
 			const double highBound = static_cast<double>((std::numeric_limits<int32_t>::max)());
-			const int shift = static_cast<int>(quantShift);
+			const int shift = static_cast<int>(QUANT_SHIFT);
 
 			for (int a = 0; a < 3; ++a)
 			{
@@ -503,7 +503,7 @@ namespace sgh
 						rec.srcMin[a] = in.worldMin[a];
 						rec.srcMax[a] = in.worldMax[a];
 					}
-					failed[k] = quantizeInstance(in, QUANT_SHIFT, rec) ? 0 : 1;
+					failed[k] = quantizeInstance(in, rec) ? 0 : 1;
 				}
 			});
 
@@ -2532,20 +2532,15 @@ namespace sgh
 			return refFloatBox(ctx, ctx.rootRef);
 		}
 
-		void floatBox(const IAabb& b, uint32_t quantShift, float out[6])
+		FloatBox toFloatBox(const IAabb& b)
 		{
+			FloatBox out;
 			for (int a = 0; a < 3; ++a)
 			{
-				out[a] = toFloatDown(static_cast<int64_t>(b.mn[a]), quantShift);
-				out[3 + a] = toFloatUp(static_cast<int64_t>(b.mx[a]), quantShift);
+				out.mn[a] = toFloatDown(static_cast<int64_t>(b.mn[a]));
+				out.mx[a] = toFloatUp(static_cast<int64_t>(b.mx[a]));
 			}
-		}
-
-		FloatBox toFloatBox(const IAabb& b, uint32_t quantShift)
-		{
-			float f[6] = {};
-			floatBox(b, quantShift, f);
-			return FloatBox{ { f[0], f[1], f[2] }, { f[3], f[4], f[5] } };
+			return out;
 		}
 
 		struct SubtreeCount
