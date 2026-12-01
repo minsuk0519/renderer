@@ -6,8 +6,10 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <vector>
 
 #include <system/logger.hpp>
@@ -29,6 +31,31 @@ namespace sgh
 		}
 
 #endif // ENGINE_VALIDATOR_ON
+		bool isEmptyLaneBox(const FloatBox& box)
+		{
+			constexpr float INF = std::numeric_limits<float>::infinity();
+			for (int a = 0; a < 3; ++a)
+			{
+				if (box.mn[a] != INF || box.mx[a] != -INF)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		bool isFiniteOrderedBox(const FloatBox& box)
+		{
+			for (int a = 0; a < 3; ++a)
+			{
+				if (!std::isfinite(box.mn[a]) || !std::isfinite(box.mx[a]) || box.mn[a] > box.mx[a])
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
 		template <typename T>
 		T takeValue(const std::vector<uint8_t>& bytes, size_t& cursor)
 		{

@@ -90,31 +90,6 @@ namespace sgh
 		return FloatBox{ { INF, INF, INF }, { -INF, -INF, -INF } };
 	}
 
-	inline bool isEmptyLaneBox(const FloatBox& box)
-	{
-		constexpr float INF = std::numeric_limits<float>::infinity();
-		for (int a = 0; a < 3; ++a)
-		{
-			if (box.mn[a] != INF || box.mx[a] != -INF)
-			{
-				return false;
-			}
-		}
-		return true;
-	}
-
-	inline bool isFiniteOrderedBox(const FloatBox& box)
-	{
-		for (int a = 0; a < 3; ++a)
-		{
-			if (!std::isfinite(box.mn[a]) || !std::isfinite(box.mx[a]) || box.mn[a] > box.mx[a])
-			{
-				return false;
-			}
-		}
-		return true;
-	}
-
 	inline FloatBox unionFloatBox(const FloatBox& a, const FloatBox& b)
 	{
 		FloatBox r;
