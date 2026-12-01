@@ -89,6 +89,9 @@
     <ClInclude Include="include\world\sgh_format.hpp">
       <Filter>world</Filter>
     </ClInclude>
+    <ClInclude Include="include\world\sgh_runtime.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
     <ClInclude Include="src\world\sgh_internal.hpp">
       <Filter>world</Filter>
     </ClInclude>
@@ -211,6 +214,11 @@
     </ClCompile>
     <ClCompile Include="src\world\sgh_format.cpp">
       <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime_simd.cpp">
       <Filter>world</Filter>
     </ClCompile>
     <ClCompile Include="src\system\mathhelper.cpp">
