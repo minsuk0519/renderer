@@ -2788,6 +2788,115 @@ namespace sgh
 		}
 
 #endif // ENGINE_VALIDATOR_ON
+		void serialize(const BuildCtx& ctx, std::vector<uint8_t>& out)
+		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			const uint32_t qs = QUANT_SHIFT;
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+
+			std::vector<ByteWriter> sec(SECTION_COUNT);
+			const auto section = [&](SectionId id) -> ByteWriter&
+			{
+				return sec[static_cast<uint32_t>(id)];
+			};
+
+			for (const Node& node : ctx.finalNodes)
+			{
+				section(SectionId::Nodes).put<Node>(node);
+			}
+
+			for (uint32_t slot = 0; slot < N; ++slot)
+			{
+				const InstRec& rec = ctx.inst[ctx.slotInst[slot]];
+				section(SectionId::InstanceBoxes).put<FloatBox>(ctx.instFloat[ctx.slotInst[slot]]);
+				section(SectionId::InstanceCullFlags).put<uint32_t>(rec.cullFlags);
+				section(SectionId::SlotInstance).put<uint32_t>(ctx.slotInst[slot]);
+				section(SectionId::SlotKey).put<uint64_t>(rec.key);
+			}
+
+			for (uint32_t g = 0; g < groupCount; ++g)
+			{
+				section(SectionId::GroupSlotBegin).put<uint32_t>(ctx.groupInstBegin[g]);
+				section(SectionId::GroupLevel).put<uint32_t>(ctx.groups[g].level);
+			}
+			section(SectionId::GroupSlotBegin).put<uint32_t>(ctx.chunkSlotCount);
+
+			for (uint32_t k = 0; k < N; ++k)
+			{
+				if (k > 0)
+				{
+					SGH_VERIFY(ctx.inst[k - 1].key < ctx.inst[k].key);
+				}
+				section(SectionId::KeyToSlot).put<uint64_t>(ctx.inst[k].key);
+				section(SectionId::KeyToSlot).put<uint32_t>(ctx.slotOf[k]);
+				section(SectionId::KeyToSlot).put<uint32_t>(0);
+			}
+
+			ByteWriter w;
+			w.put<uint8_t>('S');
+			w.put<uint8_t>('G');
+			w.put<uint8_t>('H');
+			w.put<uint8_t>(0);
+			w.put<uint32_t>(FILE_VERSION);
+
+			ByteWriter hashIn;
+			hashIn.put<uint32_t>(GROUP_MAX);
+			hashIn.put<uint32_t>(QUANT_SHIFT);
+			hashIn.put<uint32_t>(ctx.params.bvhWidth);
+			hashIn.put<uint32_t>(NODE_WIDTH);
+			hashIn.put<uint32_t>(ctx.params.mergeKNum);
+			hashIn.put<uint32_t>(ctx.params.mergeKDen);
+			hashIn.put<uint32_t>(PROMOTE_LEVELS);
+			hashIn.put<uint32_t>(MERGE_SIZE_RATIO);
+			hashIn.put<uint32_t>(ctx.params.nodeWindow);
+			if (ctx.params.foldMethod != FoldMethod::LargestArea)
+			{
+				hashIn.put<uint32_t>(static_cast<uint32_t>(ctx.params.foldMethod));
+			}
+			w.put<uint64_t>(fnv1a64(hashIn.bytes.data(), hashIn.bytes.size()));
+
+			w.put<uint32_t>(ctx.levelId);
+			w.put<uint32_t>(qs);
+			for (int a = 0; a < 3; ++a)
+			{
+				w.put<int64_t>(ctx.origin[a]);
+			}
+			w.put<uint32_t>(0);
+			w.put<uint32_t>(N);
+			w.put<uint32_t>(groupCount);
+			w.put<uint32_t>(nodeCount);
+			w.put<uint32_t>(ctx.rootRef);
+			w.put<uint32_t>(ctx.maxDepth);
+			w.put<FloatBox>(rootFloatBox(ctx));
+			w.put<uint32_t>(SECTION_COUNT);
+			w.put<uint32_t>(0);
+			SGH_VERIFY(w.bytes.size() == HEADER_SIZE);
+
+			w.bytes.resize(w.bytes.size() + static_cast<size_t>(SECTION_COUNT) * SECTION_ENTRY_SIZE, 0);
+			SGH_VERIFY(w.bytes.size() == HEADER_SIZE + SECTION_COUNT * SECTION_ENTRY_SIZE);
+
+			ByteWriter table;
+			for (uint32_t i = 0; i < SECTION_COUNT; ++i)
+			{
+				SectionEntry entry;
+				entry.alignment = sectionAlignment(static_cast<SectionId>(i));
+				w.padTo(entry.alignment);
+				entry.offset = static_cast<uint64_t>(w.bytes.size());
+				entry.size = static_cast<uint64_t>(sec[i].bytes.size());
+				entry.crc = crc32(sec[i].bytes.data(), sec[i].bytes.size());
+				w.bytes.insert(w.bytes.end(), sec[i].bytes.begin(), sec[i].bytes.end());
+				table.put<SectionEntry>(entry);
+			}
+			std::memcpy(w.bytes.data() + HEADER_SIZE, table.bytes.data(), table.bytes.size());
+
+			const uint32_t headerCrc = headerCrcOf(w.bytes);
+			std::memcpy(w.bytes.data() + HEADER_CRC_OFFSET, &headerCrc, sizeof(headerCrc));
+
+			out = std::move(w.bytes);
+		}
+	}
+
 	namespace
 	{
 		bool failBuildOnInvariantFailures(const BuildFailureCounter& counter, BuildResult& result)
