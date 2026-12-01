@@ -1833,6 +1833,534 @@ namespace sgh
 
 		uint32_t mergeMutualPairs(std::vector<NodeItem>& pool, const std::vector<BestCand>& best, std::vector<BinNode>& binNodes)
 		{
+			const uint32_t n = static_cast<uint32_t>(pool.size());
+			SGH_VERIFY(best.size() == n);
+			if (best.size() != n)
+			{
+				return 0;
+			}
+			std::vector<uint8_t> dead(n, 0);
+			uint32_t merges = 0;
+
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				const uint32_t j = best[i].pos;
+				if (!canMerge(best, dead, i, j))
+				{
+					continue;
+				}
+
+				const IAabb u = unionBox(pool[i].box, pool[j].box);
+				const uint32_t binIndex = static_cast<uint32_t>(binNodes.size());
+				binNodes.push_back(BinNode{ u, pool[i].ref, pool[j].ref });
+				pool[i] = NodeItem{ u, pool[i].key, pool[i].id, binIndex };
+				dead[j] = 1;
+				merges += 1;
+			}
+
+			uint32_t w = 0;
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				if (dead[i] != 0)
+				{
+					continue;
+				}
+				if (w != i)
+				{
+					pool[w] = pool[i];
+				}
+				w += 1;
+			}
+			pool.resize(w);
+			return merges;
+		}
+
+		void largestAreaChildren(const BuildCtx& ctx, const std::vector<BinNode>& binNodes, std::vector<uint32_t>& children)
+		{
+			while (children.size() < ctx.params.bvhWidth)
+			{
+				size_t openAt = children.size();
+				uint64_t openArea = 0;
+				for (size_t c = 0; c < children.size(); ++c)
+				{
+					if (!isNodeRef(children[c]))
+					{
+						continue;
+					}
+					SGH_VERIFY(children[c] < binNodes.size());
+					if (children[c] >= binNodes.size())
+					{
+						continue;
+					}
+					const uint64_t area = surfaceArea(binNodes[children[c]].box);
+					if (area > openArea)
+					{
+						openAt = c;
+						openArea = area;
+					}
+				}
+				if (openAt == children.size())
+				{
+					break;
+				}
+				const BinNode& opened = binNodes[children[openAt]];
+				children[openAt] = opened.left;
+				children.insert(children.begin() + static_cast<std::ptrdiff_t>(openAt) + 1, opened.right);
+			}
+		}
+
+		bool planCostDpFold(const BuildCtx& ctx, const std::vector<BinNode>& binNodes, FoldPlan& plan)
+		{
+			const uint32_t width = ctx.params.bvhWidth;
+			const bool plannable = width >= 2 && width <= NODE_WIDTH && !binNodes.empty();
+			SGH_VERIFY(plannable);
+			if (!plannable)
+			{
+				return false;
+			}
+			const uint32_t binCount = static_cast<uint32_t>(binNodes.size());
+			const size_t entryCount = static_cast<size_t>(binCount) * width;
+			plan.width = width;
+			plan.cost.assign(entryCount, 0.0);
+			plan.rootCount.assign(entryCount, 0);
+			plan.split.assign(entryCount, 0);
+
+			const auto childCost = [&plan, width](uint32_t ref, uint32_t roots)
+			{
+				return isNodeRef(ref) ? plan.cost[static_cast<size_t>(ref) * width + roots - 1] : 0.0;
+			};
+
+			for (uint32_t b = 0; b < binCount; ++b)
+			{
+				const BinNode& binary = binNodes[b];
+				const bool childrenPrecede = (!isNodeRef(binary.left) || binary.left < b) && (!isNodeRef(binary.right) || binary.right < b);
+				SGH_VERIFY(childrenPrecede);
+				if (!childrenPrecede)
+				{
+					return false;
+				}
+
+				const size_t row = static_cast<size_t>(b) * width;
+				double distributed[NODE_WIDTH + 1] = {};
+				for (uint32_t i = 2; i <= width; ++i)
+				{
+					double bestCost = childCost(binary.left, 1) + childCost(binary.right, i - 1);
+					uint32_t bestLeftShare = 1;
+					for (uint32_t k = 2; k < i; ++k)
+					{
+						const double candidate = childCost(binary.left, k) + childCost(binary.right, i - k);
+						if (candidate < bestCost)
+						{
+							bestCost = candidate;
+							bestLeftShare = k;
+						}
+					}
+					distributed[i] = bestCost;
+					plan.split[row + i - 1] = static_cast<uint8_t>(bestLeftShare);
+				}
+
+				plan.cost[row] = static_cast<double>(surfaceArea(binary.box)) + distributed[width];
+				plan.rootCount[row] = 1;
+				for (uint32_t i = 2; i <= width; ++i)
+				{
+					const size_t at = row + i - 1;
+					if (distributed[i] < plan.cost[at - 1])
+					{
+						plan.cost[at] = distributed[i];
+						plan.rootCount[at] = static_cast<uint8_t>(i);
+					}
+					else
+					{
+						plan.cost[at] = plan.cost[at - 1];
+						plan.rootCount[at] = plan.rootCount[at - 1];
+					}
+				}
+			}
+			return true;
+		}
+
+		void costDpChildren(const FoldPlan& plan, const std::vector<BinNode>& binNodes, uint32_t bin, std::vector<uint32_t>& children)
+		{
+			children.clear();
+			const uint32_t width = plan.width;
+			const size_t entryCount = binNodes.size() * width;
+			const bool planCoversBin = width >= 2 && width <= NODE_WIDTH && bin < binNodes.size()
+				&& plan.rootCount.size() == entryCount && plan.split.size() == entryCount;
+			SGH_VERIFY(planCoversBin);
+			if (!planCoversBin)
+			{
+				return;
+			}
+			const uint32_t rootLeftShare = plan.split[static_cast<size_t>(bin) * width + width - 1];
+			const bool validRootShare = rootLeftShare >= 1 && rootLeftShare < width;
+			SGH_VERIFY(validRootShare);
+			if (!validRootShare)
+			{
+				return;
+			}
+
+			std::vector<FoldCut> work;
+			work.push_back(FoldCut{ binNodes[bin].right, width - rootLeftShare });
+			work.push_back(FoldCut{ binNodes[bin].left, rootLeftShare });
+			while (!work.empty())
+			{
+				const FoldCut cut = work.back();
+				work.pop_back();
+				if (!isNodeRef(cut.ref))
+				{
+					children.push_back(cut.ref);
+					continue;
+				}
+				const bool cutInPlan = cut.ref < binNodes.size() && cut.roots >= 1 && cut.roots <= width;
+				SGH_VERIFY(cutInPlan);
+				if (!cutInPlan)
+				{
+					children.clear();
+					return;
+				}
+				const size_t row = static_cast<size_t>(cut.ref) * width;
+				const uint32_t used = plan.rootCount[row + cut.roots - 1];
+				const bool validUse = used >= 1 && used <= cut.roots;
+				SGH_VERIFY(validUse);
+				if (!validUse)
+				{
+					children.clear();
+					return;
+				}
+				if (used == 1)
+				{
+					children.push_back(cut.ref);
+					continue;
+				}
+				const uint32_t leftShare = plan.split[row + used - 1];
+				const bool validShare = leftShare >= 1 && leftShare < used;
+				SGH_VERIFY(validShare);
+				if (!validShare)
+				{
+					children.clear();
+					return;
+				}
+				work.push_back(FoldCut{ binNodes[cut.ref].right, used - leftShare });
+				work.push_back(FoldCut{ binNodes[cut.ref].left, leftShare });
+			}
+		}
+
+		uint64_t foldBinaryTree(BuildCtx& ctx, const std::vector<BinNode>& binNodes, uint32_t rootBin, const FoldPlan* plan)
+		{
+			uint64_t filledLanes = 0;
+			std::vector<FoldEntry> stack;
+			stack.push_back(FoldEntry{ rootBin, NO_PATCH, 1 });
+			while (!stack.empty())
+			{
+				const FoldEntry entry = stack.back();
+				stack.pop_back();
+				SGH_VERIFY(entry.bin < binNodes.size());
+				if (entry.bin >= binNodes.size())
+				{
+					continue;
+				}
+
+				const uint32_t wideIndex = static_cast<uint32_t>(ctx.nodes.size());
+				if (entry.patchIndex != NO_PATCH)
+				{
+					SGH_VERIFY(entry.patchIndex < ctx.childRefs.size());
+					if (entry.patchIndex >= ctx.childRefs.size())
+					{
+						continue;
+					}
+					ctx.childRefs[entry.patchIndex] = wideIndex;
+				}
+
+				const BinNode& binary = binNodes[entry.bin];
+				std::vector<uint32_t> children{ binary.left, binary.right };
+				if (plan == nullptr)
+				{
+					largestAreaChildren(ctx, binNodes, children);
+				}
+				else
+				{
+					costDpChildren(*plan, binNodes, entry.bin, children);
+				}
+
+				const bool validFanout = children.size() >= 2 && children.size() <= ctx.params.bvhWidth && children.size() <= NODE_WIDTH;
+				SGH_VERIFY(validFanout);
+				if (!validFanout)
+				{
+					continue;
+				}
+
+				BvhNode node;
+				node.box = binary.box;
+				node.firstChild = static_cast<uint32_t>(ctx.childRefs.size());
+				node.childCount = static_cast<uint8_t>(children.size());
+				ctx.nodes.push_back(node);
+				ctx.childRefs.insert(ctx.childRefs.end(), children.begin(), children.end());
+				filledLanes += children.size();
+#if ENGINE_VALIDATOR_ON
+				if (ctx.params.verbose)
+				{
+					ctx.stats.foldCost += static_cast<double>(surfaceArea(binary.box));
+					ctx.stats.nodeFill[children.size()] += 1;
+					ctx.stats.treeDepth = (std::max)(ctx.stats.treeDepth, entry.depth);
+				}
+#endif // ENGINE_VALIDATOR_ON
+
+				for (size_t c = children.size(); c > 0; --c)
+				{
+					const uint32_t child = children[c - 1];
+					if (isNodeRef(child))
+					{
+						stack.push_back(FoldEntry{ child, node.firstChild + static_cast<uint32_t>(c - 1), entry.depth + 1 });
+					}
+				}
+			}
+			return filledLanes;
+		}
+
+		void buildNodePass(BuildCtx& ctx)
+		{
+			std::vector<NodeItem> pool = seedNodePool(ctx);
+			SGH_VERIFY(!pool.empty());
+			if (pool.empty())
+			{
+				return;
+			}
+			if (pool.size() == 1)
+			{
+				ctx.rootRef = pool.front().ref;
+				return;
+			}
+
+#if ENGINE_VALIDATOR_ON
+			const bool verbose = ctx.params.verbose;
+			std::chrono::steady_clock::time_point passStart{};
+			if (verbose)
+			{
+				passStart = std::chrono::steady_clock::now();
+			}
+#endif // ENGINE_VALIDATOR_ON
+			const uint32_t initialSize = static_cast<uint32_t>(pool.size());
+			std::vector<BinNode> binNodes;
+			binNodes.reserve(initialSize - 1);
+			for (uint32_t round = 0; round < initialSize && pool.size() >= 2; ++round)
+			{
+				std::vector<BestCand> best(pool.size());
+				findBestInWindow(ctx, pool, best);
+				const uint32_t merges = mergeMutualPairs(pool, best, binNodes);
+				SGH_VERIFY(merges >= 1);
+#if ENGINE_VALIDATOR_ON
+				if (verbose)
+				{
+					ctx.stats.nodeRounds += 1;
+				}
+#endif // ENGINE_VALIDATOR_ON
+			}
+
+			const bool singleTree = pool.size() == 1 && binNodes.size() == static_cast<size_t>(initialSize) - 1;
+			SGH_VERIFY(singleTree);
+			if (!singleTree)
+			{
+				return;
+			}
+
+#if ENGINE_VALIDATOR_ON
+			std::chrono::steady_clock::time_point foldStart{};
+			if (verbose)
+			{
+				foldStart = std::chrono::steady_clock::now();
+			}
+#endif // ENGINE_VALIDATOR_ON
+			const uint32_t rootBin = pool.front().ref;
+			uint64_t filledLanes = 0;
+			if (ctx.params.foldMethod == FoldMethod::CostDp)
+			{
+				FoldPlan plan;
+				const bool planned = planCostDpFold(ctx, binNodes, plan);
+				SGH_VERIFY(planned);
+				if (!planned)
+				{
+					return;
+				}
+				filledLanes = foldBinaryTree(ctx, binNodes, rootBin, &plan);
+#if ENGINE_VALIDATOR_ON
+				if (verbose && rootBin < binNodes.size())
+				{
+					const double plannedCost = plan.cost[static_cast<size_t>(rootBin) * plan.width];
+					SGH_VERIFY(std::abs(ctx.stats.foldCost - plannedCost) <= 1e-9 * (std::max)(1.0, plannedCost));
+				}
+#endif // ENGINE_VALIDATOR_ON
+			}
+			else
+			{
+				filledLanes = foldBinaryTree(ctx, binNodes, rootBin, nullptr);
+			}
+#if ENGINE_VALIDATOR_ON
+			if (verbose)
+			{
+				ctx.stats.foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - foldStart).count();
+			}
+#endif // ENGINE_VALIDATOR_ON
+			ctx.rootRef = 0;
+
+			SGH_VERIFY(filledLanes + 1 == ctx.nodes.size() + ctx.groups.size() + ctx.leaves.size());
+
+#if ENGINE_VALIDATOR_ON
+			if (verbose)
+			{
+				ctx.stats.nodePassMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - passStart).count();
+			}
+#endif // ENGINE_VALIDATOR_ON
+		}
+
+		void renumberDfs(BuildCtx& ctx)
+		{
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+
+			std::vector<uint32_t> dfsOrder;
+			dfsOrder.reserve(groupCount);
+			std::vector<uint32_t> dfsInsts;
+			dfsInsts.reserve(ctx.leaves.size());
+			std::vector<uint8_t> seen(groupCount, 0);
+			uint32_t preorderCount = 0;
+
+			std::vector<uint32_t> stack;
+			stack.push_back(ctx.rootRef);
+			while (!stack.empty())
+			{
+				const uint32_t ref = stack.back();
+				stack.pop_back();
+
+				if ((ref & CHILD_LEAF_BIT) != 0)
+				{
+					const uint32_t g = ref & ~CHILD_LEAF_BIT;
+					SGH_VERIFY(g < groupCount);
+					if (g >= groupCount)
+					{
+						continue;
+					}
+					SGH_VERIFY(seen[g] == 0);
+					if (seen[g] != 0)
+					{
+						continue;
+					}
+					seen[g] = 1;
+					dfsOrder.push_back(g);
+				}
+				else if ((ref & CHILD_INST_BIT) != 0)
+				{
+					const uint32_t k = ref & ~CHILD_INST_BIT;
+					SGH_VERIFY(k < N);
+					if (k >= N)
+					{
+						continue;
+					}
+					dfsInsts.push_back(k);
+				}
+				else
+				{
+					const bool inPreorder = ref < nodeCount && ref == preorderCount;
+					SGH_VERIFY(inPreorder);
+					if (!inPreorder)
+					{
+						continue;
+					}
+					preorderCount += 1;
+					const BvhNode& node = ctx.nodes[ref];
+					for (uint32_t j = node.childCount; j > 0; --j)
+					{
+						stack.push_back(ctx.childRefs[node.firstChild + j - 1]);
+					}
+				}
+			}
+			const bool walkComplete = dfsOrder.size() == groupCount && dfsInsts.size() == ctx.leaves.size() && preorderCount == nodeCount;
+			SGH_VERIFY(walkComplete);
+			if (!walkComplete)
+			{
+				return;
+			}
+
+			std::vector<uint32_t> newIdx(groupCount, 0);
+			for (uint32_t pos = 0; pos < groupCount; ++pos)
+			{
+				newIdx[dfsOrder[pos]] = pos;
+			}
+
+			std::vector<FinalGroup> reordered(groupCount);
+			for (uint32_t pos = 0; pos < groupCount; ++pos)
+			{
+				reordered[pos] = std::move(ctx.groups[dfsOrder[pos]]);
+			}
+			ctx.groups = std::move(reordered);
+
+			for (uint32_t& ref : ctx.childRefs)
+			{
+				if ((ref & CHILD_LEAF_BIT) != 0)
+				{
+					ref = CHILD_LEAF_BIT | newIdx[ref & ~CHILD_LEAF_BIT];
+				}
+			}
+			if ((ctx.rootRef & CHILD_LEAF_BIT) != 0)
+			{
+				ctx.rootRef = CHILD_LEAF_BIT | newIdx[ctx.rootRef & ~CHILD_LEAF_BIT];
+			}
+
+			ctx.groupInstBegin.assign(groupCount, 0);
+			ctx.slotInst.clear();
+			ctx.slotInst.reserve(N);
+			ctx.slotOf.assign(N, UINT32_MAX);
+			for (uint32_t g = 0; g < groupCount; ++g)
+			{
+				ctx.groupInstBegin[g] = static_cast<uint32_t>(ctx.slotInst.size());
+				for (const uint32_t k : ctx.groups[g].members)
+				{
+					SGH_VERIFY(k < N);
+					if (k >= N)
+					{
+						continue;
+					}
+					const uint32_t slot = static_cast<uint32_t>(ctx.slotInst.size());
+					SGH_VERIFY(ctx.slotOf[k] == UINT32_MAX);
+					if (ctx.slotOf[k] != UINT32_MAX)
+					{
+						continue;
+					}
+					ctx.slotOf[k] = slot;
+					ctx.slotInst.push_back(k);
+				}
+			}
+			ctx.chunkSlotCount = static_cast<uint32_t>(ctx.slotInst.size());
+			for (const uint32_t k : dfsInsts)
+			{
+				const uint32_t slot = static_cast<uint32_t>(ctx.slotInst.size());
+				SGH_VERIFY(ctx.slotOf[k] == UINT32_MAX);
+				if (ctx.slotOf[k] != UINT32_MAX)
+				{
+					continue;
+				}
+				ctx.slotOf[k] = slot;
+				ctx.slotInst.push_back(k);
+			}
+			SGH_VERIFY(ctx.slotInst.size() == N);
+			if (ctx.slotInst.size() != N)
+			{
+				return;
+			}
+
+			for (uint32_t& ref : ctx.childRefs)
+			{
+				if ((ref & CHILD_INST_BIT) != 0)
+				{
+					ref = CHILD_INST_BIT | ctx.slotOf[ref & ~CHILD_INST_BIT];
+				}
+			}
+			if ((ctx.rootRef & CHILD_INST_BIT) != 0)
+			{
+				ctx.rootRef = CHILD_INST_BIT | ctx.slotOf[ctx.rootRef & ~CHILD_INST_BIT];
+			}
+		}
+
 
 		}
 		{
