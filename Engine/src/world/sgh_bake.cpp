@@ -1,5 +1,6 @@
 #include <world/sgh_bake.hpp>
 #include "sgh_internal.hpp"
+#include <system/logger.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -2380,7 +2381,133 @@ namespace sgh
 
 		void assertInvariants(const BuildCtx& ctx)
 		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+			const uint32_t W = ctx.params.bvhWidth;
 
+			const bool tablesComplete = ctx.groupInstBegin.size() == groupCount && ctx.slotInst.size() == N && ctx.slotOf.size() == N;
+			SGH_VERIFY(tablesComplete);
+			if (!tablesComplete)
+			{
+				return;
+			}
+
+			for (uint32_t g = 0; g < groupCount; ++g)
+			{
+				const FinalGroup& fg = ctx.groups[g];
+				const uint32_t size = static_cast<uint32_t>(fg.members.size());
+				SGH_VERIFY(size >= 2 && size <= GROUP_MAX);
+
+				SGH_VERIFY(fg.level < ctx.levelCount);
+				if (fg.level < ctx.levelCount)
+				{
+					const int64_t levelSize = static_cast<int64_t>(1) << levelExpOf(ctx, fg.level);
+					for (int a = 0; a < 3; ++a)
+					{
+						SGH_VERIFY(static_cast<int64_t>(fg.box.mx[a]) - fg.box.mn[a] <= levelSize);
+					}
+				}
+
+				int64_t minLongest = (std::numeric_limits<int64_t>::max)();
+				int64_t maxLongest = 0;
+				bool membersValid = size > 0;
+				bool memberUnionStarted = false;
+				IAabb memberUnion{};
+				for (const uint32_t k : fg.members)
+				{
+					SGH_VERIFY(k < N);
+					if (k >= N)
+					{
+						membersValid = false;
+						continue;
+					}
+					const InstRec& r = ctx.inst[k];
+					memberUnion = memberUnionStarted ? unionBox(memberUnion, r.box) : r.box;
+					memberUnionStarted = true;
+					SGH_VERIFY(r.level <= fg.level);
+					const int64_t memberLength = longestAxis(r.box);
+					minLongest = (std::min)(minLongest, memberLength);
+					maxLongest = (std::max)(maxLongest, memberLength);
+				}
+				if (membersValid)
+				{
+					SGH_VERIFY(sameBounds(fg.box, memberUnion));
+				}
+				SGH_VERIFY(maxLongest <= static_cast<int64_t>(MERGE_SIZE_RATIO) * minLongest);
+
+				if (g == 0)
+				{
+					SGH_VERIFY(ctx.groupInstBegin[0] == 0);
+				}
+				const uint32_t groupEnd = ctx.groupInstBegin[g] + size;
+				const uint32_t expectedEnd = (g + 1 < groupCount) ? ctx.groupInstBegin[g + 1] : ctx.chunkSlotCount;
+				SGH_VERIFY(groupEnd == expectedEnd);
+			}
+
+			for (uint32_t s = 0; s < N; ++s)
+			{
+				SGH_VERIFY(ctx.slotInst[s] < N);
+				if (ctx.slotInst[s] < N)
+				{
+					SGH_VERIFY(ctx.slotOf[ctx.slotInst[s]] == s);
+				}
+			}
+			for (uint32_t k = 0; k < N; ++k)
+			{
+				SGH_VERIFY(ctx.slotOf[k] < N);
+				if (ctx.slotOf[k] < N)
+				{
+					SGH_VERIFY(ctx.slotInst[ctx.slotOf[k]] == k);
+				}
+			}
+
+			for (uint32_t n = 0; n < nodeCount; ++n)
+			{
+				const BvhNode& node = ctx.nodes[n];
+				SGH_VERIFY(node.childCount >= 2 && node.childCount <= W);
+				SGH_VERIFY(static_cast<size_t>(node.firstChild) + node.childCount <= ctx.childRefs.size());
+				if (static_cast<size_t>(node.firstChild) + node.childCount > ctx.childRefs.size())
+				{
+					continue;
+				}
+
+				bool childrenValid = node.childCount > 0;
+				IAabb childUnion{};
+				for (uint32_t c = 0; c < node.childCount; ++c)
+				{
+					const uint32_t ref = ctx.childRefs[node.firstChild + c];
+					bool refValid = false;
+					if ((ref & CHILD_LEAF_BIT) != 0)
+					{
+						const uint32_t g = ref & ~CHILD_LEAF_BIT;
+						SGH_VERIFY(g < groupCount);
+						refValid = g < groupCount;
+					}
+					else if ((ref & CHILD_INST_BIT) != 0)
+					{
+						const uint32_t slot = ref & ~CHILD_INST_BIT;
+						SGH_VERIFY(slot < N);
+						refValid = slot < N && ctx.slotInst[slot] < N;
+					}
+					else
+					{
+						SGH_VERIFY(ref > n && ref < nodeCount);
+						refValid = ref > n && ref < nodeCount;
+					}
+					if (!refValid)
+					{
+						childrenValid = false;
+						continue;
+					}
+					const IAabb& childBox = refBox(ctx, ref);
+					childUnion = (c == 0) ? childBox : unionBox(childUnion, childBox);
+				}
+				if (childrenValid)
+				{
+					SGH_VERIFY(sameBounds(node.box, childUnion));
+				}
+			}
 		}
 
 		const FloatBox& refFloatBox(const BuildCtx& ctx, uint32_t ref)
