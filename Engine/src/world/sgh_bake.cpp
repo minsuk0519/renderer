@@ -378,7 +378,7 @@ namespace sgh
 			std::vector<uint32_t> slotOf;
 			std::vector<uint32_t> slotInst;
 			std::vector<uint32_t> groupInstBegin;
-			std::vector<Node> wideNodes;
+			std::vector<Node> finalNodes;
 			std::vector<FloatBox> instFloat;
 			std::vector<FloatBox> groupFloat;
 			std::vector<FloatBox> nodeFloat;
@@ -2605,12 +2605,189 @@ namespace sgh
 			}
 		}
 
-		void buildWideNodes(BuildCtx& ctx)
+		void finalizeData(BuildCtx& ctx)
 		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+
+			ctx.finalNodes.assign(nodeCount, Node{});
+			std::vector<SubtreeCount> nodeCounts(nodeCount);
+
+			for (uint32_t remaining = nodeCount; remaining > 0; --remaining)
+			{
+				const uint32_t n = remaining - 1;
+				const BvhNode& node = ctx.nodes[n];
+				TC_ASSERT(hasValidChildSpan(ctx, node));
+				for (uint32_t k = 0; k < node.childCount; ++k)
+				{
+					const uint32_t ref = ctx.childRefs[node.firstChild + k];
+					TC_ASSERT(isValidChildRef(ref, n, nodeCount, groupCount, N));
+					const SubtreeCount child = subtreeCount(ref, nodeCounts);
+					nodeCounts[n].groups += child.groups;
+					nodeCounts[n].leaves += child.leaves;
+				}
+			}
+
+			if (nodeCount > 0)
+			{
+				ctx.finalNodes[0].groupBegin[0] = 0;
+				ctx.finalNodes[0].leafBegin[0] = ctx.chunkSlotCount;
+			}
+
+			for (uint32_t n = 0; n < nodeCount; ++n)
+			{
+				const BvhNode& node = ctx.nodes[n];
+				Node& wide = ctx.finalNodes[n];
+				TC_ASSERT(hasValidChildSpan(ctx, node));
+
+				for (uint32_t k = 0; k < NODE_WIDTH; ++k)
+				{
+					setLaneBox(wide, k, emptyLaneBox());
+					wide.childRef[k] = CHILD_EMPTY;
+					SubtreeCount lane;
+
+					if (k < node.childCount)
+					{
+						const uint32_t ref = ctx.childRefs[node.firstChild + k];
+						TC_ASSERT(isValidChildRef(ref, n, nodeCount, groupCount, N));
+						setLaneBox(wide, k, refFloatBox(ctx, ref));
+						wide.childRef[k] = ref;
+						lane = subtreeCount(ref, nodeCounts);
+						if (isNodeRef(ref))
+						{
+							ctx.finalNodes[ref].groupBegin[0] = wide.groupBegin[k];
+							ctx.finalNodes[ref].leafBegin[0] = wide.leafBegin[k];
+						}
+					}
+
+					wide.groupBegin[k + 1] = wide.groupBegin[k] + lane.groups;
+					wide.leafBegin[k + 1] = wide.leafBegin[k] + lane.leaves;
+				}
+			}
 		}
-		void assertWideNodes(const BuildCtx& ctx)
+
+		void assertFinalizedData(const BuildCtx& ctx)
 		{
+			const uint32_t N = static_cast<uint32_t>(ctx.inst.size());
+			const uint32_t groupCount = static_cast<uint32_t>(ctx.groups.size());
+			const uint32_t nodeCount = static_cast<uint32_t>(ctx.nodes.size());
+
+			SGH_VERIFY(ctx.finalNodes.size() == ctx.nodes.size());
+			if (ctx.finalNodes.size() != ctx.nodes.size())
+			{
+				return;
+			}
+			const bool polished = ctx.instFloat.size() == N && ctx.groupFloat.size() == groupCount && ctx.nodeFloat.size() == nodeCount;
+			SGH_VERIFY(polished);
+			if (!polished)
+			{
+				return;
+			}
+
+			for (uint32_t g = 0; g < groupCount; ++g)
+			{
+				FloatBox memberUnion = emptyLaneBox();
+				for (const uint32_t member : ctx.groups[g].members)
+				{
+					TC_ASSERT(member < N);
+					memberUnion = unionFloatBox(memberUnion, ctx.instFloat[member]);
+				}
+				SGH_VERIFY(sameBounds(ctx.groupFloat[g], memberUnion));
+			}
+
+			for (uint32_t n = 0; n < nodeCount; ++n)
+			{
+				const BvhNode& node = ctx.nodes[n];
+				const Node& wide = ctx.finalNodes[n];
+				SGH_VERIFY(hasValidChildSpan(ctx, node));
+				if (!hasValidChildSpan(ctx, node))
+				{
+					continue;
+				}
+
+				bool childFloatBoxesValid = true;
+				FloatBox childFloatUnion = emptyLaneBox();
+				for (uint32_t k = 0; k < NODE_WIDTH; ++k)
+				{
+					const uint32_t ref = wide.childRef[k];
+					if (k >= node.childCount)
+					{
+						continue;
+					}
+					const FloatBox lane = laneBox(wide, k);
+
+					SGH_VERIFY(ref == ctx.childRefs[node.firstChild + k]);
+					const bool validRef = isValidChildRef(ref, n, nodeCount, groupCount, N);
+					SGH_VERIFY(validRef);
+					if (!validRef)
+					{
+						childFloatBoxesValid = false;
+						continue;
+					}
+					childFloatUnion = unionFloatBox(childFloatUnion, refFloatBox(ctx, ref));
+					SGH_VERIFY(sameBounds(lane, refFloatBox(ctx, ref)));
+					SGH_VERIFY(containsFloatBox(toFloatBox(refBox(ctx, ref)), lane));
+				}
+				if (childFloatBoxesValid)
+				{
+					SGH_VERIFY(sameBounds(ctx.nodeFloat[n], childFloatUnion));
+				}
+			}
+
+			const bool validRoot = (nodeCount > 0) ? (ctx.rootRef == 0) : isValidChildRef(ctx.rootRef, 0, 0, groupCount, N);
+			SGH_VERIFY(validRoot);
+			if (!validRoot)
+			{
+				return;
+			}
+			const FloatBox rootBox = rootFloatBox(ctx);
+			SGH_VERIFY(containsFloatBox(toFloatBox(refBox(ctx, ctx.rootRef)), rootBox));
+			for (uint32_t k = 0; k < N; ++k)
+			{
+				SGH_VERIFY(containsSource(ctx.instFloat[k], ctx.inst[k]));
+				SGH_VERIFY(containsFloatBox(toFloatBox(ctx.inst[k].box), ctx.instFloat[k]));
+			}
 		}
+
+#if ENGINE_VALIDATOR_ON
+		void measureBoundsShrink(const BuildCtx& ctx, BuildStats& stats)
+		{
+			for (const Node& wide : ctx.finalNodes)
+			{
+				for (uint32_t k = 0; k < NODE_WIDTH; ++k)
+				{
+					const uint32_t ref = wide.childRef[k];
+					if (ref == CHILD_EMPTY)
+					{
+						continue;
+					}
+					stats.laneAreaQuantized += floatBoxArea(toFloatBox(refBox(ctx, ref)));
+					stats.laneAreaFinal += floatBoxArea(laneBox(wide, k));
+				}
+			}
+			if (ctx.rootRef != CHILD_EMPTY)
+			{
+				stats.laneAreaQuantized += floatBoxArea(toFloatBox(refBox(ctx, ctx.rootRef)));
+				stats.laneAreaFinal += floatBoxArea(rootFloatBox(ctx));
+			}
+
+			SGH_VERIFY(ctx.instFloat.size() == ctx.inst.size());
+			if (ctx.instFloat.size() != ctx.inst.size())
+			{
+				return;
+			}
+			for (size_t k = 0; k < ctx.inst.size(); ++k)
+			{
+				stats.instanceAreaQuantized += floatBoxArea(toFloatBox(ctx.inst[k].box));
+				stats.instanceAreaFinal += floatBoxArea(ctx.instFloat[k]);
+			}
+
+			SGH_VERIFY(stats.laneAreaFinal <= stats.laneAreaQuantized);
+			SGH_VERIFY(stats.instanceAreaFinal <= stats.instanceAreaQuantized);
+		}
+
+#endif // ENGINE_VALIDATOR_ON
 	namespace
 	{
 		bool failBuildOnInvariantFailures(const BuildFailureCounter& counter, BuildResult& result)
@@ -2721,12 +2898,12 @@ namespace sgh
 			{
 				return result;
 			}
-			buildWideNodes(ctx);
+			finalizeData(ctx);
 			if (failBuildOnInvariantFailures(failureCounter, result))
 			{
 				return result;
 			}
-			assertWideNodes(ctx);
+			assertFinalizedData(ctx);
 			if (failBuildOnInvariantFailures(failureCounter, result))
 			{
 				return result;
