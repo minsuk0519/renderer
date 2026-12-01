@@ -171,8 +171,9 @@ bool renderer::init(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Micro
 	viewInfoBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * sizeof(float) * 10, 1, buf::GBF_SRV, buf::RESOURCE_UPLOAD, DXGI_FORMAT_R32_TYPELESS);
 	materialBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * sizeof(float) * 5, 1, buf::GBF_SRV, buf::RESOURCE_UPLOAD, DXGI_FORMAT_R32_TYPELESS);
 	instanceListBuffer = e_globBufAllocator.alloc(nullptr, instlist::INSTLIST_BYTES, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
-	instanceLastVisibleBuffer = e_globBufAllocator.alloc(nullptr, instlist::LAST_VISIBLE_BYTES, 1, buf::GBF_UAV, 0);
-	cullInstanceBuffer = e_globBufAllocator.alloc(nullptr, instlist::CULL_INSTANCES_BYTES, 1, buf::GBF_SRV, buf::RESOURCE_UPLOAD, DXGI_FORMAT_R32_TYPELESS);
+	sghFrameBuffer = e_globBufAllocator.alloc(nullptr, instlist::FRAME_BYTES, 1, buf::GBF_SRV, buf::RESOURCE_UPLOAD, DXGI_FORMAT_R32_TYPELESS);
+	sghStaticBuffer = e_globBufAllocator.alloc(nullptr, instlist::STATIC_BYTES, 1, buf::GBF_SRV, buf::RESOURCE_UPLOAD, DXGI_FORMAT_R32_TYPELESS);
+	sghStateBuffer = e_globBufAllocator.alloc(nullptr, instlist::STATE_BYTES, 1, buf::GBF_UAV, 0);
 
 #if ENGINE_DEBUG_BUFFER
 	outDebugBuffer = e_globBufAllocator.alloc(nullptr, 65536 * 1024 * sizeof(uint), 1, buf::GBF_UAV, 0);
@@ -431,8 +432,6 @@ bool renderer::createFrameResources()
 		render::getpipelinestate(render::PSO_CULLCLUSTER)->setCommandSignature(sigData[1]);
 		render::getpipelinestate(render::PSO_RASTERIZER)->setCommandSignature(sigData[2]);
 		render::getpipelinestate(render::PSO_CULLCLUSTER_POST)->setCommandSignature(sigData[1]);
-		render::getpipelinestate(render::PSO_UPLOADLOCALOBJ)->setCommandSignature(sigData[1]);
-		render::getpipelinestate(render::PSO_UPLOADPOSTOBJ)->setCommandSignature(sigData[1]);
 
 		sigData[3].push_back({ D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, CBV_VISBUFFER_MATERIALID, 1 });
 
@@ -609,14 +608,17 @@ void renderer::guiCullingSetting()
 
 	const cullStats& stats = getCullStats();
 
-	uint frustumCulledInstances = 0;
+	uint culledInstances = 0;
 	if (stats.instancesTotal > stats.instancesPass1 + stats.instancesPass2)
 	{
-		frustumCulledInstances = stats.instancesTotal - stats.instancesPass1 - stats.instancesPass2;
+		culledInstances = stats.instancesTotal - stats.instancesPass1 - stats.instancesPass2;
 	}
 
-	ImGui::Text("Instances: total=%u  frustumCulled=%u  pass1=%u  pass2=%u",
-		stats.instancesTotal, frustumCulledInstances, stats.instancesPass1, stats.instancesPass2);
+	ImGui::Text("Instances: total=%u culled=%u pass1=%u pass2=%u",
+		stats.instancesTotal, culledInstances, stats.instancesPass1, stats.instancesPass2);
+	ImGui::Text("SGH: groups visible=%u/%u leaves visible=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
+		stats.groupsVisible, stats.groupsTotal, stats.leavesVisible,
+		stats.sghMembersPass1, stats.sghPass2Candidates, stats.sghGroupsDeferred);
 
 	if (ImGui::BeginTable("cullStats", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
 	{
@@ -800,8 +802,6 @@ void renderer::preDraw([[maybe_unused]] float dt)
 #if ENGINE_DEBUG_READBACK
 	debugSubsystem.update();
 #endif // ENGINE_DEBUG_READBACK
-
-	e_globWorld.getMainCam()->updateView();
 }
 
 void renderer::setUpTerrain()
@@ -1028,7 +1028,53 @@ void renderer::draw([[maybe_unused]] float dt)
 		materialBuffer->unmapBuffer();
 	}
 
-	bool hzbCullEnable = false;
+	const uint sghVersion = e_globWorld.getSghVersion();
+	if (sghUploadedVersion != sghVersion)
+	{
+		unsigned char* sghStaticDataPtr = nullptr;
+		if (sghStaticBuffer->mapBuffer(&sghStaticDataPtr))
+		{
+			e_globWorld.writeSghStatic(sghStaticDataPtr);
+			sghStaticBuffer->unmapBuffer();
+			sghUploadedVersion = sghVersion;
+		}
+	}
+
+	world::sghFrameCounts sghCounts;
+	unsigned char* sghFrameDataPtr = nullptr;
+	if (sghUploadedVersion == sghVersion && sghFrameBuffer->mapBuffer(&sghFrameDataPtr))
+	{
+		sghCounts = e_globWorld.writeSghFrameLists(sghFrameDataPtr);
+		sghFrameBuffer->unmapBuffer();
+	}
+
+	const uint sghGroupTotal = e_globWorld.getSghGroupTotal();
+	const uint sghSlotTotal = e_globWorld.getSghSlotTotal();
+	const uint instCullDispatchCount = (sghCounts.candidateBound + instlist::INST_CULL_THREADS - 1) / instlist::INST_CULL_THREADS;
+	const uint uploadObjDispatchCount = (sghCounts.candidateBound + THREADS_NUM_CLUSTERS - 1) / THREADS_NUM_CLUSTERS;
+
+	cullStatsData.groupsVisible = sghCounts.visibleGroups;
+	cullStatsData.groupsTotal = sghGroupTotal;
+	cullStatsData.leavesVisible = sghCounts.visibleLeaves;
+
+	const bool hzbCullEnable = hzbReady && renderGuiSetting::hzbCullEnabled && e_globWorld.getMainCam()->hasPrevViewProj();
+
+	const auto sendSghCullData = [&](bool isPost, bool useHzb)
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(SRV_SGHCULL_FRAME, sghFrameBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_SGHCULL_STATIC, sghStaticBuffer, buf::GBF_SRV);
+		computeQueue->sendData(UAV_SGHCULL_STATE, sghStateBuffer, buf::GBF_UAV);
+		computeQueue->sendData(SRV_CULLING_HZB, hzbDepth, buf::GBF_SRV);
+		computeQueue->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
+
+		uint hzbConsts[4] = { e_globWindow.width(), e_globWindow.height(), hzbMipCount, useHzb ? 1u : 0u };
+		computeQueue->sendData(CBV_CULLING_HZBCONST, 4, hzbConsts);
+
+		uint sghConsts[instlist::CULL_CONSTS_DWORDS] = { isPost ? 1u : 0u, sghCounts.visibleLeaves, sghCounts.visibleGroups, sghGroupTotal, sghSlotTotal };
+		computeQueue->sendData(CBV_SGHCULL_CONSTS, instlist::CULL_CONSTS_DWORDS, sghConsts);
+	};
 
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
@@ -1040,6 +1086,8 @@ void renderer::draw([[maybe_unused]] float dt)
 
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LIST, instanceListBuffer, buf::GBF_UAV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_SGHCULL_STATE, sghStateBuffer, buf::GBF_UAV);
 
 			computeCmdList->Dispatch(1, 1, 1);
 		}
@@ -1049,14 +1097,25 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
 	}
 
-	++instCullFrame;
-
-	unsigned char* cullInstanceDataPtr = nullptr;
-	const bool cullInstanceMapped = cullInstanceBuffer->mapBuffer(&cullInstanceDataPtr);
-	const uint cullInstanceCount = cullInstanceMapped ? e_globWorld.writeCullInstanceList(cullInstanceDataPtr) : 0u;
-	if (cullInstanceMapped)
 	{
-		cullInstanceBuffer->unmapBuffer();
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_GROUPCULL);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "GroupCull");
+
+			sendSghCullData(false, hzbCullEnable);
+
+			if (sghCounts.visibleGroups > 0)
+			{
+				computeCmdList->Dispatch(sghCounts.visibleGroups, 1, 1);
+			}
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
 	}
 
 	{
@@ -1067,16 +1126,13 @@ void renderer::draw([[maybe_unused]] float dt)
 		{
 			GPU_EVENT(computeCmdList.Get(), "InstCull");
 
+			sendSghCullData(false, hzbCullEnable);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LIST, instanceListBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LASTVISIBLE, instanceLastVisibleBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTCULL_INSTANCES, cullInstanceBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
 
-			uint cullConsts[instlist::CULL_CONSTS_DWORDS] = { cullInstanceCount, instCullFrame };
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_INSTCULL_CONSTS, instlist::CULL_CONSTS_DWORDS, cullConsts);
-
-			computeCmdList->Dispatch(1, 1, 1);
+			if (instCullDispatchCount > 0)
+			{
+				computeCmdList->Dispatch(instCullDispatchCount, 1, 1);
+			}
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1099,7 +1155,10 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
 
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_UPLOADLOCALOBJ)->getCmdSignature(), 1, instanceListBuffer->getResource(), instlist::OFF_PASS1_ARGS, nullptr, 0);
+			if (uploadObjDispatchCount > 0)
+			{
+				computeCmdList->Dispatch(uploadObjDispatchCount, 1, 1);
+			}
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1141,7 +1200,6 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
 
-			hzbCullEnable = hzbReady && renderGuiSetting::hzbCullEnabled && e_globWorld.getMainCam()->hasPrevViewProj();
 			uint hzbConsts[4] = { e_globWindow.width(), e_globWindow.height(), hzbMipCount, hzbCullEnable ? 1u : 0u };
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_HZBCONST, 4, hzbConsts);
 
@@ -1266,6 +1324,49 @@ void renderer::draw([[maybe_unused]] float dt)
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_GROUPCULL);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "GroupCull (Post)");
+
+			sendSghCullData(true, renderGuiSetting::hzbCullEnabled);
+
+			if (sghCounts.visibleGroups > 0)
+			{
+				computeCmdList->Dispatch(sghCounts.visibleGroups, 1, 1);
+			}
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_INSTCULL);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "InstCull (Post)");
+
+			sendSghCullData(true, renderGuiSetting::hzbCullEnabled);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LIST, instanceListBuffer, buf::GBF_UAV);
+
+			if (instCullDispatchCount > 0)
+			{
+				computeCmdList->Dispatch(instCullDispatchCount, 1, 1);
+			}
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
 		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_UPLOADPOSTOBJ);
 
 		{
@@ -1277,7 +1378,10 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
 
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_UPLOADPOSTOBJ)->getCmdSignature(), 1, instanceListBuffer->getResource(), instlist::OFF_PASS2_ARGS, nullptr, 0);
+			if (uploadObjDispatchCount > 0)
+			{
+				computeCmdList->Dispatch(uploadObjDispatchCount, 1, 1);
+			}
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1413,6 +1517,17 @@ void renderer::draw([[maybe_unused]] float dt)
 				CD3DX12_RESOURCE_BARRIER instToCommon = CD3DX12_RESOURCE_BARRIER::Transition(
 					instanceListBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 				computeCmdList->ResourceBarrier(1, &instToCommon);
+
+				CD3DX12_RESOURCE_BARRIER sghToCopySrc = CD3DX12_RESOURCE_BARRIER::Transition(
+					sghStateBuffer->getResource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				computeCmdList->ResourceBarrier(1, &sghToCopySrc);
+
+				computeCmdList->CopyBufferRegion(statsReadback->getResource(), render::DEBUG_READBACK_SGHCULL_OFFSET,
+					sghStateBuffer->getResource(), 0, render::DEBUG_READBACK_SGHCULL_BYTES);
+
+				CD3DX12_RESOURCE_BARRIER sghToCommon = CD3DX12_RESOURCE_BARRIER::Transition(
+					sghStateBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+				computeCmdList->ResourceBarrier(1, &sghToCommon);
 			}
 
 			render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1421,13 +1536,16 @@ void renderer::draw([[maybe_unused]] float dt)
 
 			{
 				unsigned char* statsPtr = nullptr;
-				if (statsReadback->mapReadbackBuffer(&statsPtr, render::DEBUG_READBACK_INSTCULL_OFFSET + render::DEBUG_READBACK_INSTCULL_BYTES))
+				if (statsReadback->mapReadbackBuffer(&statsPtr, render::DEBUG_READBACK_SGHCULL_OFFSET + render::DEBUG_READBACK_SGHCULL_BYTES))
 				{
 					uint slots[render::DEBUG_READBACK_STATS_BYTES / sizeof(uint)] = {};
 					memcpy(slots, statsPtr, render::DEBUG_READBACK_STATS_BYTES);
 
 					uint instCounts[2] = {};
 					memcpy(instCounts, statsPtr + render::DEBUG_READBACK_INSTCULL_OFFSET, sizeof(instCounts));
+
+						uint sghCounters[3] = {};
+						memcpy(sghCounters, statsPtr + render::DEBUG_READBACK_SGHCULL_OFFSET, sizeof(sghCounters));
 
 					statsReadback->unmapReadbackBuffer();
 
@@ -1448,6 +1566,9 @@ void renderer::draw([[maybe_unused]] float dt)
 					cullStatsData.instancesTotal = e_globWorld.objectNum;
 					cullStatsData.instancesPass1 = instCounts[0];
 					cullStatsData.instancesPass2 = instCounts[1];
+						cullStatsData.sghMembersPass1 = sghCounters[0];
+						cullStatsData.sghPass2Candidates = sghCounters[1];
+						cullStatsData.sghGroupsDeferred = sghCounters[2];
 					cullStatsData.hzbActive = hzbCullEnable;
 
 					const float survivorTotal =(float)(cullStatsData.pass1.clusterSurvivors + cullStatsData.pass2.clusterSurvivors);
@@ -1459,12 +1580,14 @@ void renderer::draw([[maybe_unused]] float dt)
 
 					if ((clusterStatsFrameCounter % 60) == 0)
 					{
-						char statsLog[512];
+						char statsLog[640];
 						snprintf(statsLog, sizeof(statsLog),
-							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u",
+							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u groups=%u leaves=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
 							cullStatsData.pass1.clusterCandidates, cullStatsData.pass1.clusterFrustumCulled, cullStatsData.pass1.clusterOccluded, cullStatsData.pass1.clusterSurvivors, cullStatsData.pass1.triCandidates, cullStatsData.pass1.triSurvivors,
 							cullStatsData.pass2.clusterCandidates, cullStatsData.pass2.clusterFrustumCulled, cullStatsData.pass2.clusterOccluded, cullStatsData.pass2.clusterSurvivors, cullStatsData.pass2.triCandidates, cullStatsData.pass2.triSurvivors,
-							cullStatsData.instancesTotal, cullStatsData.instancesPass1, cullStatsData.instancesPass2, cullStatsData.hzbActive ? 1u : 0u);
+							cullStatsData.instancesTotal, cullStatsData.instancesPass1, cullStatsData.instancesPass2, cullStatsData.hzbActive ? 1u : 0u,
+							cullStatsData.groupsVisible, cullStatsData.leavesVisible,
+							cullStatsData.sghMembersPass1, cullStatsData.sghPass2Candidates, cullStatsData.sghGroupsDeferred);
 						TC_LOG_INFO(statsLog);
 					}
 				}

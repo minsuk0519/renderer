@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <climits>
 #include <vector>
 #include <system/defines.hpp>
 #include <render/descriptorheap.hpp>
@@ -124,9 +125,10 @@ private:
 	buffer* viewInfoBuffer = nullptr;
 	buffer* materialBuffer = nullptr;
 	buffer* instanceListBuffer = nullptr;
-	buffer* instanceLastVisibleBuffer = nullptr;
-	buffer* cullInstanceBuffer = nullptr;
-	uint instCullFrame = 1;
+	buffer* sghFrameBuffer = nullptr;
+	buffer* sghStaticBuffer = nullptr;
+	buffer* sghStateBuffer = nullptr;
+	uint sghUploadedVersion = UINT_MAX;
 	buffer* clusterBoundBuffer = nullptr;
 	
 
@@ -160,6 +162,12 @@ private:
 		uint instancesTotal = 0;
 		uint instancesPass1 = 0;
 		uint instancesPass2 = 0;
+		uint groupsVisible = 0;
+		uint groupsTotal = 0;
+		uint leavesVisible = 0;
+		uint sghMembersPass1 = 0;
+		uint sghPass2Candidates = 0;
+		uint sghGroupsDeferred = 0;
 		bool hzbActive = false;
 	};
 

@@ -2,8 +2,11 @@
 
 #include <system/defines.hpp>
 #include <system/config.hpp>
+#include <world/sgh_format.hpp>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 #include <d3dx12.h>
 #include <wrl.h>
 #include <DirectXMath.h>
@@ -11,6 +14,11 @@
 class camera;
 class object;
 class world;
+
+namespace sgh
+{
+	struct WorldBounds;
+}
 
 namespace game
 {
@@ -24,9 +32,20 @@ public:
 	void update(float dt);
 	void close();
 
-	uint writeCullInstanceList(unsigned char* dst) const;
+	struct sghFrameCounts
+	{
+		uint visibleGroups = 0;
+		uint visibleLeaves = 0;
+		uint candidateBound = 0;
+	};
+
 	void uploadObjectInfo(void* viewInfoLoc, void* materialLoc);
 	uint writeInstanceBounds(unsigned char* dst) const;
+	sghFrameCounts writeSghFrameLists(unsigned char* dst) const;
+	void writeSghStatic(unsigned char* dst) const;
+	uint getSghVersion() const;
+	uint getSghGroupTotal() const;
+	uint getSghSlotTotal() const;
 
 	void setupScene();
 	void setupCam(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, bool forceMain, bool forceFull);
@@ -63,6 +82,14 @@ private:
 #endif // #if ENGINE_DEBUG_DEBUGCAM
 
 	uint selectedObjectIndex = 0;
+
+	bool loadSpatialHierarchy();
+	bool adoptHierarchy(const std::vector<uint8_t>& bytes, const std::vector<sgh::WorldBounds>& scene, std::string& error);
+	void dropHierarchy();
+
+	sgh::File sghRuntime;
+	bool sghReady = false;
+	uint sghVersion = 0;
 };
 
 extern world e_globWorld;

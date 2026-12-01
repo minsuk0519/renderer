@@ -156,12 +156,14 @@
 ////////////////////instance culling Buffer Begin
 //u9 instance list output
 #define UAV_INSTCULL_LIST					GET_HLSL_LOC_UAV(9)
-//u10 per-instance last visible frame stamp
-#define UAV_INSTCULL_LASTVISIBLE			GET_HLSL_LOC_UAV(10)
-//t3 CPU-written cull instance records (mesh halfExtent + packedID)
-#define SRV_INSTCULL_INSTANCES				GET_HLSL_LOC_SRV(3)
-//b3 instance cull constants (instanceCount, cullFrame)
-#define CBV_INSTCULL_CONSTS					GET_HLSL_LOC_CBV(3)
+//u10 SGH cull state: candidate counts, pass-1 and pass-2 candidate slots, pass-2 groups
+#define UAV_SGHCULL_STATE					GET_HLSL_LOC_UAV(10)
+//t3 CPU-written SGH frame lists: visible groups, visible leaf slots, packedID per slot
+#define SRV_SGHCULL_FRAME					GET_HLSL_LOC_SRV(3)
+//t4 SGH static data: instance boxes, group boxes, group slot table
+#define SRV_SGHCULL_STATIC					GET_HLSL_LOC_SRV(4)
+//b3 SGH cull constants (isPost, leafCount, visibleGroupCount, groupTotal, slotTotal)
+#define CBV_SGHCULL_CONSTS					GET_HLSL_LOC_CBV(3)
 ////////////////////instance culling Buffer Ends
 
 namespace instlist
@@ -169,21 +171,34 @@ namespace instlist
 	constexpr uint HEADER_BYTES = 64;
 	constexpr uint OFF_PASS1_COUNT = 0;
 	constexpr uint OFF_PASS2_COUNT = 4;
-	constexpr uint OFF_PASS1_ARGS = 8;
-	constexpr uint OFF_PASS2_ARGS = 20;
 	constexpr uint ENTRY_BYTES = 4;
 	constexpr uint INSTLIST_BYTES = HEADER_BYTES + 2 * MAX_CULL_INSTANCES * ENTRY_BYTES;
 
-	struct cullInstance
-	{
-		float halfExtent[3];
-		uint packedID;
-	};
-	constexpr uint CULL_INSTANCE_BYTES = 16;
-	static_assert(sizeof(cullInstance) == CULL_INSTANCE_BYTES, "cullInstance must match the HLSL record stride");
-	constexpr uint CULL_INSTANCES_BYTES = MAX_CULL_INSTANCES * CULL_INSTANCE_BYTES;
-	constexpr uint LAST_VISIBLE_BYTES = MAX_CULL_INSTANCES * 4;
-	constexpr uint CULL_CONSTS_DWORDS = 2;
+	constexpr uint LIST_BYTES = MAX_CULL_INSTANCES * ENTRY_BYTES;
+
+	constexpr uint FRAME_GROUPS_OFFSET = 0;
+	constexpr uint FRAME_LEAVES_OFFSET = LIST_BYTES;
+	constexpr uint FRAME_PACKED_OFFSET = 2 * LIST_BYTES;
+	constexpr uint FRAME_BYTES = 3 * LIST_BYTES;
+
+	constexpr uint BOX_BYTES = 24;
+	constexpr uint STATIC_INSTANCE_BOXES_OFFSET = 0;
+	constexpr uint STATIC_GROUP_BOXES_OFFSET = MAX_CULL_INSTANCES * BOX_BYTES;
+	constexpr uint STATIC_GROUP_SLOT_OFFSET = 2 * MAX_CULL_INSTANCES * BOX_BYTES;
+	constexpr uint STATIC_BYTES = STATIC_GROUP_SLOT_OFFSET + (MAX_CULL_INSTANCES + 1) * ENTRY_BYTES;
+
+	constexpr uint STATE_HEADER_BYTES = 64;
+	constexpr uint STATE_PASS1_CANDIDATE_COUNT = 0;
+	constexpr uint STATE_PASS2_CANDIDATE_COUNT = 4;
+	constexpr uint STATE_PASS2_GROUP_COUNT = 8;
+	constexpr uint STATE_PASS1_CANDIDATES = STATE_HEADER_BYTES;
+	constexpr uint STATE_PASS2_CANDIDATES = STATE_HEADER_BYTES + LIST_BYTES;
+	constexpr uint STATE_PASS2_GROUPS = STATE_HEADER_BYTES + 2 * LIST_BYTES;
+	constexpr uint STATE_BYTES = STATE_HEADER_BYTES + 3 * LIST_BYTES;
+
+	constexpr uint GROUP_CULL_THREADS = 32;
+	constexpr uint INST_CULL_THREADS = 64;
+	constexpr uint CULL_CONSTS_DWORDS = 5;
 }
 
 ////////////////////visBuffer Buffer Begin
@@ -290,6 +305,7 @@ namespace render
 		PSO_TEXPREVIEWUINT,              //TexPreviewUint
 		PSO_INSTCULL,                    //InstCull
 		PSO_PREPCULLARGS,                //PrepCullArgs
+		PSO_GROUPCULL,                   //GroupCull
 		PSO_END,
 	};
 }

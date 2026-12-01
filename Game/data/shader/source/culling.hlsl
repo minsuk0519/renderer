@@ -11,7 +11,7 @@ RWByteAddressBuffer outOccludedClusters : register(u6);
 RWByteAddressBuffer debugStats : register(u7);
 RWByteAddressBuffer clusterIndirection : register(u8);
 RWByteAddressBuffer outInstanceList : register(u9);
-RWByteAddressBuffer lastVisibleFrame : register(u10);
+RWByteAddressBuffer sghState : register(u10);
 
 ByteAddressBuffer clusterArgs : register(t0);
 
@@ -20,8 +20,25 @@ Texture2D<float> hzb : register(t1);
 ByteAddressBuffer instanceList : register(t2);
 static const uint INSTLIST_HEADER_BYTES = 64;
 static const uint INSTLIST_PASS2_BASE_BYTES = INSTLIST_HEADER_BYTES + MAX_CULL_INSTANCES * 4;
-ByteAddressBuffer cullInstances : register(t3);
-static const uint CULL_INSTANCE_STRIDE = 16;
+ByteAddressBuffer sghFrame : register(t3);
+ByteAddressBuffer sghStatic : register(t4);
+
+static const uint SGH_LIST_BYTES = MAX_CULL_INSTANCES * 4;
+static const uint SGH_FRAME_GROUPS_OFFSET = 0;
+static const uint SGH_FRAME_LEAVES_OFFSET = SGH_LIST_BYTES;
+static const uint SGH_FRAME_PACKED_OFFSET = 2 * SGH_LIST_BYTES;
+static const uint SGH_BOX_BYTES = 24;
+static const uint SGH_STATIC_INSTANCE_BOXES_OFFSET = 0;
+static const uint SGH_STATIC_GROUP_BOXES_OFFSET = MAX_CULL_INSTANCES * SGH_BOX_BYTES;
+static const uint SGH_STATIC_GROUP_SLOT_OFFSET = 2 * MAX_CULL_INSTANCES * SGH_BOX_BYTES;
+static const uint SGH_STATE_PASS1_CANDIDATE_COUNT = 0;
+static const uint SGH_STATE_PASS2_CANDIDATE_COUNT = 4;
+static const uint SGH_STATE_PASS2_GROUP_COUNT = 8;
+static const uint SGH_STATE_PASS1_CANDIDATES = 64;
+static const uint SGH_STATE_PASS2_CANDIDATES = 64 + SGH_LIST_BYTES;
+static const uint SGH_STATE_PASS2_GROUPS = 64 + 2 * SGH_LIST_BYTES;
+static const uint SGH_GROUP_THREADS = 32;
+static const uint SGH_INST_THREADS = 64;
 
 cbuffer cb_hzbCull : register(b0)
 {
@@ -41,10 +58,13 @@ cbuffer cb_rasterDebug : register(b2)
     uint triCullEnable;
 };
 
-cbuffer cb_instCull : register(b3)
+cbuffer cb_sghCull : register(b3)
 {
-    uint instanceCount;
-    uint cullFrame;
+    uint sghIsPost;
+    uint sghLeafCount;
+    uint sghVisibleGroupCount;
+    uint sghGroupTotal;
+    uint sghSlotTotal;
 };
 
 #define HZB_SAMPLING_PIXEL_SIZE 4
@@ -61,6 +81,125 @@ int calculateMip(int4 pixelRect)
     return mip;
 }
 
+bool hzbOccluded(float4 corners[8])
+{
+    bool occluded = false;
+
+    bool nearPlaneCross = false;
+    for(uint c = 0; c < 8; ++c)
+    {
+        if(corners[c].w <= 0.0f)
+        {
+            nearPlaneCross = true;
+        }
+    }
+
+    if(!nearPlaneCross)
+    {
+        float minX = 1e30f, minY = 1e30f;
+        float maxX = -1e30f, maxY = -1e30f;
+        float nearestZ = -1e30f;
+
+        for(uint c2 = 0; c2 < 8; ++c2)
+        {
+            float2 ndc = corners[c2].xy / corners[c2].w;
+            float z = corners[c2].z / corners[c2].w;
+
+            float px = (ndc.x * 0.5f + 0.5f) * hzbWidth;
+            float py = (0.5f - ndc.y * 0.5f) * hzbHeight;
+
+            minX = min(minX, px);
+            minY = min(minY, py);
+            maxX = max(maxX, px);
+            maxY = max(maxY, py);
+
+            nearestZ = max(nearestZ, z);
+        }
+
+        if(maxX >= 0.0f && maxY >= 0.0f && minX < (float)hzbWidth && minY < (float)hzbHeight)
+        {
+            int4 rect = int4(floor(minX), floor(minY), ceil(maxX), ceil(maxY));
+
+            rect.x = clamp(rect.x, 0, (int)hzbWidth - 1);
+            rect.y = clamp(rect.y, 0, (int)hzbHeight - 1);
+            rect.z = clamp(rect.z, 0, (int)hzbWidth - 1);
+            rect.w = clamp(rect.w, 0, (int)hzbHeight - 1);
+
+            rect.z = max(rect.z, rect.x);
+            rect.w = max(rect.w, rect.y);
+
+            int mip = calculateMip(rect);
+            mip = min(mip, (int)hzbMipCount - 1);
+
+            uint mipW = max(1u, hzbWidth >> mip);
+            uint mipH = max(1u, hzbHeight >> mip);
+
+            int2 texelMin = rect.xy >> mip;
+            int2 texelMax = rect.zw >> mip;
+
+            texelMin.x = clamp(texelMin.x, 0, (int)mipW - 1);
+            texelMin.y = clamp(texelMin.y, 0, (int)mipH - 1);
+            texelMax.x = clamp(texelMax.x, 0, (int)mipW - 1);
+            texelMax.y = clamp(texelMax.y, 0, (int)mipH - 1);
+
+            float hzbFarthestZ = 1e30f;
+            for(int ty = texelMin.y; ty <= texelMax.y; ++ty)
+            {
+                for(int tx = texelMin.x; tx <= texelMax.x; ++tx)
+                {
+                    hzbFarthestZ = min(hzbFarthestZ, hzb.Load(int3(tx, ty, mip)));
+                }
+            }
+
+            occluded = nearestZ < hzbFarthestZ;
+        }
+    }
+
+    return occluded;
+}
+
+void aabbCorners(float3 mn, float3 mx, float4x4 m, out float4 corners[8])
+{
+    [unroll]
+    for(uint c = 0; c < 8; ++c)
+    {
+        float3 corner;
+        corner.x = (c & 1) != 0 ? mx.x : mn.x;
+        corner.y = (c & 2) != 0 ? mx.y : mn.y;
+        corner.z = (c & 4) != 0 ? mx.z : mn.z;
+        corners[c] = mul(m, float4(corner, 1.0f));
+    }
+}
+
+bool aabbInFrustum(float3 mn, float3 mx)
+{
+    float4x4 vp = proj.viewProj;
+    float4 planes[6] = { vp[3] + vp[0], vp[3] - vp[0], vp[3] + vp[1], vp[3] - vp[1], vp[2], vp[3] - vp[2] };
+
+    bool inside = true;
+    [unroll]
+    for(uint planeIdx = 0; planeIdx < 6; ++planeIdx)
+    {
+        float3 n = planes[planeIdx].xyz;
+        float3 farCorner;
+        farCorner.x = n.x >= 0.0f ? mx.x : mn.x;
+        farCorner.y = n.y >= 0.0f ? mx.y : mn.y;
+        farCorner.z = n.z >= 0.0f ? mx.z : mn.z;
+        if(dot(n, farCorner) + planes[planeIdx].w < 0.0f)
+        {
+            inside = false;
+        }
+    }
+
+    return inside;
+}
+
+void loadBox(uint byteOffset, out float3 mn, out float3 mx)
+{
+    mn = asfloat(sghStatic.Load3(byteOffset));
+    mx = asfloat(sghStatic.Load3(byteOffset + 12));
+}
+
 [numthreads(1, 1, 1)]
 void initCluster_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint threadID : SV_GroupIndex )
 {
@@ -75,6 +214,9 @@ void initCluster_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
     {
         debugStats.Store(j * 4, 0);
     }
+
+    sghState.Store4(0, uint4(0, 0, 0, 0));
+    outInstanceList.Store2(0, uint2(0, 0));
 }
 
 
@@ -284,71 +426,10 @@ void cullCluster_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
             corners[6] = mul(reprojMat, float4(LB + forward + up, 1.0f));
             corners[7] = mul(reprojMat, float4(LB + forward + right + up, 1.0f));
 
-            bool nearPlaneCross = false;
-            for(uint c = 0; c < 8; ++c)
+            if(hzbOccluded(corners))
             {
-                if(corners[c].w <= 0.0f) nearPlaneCross = true;
-            }
-
-            if(!nearPlaneCross)
-            {
-                float minX = 1e30f, minY = 1e30f;
-                float maxX = -1e30f, maxY = -1e30f;
-                float clusterNearestZ = -1e30f;
-
-                for(uint c2 = 0; c2 < 8; ++c2)
-                {
-                    float2 ndc = corners[c2].xy / corners[c2].w;
-                    float z = corners[c2].z / corners[c2].w;
-
-                    float px = (ndc.x * 0.5f + 0.5f) * hzbWidth;
-                    float py = (0.5f - ndc.y * 0.5f) * hzbHeight;
-
-                    minX = min(minX, px);
-                    minY = min(minY, py);
-                    maxX = max(maxX, px);
-                    maxY = max(maxY, py);
-
-                    clusterNearestZ = max(clusterNearestZ, z);
-                }
-
-                if(maxX >= 0.0f && maxY >= 0.0f && minX < (float)hzbWidth && minY < (float)hzbHeight)
-                {
-                    int4 rect = int4(floor(minX), floor(minY), ceil(maxX), ceil(maxY));
-
-                    rect.x = clamp(rect.x, 0, (int)hzbWidth - 1);
-                    rect.y = clamp(rect.y, 0, (int)hzbHeight - 1);
-                    rect.z = clamp(rect.z, 0, (int)hzbWidth - 1);
-                    rect.w = clamp(rect.w, 0, (int)hzbHeight - 1);
-
-                    rect.z = max(rect.z, rect.x);
-                    rect.w = max(rect.w, rect.y);
-
-                    int mip = calculateMip(rect);
-                    mip = min(mip, (int)hzbMipCount - 1);
-
-                    uint mipW = max(1u, hzbWidth >> mip);
-                    uint mipH = max(1u, hzbHeight >> mip);
-
-                    int2 texelMin = rect.xy >> mip;
-                    int2 texelMax = rect.zw >> mip;
-
-                    texelMin.x = clamp(texelMin.x, 0, (int)mipW - 1);
-                    texelMin.y = clamp(texelMin.y, 0, (int)mipH - 1);
-                    texelMax.x = clamp(texelMax.x, 0, (int)mipW - 1);
-                    texelMax.y = clamp(texelMax.y, 0, (int)mipH - 1);
-
-                    float hzbFarthestZ = 1e30f;
-                    for(int ty = texelMin.y; ty <= texelMax.y; ++ty)
-                    {
-                        for(int tx = texelMin.x; tx <= texelMax.x; ++tx)
-                        {
-                            hzbFarthestZ = min(hzbFarthestZ, hzb.Load(int3(tx, ty, mip)));
-                        }
-                    }
-
-                    if(clusterNearestZ < hzbFarthestZ) { vis = false; occludedByHZB = true; }
-                }
+                vis = false;
+                occludedByHZB = true;
             }
         }
     }
@@ -593,73 +674,126 @@ void rasterizer_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     }
 }
 
-static const uint INSTCULL_THREADS = 256;
-
-groupshared uint gsPassCount[2];
-
-bool boxVisible(float3 center, float3 axisX, float3 axisY, float3 axisZ, float3 ext)
+[numthreads(SGH_GROUP_THREADS, 1, 1)]
+void groupCull_cs(uint3 groupID : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    float4x4 vp = proj.viewProj;
-    float4 planes[6] = { vp[3] + vp[0], vp[3] - vp[0], vp[3] + vp[1], vp[3] - vp[1], vp[2], vp[3] - vp[2] };
+    bool isPost = sghIsPost != 0;
+    uint listIndex = groupID.x;
+    uint listCount = isPost ? sghState.Load(SGH_STATE_PASS2_GROUP_COUNT) : sghVisibleGroupCount;
 
-    [unroll]
-    for (uint planeIdx = 0; planeIdx < 6; ++planeIdx)
+    if(listIndex >= min(listCount, MAX_CULL_INSTANCES))
     {
-        float3 n = planes[planeIdx].xyz;
-        float d = dot(n, center) + planes[planeIdx].w;
-        float r = ext.x * abs(dot(n, axisX)) + ext.y * abs(dot(n, axisY)) + ext.z * abs(dot(n, axisZ));
-        if (d < -r)
-        {
-            return false;
-        }
+        return;
     }
 
-    return true;
+    uint groupIndex = 0;
+    if(isPost)
+    {
+        groupIndex = sghState.Load(SGH_STATE_PASS2_GROUPS + listIndex * 4);
+    }
+    else
+    {
+        groupIndex = sghFrame.Load(SGH_FRAME_GROUPS_OFFSET + listIndex * 4);
+    }
+
+    if(groupIndex >= sghGroupTotal)
+    {
+        return;
+    }
+
+    float3 mn, mx;
+    loadBox(SGH_STATIC_GROUP_BOXES_OFFSET + groupIndex * SGH_BOX_BYTES, mn, mx);
+
+    bool occluded = false;
+    if(hzbCullEnable != 0)
+    {
+        float4 corners[8];
+        aabbCorners(mn, mx, isPost ? proj.viewProj : proj.prevViewProj, corners);
+        occluded = hzbOccluded(corners);
+    }
+
+    if(occluded)
+    {
+        if(!isPost && lane == 0)
+        {
+            uint deferredIndex;
+            sghState.InterlockedAdd(SGH_STATE_PASS2_GROUP_COUNT, 1, deferredIndex);
+            if(deferredIndex < MAX_CULL_INSTANCES)
+            {
+                sghState.Store(SGH_STATE_PASS2_GROUPS + deferredIndex * 4, groupIndex);
+            }
+        }
+        return;
+    }
+
+    uint slotBegin = sghStatic.Load(SGH_STATIC_GROUP_SLOT_OFFSET + groupIndex * 4);
+    uint slotEnd = sghStatic.Load(SGH_STATIC_GROUP_SLOT_OFFSET + (groupIndex + 1) * 4);
+    bool valid = lane < slotEnd - slotBegin && slotBegin + lane < sghSlotTotal;
+
+    uint candidateTotal;
+    uint candidateIndex = waveCompactToBuffer(sghState, isPost ? SGH_STATE_PASS2_CANDIDATE_COUNT : SGH_STATE_PASS1_CANDIDATE_COUNT, valid ? 1 : 0, candidateTotal);
+    if(valid && candidateIndex < MAX_CULL_INSTANCES)
+    {
+        uint candidateBase = isPost ? SGH_STATE_PASS2_CANDIDATES : SGH_STATE_PASS1_CANDIDATES;
+        sghState.Store(candidateBase + candidateIndex * 4, slotBegin + lane);
+    }
 }
 
-[numthreads(INSTCULL_THREADS, 1, 1)]
-void instCull_cs(uint threadID : SV_GroupIndex)
+[numthreads(SGH_INST_THREADS, 1, 1)]
+void instCull_cs(uint3 dtid : SV_DispatchThreadID)
 {
-    if (threadID == 0)
+    bool isPost = sghIsPost != 0;
+    uint t = dtid.x;
+
+    uint leafCount = isPost ? 0 : min(sghLeafCount, MAX_CULL_INSTANCES);
+    uint candidateCount = min(sghState.Load(isPost ? SGH_STATE_PASS2_CANDIDATE_COUNT : SGH_STATE_PASS1_CANDIDATE_COUNT), MAX_CULL_INSTANCES);
+
+    bool valid = t < leafCount + candidateCount;
+
+    uint slot = 0;
+    if(valid)
     {
-        gsPassCount[0] = 0;
-        gsPassCount[1] = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint count = min(instanceCount, MAX_CULL_INSTANCES);
-    for (uint i = threadID; i < count; i += INSTCULL_THREADS)
-    {
-        uint4 rec = cullInstances.Load4(i * CULL_INSTANCE_STRIDE);
-        uint packed = rec.w;
-        uint objID = packed >> 16;
-
-        viewInfo view;
-        getViewInfo(objID, view);
-        float3 axisX, axisY, axisZ;
-        getAxisVecFromQuat(view.rotation, axisX, axisY, axisZ);
-        float3 ext = abs(asfloat(rec.xyz) * view.scale);
-
-        if (boxVisible(view.translate, axisX, axisY, axisZ, ext))
+        if(t < leafCount)
         {
-            uint stampAddr = objID * 4;
-            bool wasVisible = lastVisibleFrame.Load(stampAddr) == cullFrame - 1;
-            lastVisibleFrame.Store(stampAddr, cullFrame);
+            slot = sghFrame.Load(SGH_FRAME_LEAVES_OFFSET + t * 4);
+        }
+        else
+        {
+            uint candidateBase = isPost ? SGH_STATE_PASS2_CANDIDATES : SGH_STATE_PASS1_CANDIDATES;
+            slot = sghState.Load(candidateBase + (t - leafCount) * 4);
+        }
+        valid = slot < sghSlotTotal;
+    }
 
-            uint listIdx = wasVisible ? 0 : 1;
-            uint slot;
-            InterlockedAdd(gsPassCount[listIdx], 1, slot);
-            outInstanceList.Store((listIdx == 0 ? INSTLIST_HEADER_BYTES : INSTLIST_PASS2_BASE_BYTES) + slot * 4, packed);
+    bool inFrustum = false;
+    bool occluded = false;
+    if(valid)
+    {
+        float3 mn, mx;
+        loadBox(SGH_STATIC_INSTANCE_BOXES_OFFSET + slot * SGH_BOX_BYTES, mn, mx);
+        inFrustum = aabbInFrustum(mn, mx);
+        if(inFrustum && hzbCullEnable != 0)
+        {
+            float4 corners[8];
+            aabbCorners(mn, mx, isPost ? proj.viewProj : proj.prevViewProj, corners);
+            occluded = hzbOccluded(corners);
         }
     }
 
-    GroupMemoryBarrierWithGroupSync();
-
-    if (threadID == 0)
+    bool visible = inFrustum && !occluded;
+    uint visibleTotal;
+    uint visibleIndex = waveCompactToBuffer(outInstanceList, isPost ? 4 : 0, visible ? 1 : 0, visibleTotal);
+    if(visible && visibleIndex < MAX_CULL_INSTANCES)
     {
-        uint pass1 = gsPassCount[0];
-        uint pass2 = gsPassCount[1];
-        outInstanceList.Store4(0, uint4(pass1, pass2, (pass1 + 63) / 64, 1));
-        outInstanceList.Store4(16, uint4(1, (pass2 + 63) / 64, 1, 1));
+        uint listBase = isPost ? INSTLIST_PASS2_BASE_BYTES : INSTLIST_HEADER_BYTES;
+        outInstanceList.Store(listBase + visibleIndex * 4, sghFrame.Load(SGH_FRAME_PACKED_OFFSET + slot * 4));
+    }
+
+    bool deferred = !isPost && occluded;
+    uint deferredTotal;
+    uint deferredIndex = waveCompactToBuffer(sghState, SGH_STATE_PASS2_CANDIDATE_COUNT, deferred ? 1 : 0, deferredTotal);
+    if(deferred && deferredIndex < MAX_CULL_INSTANCES)
+    {
+        sghState.Store(SGH_STATE_PASS2_CANDIDATES + deferredIndex * 4, slot);
     }
 }

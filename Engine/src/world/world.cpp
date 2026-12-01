@@ -12,12 +12,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <vector>
+
+static_assert(sgh::GROUP_MAX == instlist::GROUP_CULL_THREADS, "GroupCull runs one thread per group slot");
+static_assert(instlist::BOX_BYTES == sizeof(sgh::FloatBox), "static cull boxes are a byte copy of sgh::FloatBox");
+static_assert(MAX_CULL_INSTANCES <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, "one thread group per list entry must fit one dispatch dimension");
 
 world e_globWorld;
 
@@ -35,19 +42,60 @@ namespace
 		}
 	}
 
-	std::vector<sgh::InstanceIn> gatherInstances(object* objects, uint objectNum)
+	std::vector<sgh::WorldBounds> gatherSceneBounds(object* objects, uint objectNum)
 	{
-		std::vector<sgh::InstanceIn> instances(objectNum);
+		if (objects == nullptr)
+		{
+			return {};
+		}
+		std::vector<sgh::WorldBounds> scene(objectNum);
 		for (uint i = 0; i < objectNum; ++i)
+		{
+			DirectX::XMFLOAT4X4 m{};
+			DirectX::XMStoreFloat4x4(&m, objects[i].getTransform()->getMat());
+			computeWorldAabb(m, objects[i].getMesh()->getData()->boundData.halfExtent, scene[i].mn, scene[i].mx);
+		}
+		return scene;
+	}
+
+	std::vector<sgh::InstanceIn> gatherInstances(const std::vector<sgh::WorldBounds>& scene)
+	{
+		std::vector<sgh::InstanceIn> instances(scene.size());
+		for (size_t i = 0; i < scene.size(); ++i)
 		{
 			sgh::InstanceIn& in = instances[i];
 			in.key = i;
-
-			DirectX::XMFLOAT4X4 m{};
-			DirectX::XMStoreFloat4x4(&m, objects[i].getTransform()->getMat());
-			computeWorldAabb(m, objects[i].getMesh()->getData()->boundData.halfExtent, in.worldMin, in.worldMax);
+			std::copy(std::begin(scene[i].mn), std::end(scene[i].mn), std::begin(in.worldMin));
+			std::copy(std::begin(scene[i].mx), std::end(scene[i].mx), std::begin(in.worldMax));
 		}
 		return instances;
+	}
+
+	sgh::BuildResult bakeHierarchy(const std::vector<sgh::WorldBounds>& scene)
+	{
+		sgh::BuildParams params;
+		params.threadCount = (std::max)(1u, std::thread::hardware_concurrency());
+		return sgh::build(gatherInstances(scene), 0, params);
+	}
+
+	bool readHierarchyBytes(const std::string& filePath, std::vector<uint8_t>& bytes)
+	{
+		std::ifstream f(filePath, std::ios::binary);
+		if (!f.is_open())
+		{
+			return false;
+		}
+		bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+		return true;
+	}
+
+	template <typename T>
+	void copyElements(unsigned char* dst, const std::vector<T>& source)
+	{
+		if (!source.empty())
+		{
+			memcpy(dst, source.data(), source.size() * sizeof(T));
+		}
 	}
 
 	bool writeHierarchyBytes(const std::string& filePath, const std::vector<uint8_t>& bytes)
@@ -249,17 +297,162 @@ void world::uploadObjectInfo(void* viewInfoLoc, void* materialLoc)
 	}
 }
 
-uint world::writeCullInstanceList(unsigned char* dst) const
+world::sghFrameCounts world::writeSghFrameLists(unsigned char* dst) const
 {
-	for (uint i = 0; i < objectNum; ++i)
+	sghFrameCounts counts;
+	if (!sghReady || dst == nullptr || mainCamera == nullptr || objects == nullptr)
 	{
-		instlist::cullInstance rec = {};
-		memcpy(rec.halfExtent, objects[i].getMesh()->getData()->boundData.halfExtent, sizeof(rec.halfExtent));
-		objects[i].submit(&rec.packedID, i);
-		memcpy(dst + static_cast<size_t>(i) * instlist::CULL_INSTANCE_BYTES, &rec, sizeof(rec));
+		return counts;
 	}
 
-	return objectNum;
+	DirectX::XMFLOAT4X4 viewProj{};
+	DirectX::XMStoreFloat4x4(&viewProj, mainCamera->getViewProj());
+	float viewProjElements[16] = {};
+	static_assert(sizeof(viewProjElements) == sizeof(viewProj));
+	memcpy(viewProjElements, &viewProj, sizeof(viewProjElements));
+	sgh::Plane planes[sgh::CULL_PLANE_COUNT] = {};
+	sgh::extractFrustumPlanes(viewProjElements, planes);
+
+	const sgh::CullResult cull = sgh::cullFrustum(sghRuntime, planes);
+	if (!cull.ok)
+	{
+		TC_LOG_ERROR(std::format("[SpatialHierarchy] frustum cull failed: {}", cull.error).c_str());
+		return counts;
+	}
+
+	DirectX::XMFLOAT3 eyePosition{};
+	DirectX::XMStoreFloat3(&eyePosition, mainCamera->getEyePosition());
+	const float eye[3] = { eyePosition.x, eyePosition.y, eyePosition.z };
+	const sgh::CullLists lists = sgh::buildCullLists(sghRuntime, cull, eye);
+
+	const size_t slotTotal = sghRuntime.instanceCount;
+	const bool listsBounded = slotTotal <= MAX_CULL_INSTANCES
+		&& sghRuntime.slotKey.size() == slotTotal
+		&& lists.groups.size() <= MAX_CULL_INSTANCES
+		&& lists.leaves.size() + lists.memberCount <= slotTotal;
+	TC_CONDITION(listsBounded, "[SpatialHierarchy] visible lists exceed the instance capacity");
+	if (!listsBounded)
+	{
+		return counts;
+	}
+
+	for (size_t slot = 0; slot < slotTotal; ++slot)
+	{
+		const uint64_t key = sghRuntime.slotKey[slot];
+		TC_CONDITION(key < objectNum, "[SpatialHierarchy] slot key is outside the scene object range");
+		if (key >= objectNum)
+		{
+			return counts;
+		}
+		objects[key].submit(dst + instlist::FRAME_PACKED_OFFSET + slot * instlist::ENTRY_BYTES, static_cast<uint>(key));
+	}
+
+	copyElements(dst + instlist::FRAME_GROUPS_OFFSET, lists.groups);
+	copyElements(dst + instlist::FRAME_LEAVES_OFFSET, lists.leaves);
+
+	counts.visibleGroups = static_cast<uint>(lists.groups.size());
+	counts.visibleLeaves = static_cast<uint>(lists.leaves.size());
+	counts.candidateBound = counts.visibleLeaves + lists.memberCount;
+	return counts;
+}
+
+void world::writeSghStatic(unsigned char* dst) const
+{
+	if (!sghReady || dst == nullptr)
+	{
+		return;
+	}
+
+	const bool fits = sghRuntime.instanceBoxes.size() <= MAX_CULL_INSTANCES
+		&& sghRuntime.groupBoxes.size() <= MAX_CULL_INSTANCES
+		&& sghRuntime.groupSlotBegin.size() <= static_cast<size_t>(MAX_CULL_INSTANCES) + 1;
+	TC_CONDITION(fits, "[SpatialHierarchy] hierarchy exceeds the static cull buffer");
+	if (!fits)
+	{
+		return;
+	}
+
+	copyElements(dst + instlist::STATIC_INSTANCE_BOXES_OFFSET, sghRuntime.instanceBoxes);
+	copyElements(dst + instlist::STATIC_GROUP_BOXES_OFFSET, sghRuntime.groupBoxes);
+	copyElements(dst + instlist::STATIC_GROUP_SLOT_OFFSET, sghRuntime.groupSlotBegin);
+}
+
+uint world::getSghVersion() const
+{
+	return sghVersion;
+}
+
+uint world::getSghGroupTotal() const
+{
+	return sghRuntime.groupCount;
+}
+
+uint world::getSghSlotTotal() const
+{
+	return sghRuntime.instanceCount;
+}
+
+bool world::loadSpatialHierarchy()
+{
+	const std::vector<sgh::WorldBounds> scene = gatherSceneBounds(objects, objectNum);
+	const std::string& filePath = worldload::DEFAULT_SPATIAL_HIERARCHY_PATH;
+
+	std::string reason = "cannot open the file";
+	std::vector<uint8_t> bytes;
+	if (readHierarchyBytes(filePath, bytes) && adoptHierarchy(bytes, scene, reason))
+	{
+		TC_LOG(std::format("[SpatialHierarchy] loaded '{}'", filePath).c_str());
+		return true;
+	}
+
+	TC_LOG_WARNING(std::format("[SpatialHierarchy] '{}' unusable ({}); baking in memory", filePath, reason).c_str());
+
+	const sgh::BuildResult r = bakeHierarchy(scene);
+	if (r.ok && adoptHierarchy(r.bytes, scene, reason))
+	{
+		return true;
+	}
+	if (!r.ok)
+	{
+		reason = r.error;
+	}
+
+	TC_LOG_ERROR(std::format("[SpatialHierarchy] no usable hierarchy: {}", reason).c_str());
+	dropHierarchy();
+	return false;
+}
+
+bool world::adoptHierarchy(const std::vector<uint8_t>& bytes, const std::vector<sgh::WorldBounds>& scene, std::string& error)
+{
+	sgh::ReadResult read = sgh::readFile(bytes);
+	if (!read.ok)
+	{
+		error = read.error;
+		return false;
+	}
+	if (read.file.instanceCount > MAX_CULL_INSTANCES || read.file.groupCount > MAX_CULL_INSTANCES)
+	{
+		error = std::format("{} instances and {} groups exceed the cull capacity {}", read.file.instanceCount, read.file.groupCount, MAX_CULL_INSTANCES);
+		return false;
+	}
+	error = sgh::checkSceneMatch(read.file, scene);
+	if (!error.empty())
+	{
+		return false;
+	}
+
+	sghRuntime = std::move(read.file);
+	sghReady = true;
+	++sghVersion;
+	TC_LOG(std::format("[SpatialHierarchy] runtime: {} instances, {} groups, {} nodes", sghRuntime.instanceCount, sghRuntime.groupCount, sghRuntime.nodeCount).c_str());
+	return true;
+}
+
+void world::dropHierarchy()
+{
+	sghRuntime = sgh::File{};
+	sghReady = false;
+	++sghVersion;
 }
 
 uint world::writeInstanceBounds(unsigned char* dst) const
@@ -278,12 +471,14 @@ void world::setupScene()
 	{
 		TC_LOG_ERROR("Failed to load map from data/level.json");
 	}
+	loadSpatialHierarchy();
 }
 
 bool world::loadCurrentMap(const std::string& filePath)
 {
 	const bool ok = worldload::loadMap(filePath, *this);
 	selectedObjectIndex = 0;
+	loadSpatialHierarchy();
 	return ok;
 }
 
@@ -294,12 +489,9 @@ bool world::saveCurrentMap(const std::string& filePath)
 
 bool world::buildSpatialHierarchy(const std::string& filePath)
 {
-	const std::vector<sgh::InstanceIn> instances = gatherInstances(objects, objectNum);
+	const std::vector<sgh::WorldBounds> scene = gatherSceneBounds(objects, objectNum);
 
-	sgh::BuildParams params;
-	params.threadCount = (std::max)(1u, std::thread::hardware_concurrency());
-
-	const sgh::BuildResult r = sgh::build(instances, 0, params);
+	const sgh::BuildResult r = bakeHierarchy(scene);
 	if (!r.ok)
 	{
 		TC_LOG_ERROR(std::format("[SpatialHierarchy] build failed: {}", r.error).c_str());
@@ -314,6 +506,13 @@ bool world::buildSpatialHierarchy(const std::string& filePath)
 	TC_LOG(std::format("[SpatialHierarchy] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
 		filePath, r.stats.instanceCount, r.stats.levelCount, r.stats.groupCount, r.stats.nodeCount, r.contentHash).c_str());
 
+	std::string reason;
+	if (!adoptHierarchy(r.bytes, scene, reason))
+	{
+		TC_LOG_ERROR(std::format("[SpatialHierarchy] built hierarchy rejected: {}", reason).c_str());
+		return false;
+	}
+
 	return true;
 }
 
@@ -322,6 +521,7 @@ void world::clearMap()
 	objectNum = 0;
 	mapName.clear();
 	selectedObjectIndex = 0;
+	dropHierarchy();
 }
 
 void world::setupCam(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, bool forceMain, bool forceFull)

@@ -62,9 +62,6 @@ public:
 	void preDraw(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, bool forceFull);
 
 	void changeViewport(const cam::VIEWPORT_TYPE type);
-	void updateView();
-
-	DirectX::XMVECTOR* getFrustum();
 
 	cam::viewport screenViewport{};
 	cam::scissorRect scissor = {};
@@ -79,6 +76,8 @@ public:
 	DirectX::XMMATRIX getMat() const;
 
 	bool hasPrevViewProj() const { return prevViewProjValid; }
+	DirectX::XMMATRIX getViewProj() const;
+	DirectX::XMVECTOR getEyePosition() const;
 
 #if ENGINE_DEBUG_DEBUGCAM
 	void toggleDebugMode();
@@ -98,8 +97,7 @@ private:
 
 	transform* transformPtr = nullptr;
 
-	DirectX::XMVECTOR frustum[6]{};
-
+	DirectX::XMMATRIX curViewProj = DirectX::XMMatrixIdentity();
 	DirectX::XMMATRIX prevViewProj = DirectX::XMMatrixIdentity();
 	bool prevViewProjValid = false;
 };

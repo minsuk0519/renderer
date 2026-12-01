@@ -327,5 +327,14 @@
 		"cs":true,
 		"depth":false,
 		"wireframe":false
+	},{
+		"psoIndex":32,
+		"psoName":"GroupCull",
+		"vertexIndex":37,
+		"pixelIndex":37,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
 	}
 ]
