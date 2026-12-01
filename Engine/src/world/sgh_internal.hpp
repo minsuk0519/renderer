@@ -2,6 +2,7 @@
 #include <world/sgh_format.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -10,14 +11,43 @@
 
 namespace sgh
 {
+	using BuildFailureCounter = std::atomic<uint32_t>;
+
+	BuildFailureCounter* currentBuildFailureCounter();
+	void setCurrentBuildFailureCounter(BuildFailureCounter* counter);
+	void countBuildFailure();
+
+	class BuildFailureScope
+	{
+	public:
+		explicit BuildFailureScope(BuildFailureCounter* counter)
+			: m_previous(currentBuildFailureCounter())
+		{
+			setCurrentBuildFailureCounter(counter);
+		}
+
+		~BuildFailureScope()
+		{
+			setCurrentBuildFailureCounter(m_previous);
+		}
+
+		BuildFailureScope(const BuildFailureScope&) = delete;
+		BuildFailureScope& operator=(const BuildFailureScope&) = delete;
+		BuildFailureScope(BuildFailureScope&&) = delete;
+		BuildFailureScope& operator=(BuildFailureScope&&) = delete;
+
+	private:
+		BuildFailureCounter* m_previous;
+	};
+
 #if ENGINE_VALIDATOR_ON
 	extern AssertHandler g_assertHandler;
 
-#define SGH_VERIFY(cond) do { if (!(cond)) { g_assertHandler(#cond, __FILE__, __LINE__); } } while (0)
+#define SGH_VERIFY(cond) do { if (!(cond)) { ::sgh::countBuildFailure(); g_assertHandler(#cond, __FILE__, __LINE__); } } while (0)
 #else
 	void invariantFailed(const char* expr, const char* file, int line);
 
-#define SGH_VERIFY(cond) do { if (!(cond)) { invariantFailed(#cond, __FILE__, __LINE__); } } while (0)
+#define SGH_VERIFY(cond) do { if (!(cond)) { ::sgh::countBuildFailure(); invariantFailed(#cond, __FILE__, __LINE__); } } while (0)
 #endif // ENGINE_VALIDATOR_ON
 
 	constexpr uint32_t QUANT_SHIFT_MAX = 16;

@@ -31,8 +31,10 @@ namespace sgh
 			const uint32_t chunkCount = (count + PAR_CHUNK - 1) / PAR_CHUNK;
 			const uint32_t t = (std::max)(1u, (std::min)(threadCount, chunkCount));
 
+			BuildFailureCounter* const failureCounter = currentBuildFailureCounter();
 			auto worker = [&](uint32_t tid)
 			{
+				const BuildFailureScope failureScope(failureCounter);
 				for (uint32_t c = tid; c < chunkCount; c += t)
 				{
 					const uint32_t b = c * PAR_CHUNK;

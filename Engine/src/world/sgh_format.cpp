@@ -404,6 +404,29 @@ namespace sgh
 		}
 	}
 
+	namespace
+	{
+		thread_local BuildFailureCounter* t_buildFailureCounter = nullptr;
+	}
+
+	BuildFailureCounter* currentBuildFailureCounter()
+	{
+		return t_buildFailureCounter;
+	}
+
+	void setCurrentBuildFailureCounter(BuildFailureCounter* counter)
+	{
+		t_buildFailureCounter = counter;
+	}
+
+	void countBuildFailure()
+	{
+		if (t_buildFailureCounter != nullptr)
+		{
+			t_buildFailureCounter->fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
 #if ENGINE_VALIDATOR_ON
 	AssertHandler g_assertHandler = &defaultAssertHandler;
 #else
