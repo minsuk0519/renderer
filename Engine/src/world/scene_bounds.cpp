@@ -151,7 +151,7 @@ std::string scenebounds::acceptHierarchy(const std::vector<uint8_t>& bytes, cons
 		return std::format("{} instances and {} groups exceed the cull capacity {}", read.file.instanceCount, read.file.groupCount, MAX_CULL_INSTANCES);
 	}
 
-	const std::string mismatch = sgh::checkSceneMatch(read.file, scene);
+	std::string mismatch = sgh::checkSceneMatch(read.file, scene);
 	if (!mismatch.empty())
 	{
 		return mismatch;

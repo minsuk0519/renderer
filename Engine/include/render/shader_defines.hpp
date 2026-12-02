@@ -268,44 +268,43 @@ namespace instlist
 
 #define FEATURE_AO (1 << 0)
 
-//define PSO indcies
 namespace render
 {
 	enum PSO_INDEX
 	{
-		PSO_PBR,               //PBR
-		PSO_GBUFFER,           //Gbuffer
-		PSO_WIREFRAME,         //WireframeDebug
-		PSO_SSAO,              //SSAO
-		PSO_SSAOBLURX,         //SSAO_BlurHorizontal
-		PSO_SSAOBLURY,         //SSAO_BlurVertical
-		PSO_GENTERRAIN,        //GenTerrain
-		PSO_GENNOISE,          //GenNoise
-		PSO_GENUNIFIED,        //GenUnified
-		PSO_GENCMDBUF,         //GenCmdBuf
-		PSO_GBUFFERINDIRECT,   //GbufferIndirect
-		PSO_AABBDEBUGDRAW,     //WireframeAABB
-		PSO_GENTERRAININDEX,   //GenTerrainIndex
-		PSO_UPLOADLOCALOBJ,    //UploadLocalObj
-		PSO_CULLCLUSTER,       //CullCluster
-		PSO_INITCLUSTER,       //initCluster
-		PSO_GENHZB,            //genHZB
-		PSO_RASTERIZER,        //Rasterizer
-		PSO_CULLCLUSTER_POST,  //CullClusterPost
-		PSO_PREPPOSTARGS,      //PrepPostArgs
-		PSO_UPLOADPOSTOBJ,     //UploadPostObj
-		PSO_VISBUFFERINITMATERIALCOUNT,  //VisBufferInitMaterialCount
-		PSO_VISBUFFERMATERIALCOUNT,      //VisBufferMaterialCount
-		PSO_VISBUFFERMATERIALOFFSET,     //VisBufferMaterialOffset
-		PSO_VISBUFFERPIXELINFO,          //VisBufferPixelInfo
-		PSO_VISBUFFERGBUFFERARGS,        //VisBufferGbufferArgs
-		PSO_VISBUFFERGBUFFER,            //VisBufferGbuffer
-		PSO_VISBUFFER,                   //VisBuffer
-		PSO_TEXPREVIEWFLOAT,             //TexPreviewFloat
-		PSO_TEXPREVIEWUINT,              //TexPreviewUint
-		PSO_INSTCULL,                    //InstCull
-		PSO_PREPCULLARGS,                //PrepCullArgs
-		PSO_GROUPCULL,                   //GroupCull
+		PSO_PBR,
+		PSO_GBUFFER,
+		PSO_WIREFRAME,
+		PSO_SSAO,
+		PSO_SSAOBLURX,
+		PSO_SSAOBLURY,
+		PSO_GENTERRAIN,
+		PSO_GENNOISE,
+		PSO_GENUNIFIED,
+		PSO_GENCMDBUF,
+		PSO_GBUFFERINDIRECT,
+		PSO_AABBDEBUGDRAW,
+		PSO_GENTERRAININDEX,
+		PSO_UPLOADLOCALOBJ,
+		PSO_CULLCLUSTER,
+		PSO_INITCLUSTER,
+		PSO_GENHZB,
+		PSO_RASTERIZER,
+		PSO_CULLCLUSTER_POST,
+		PSO_PREPPOSTARGS,
+		PSO_UPLOADPOSTOBJ,
+		PSO_VISBUFFERINITMATERIALCOUNT,
+		PSO_VISBUFFERMATERIALCOUNT,
+		PSO_VISBUFFERMATERIALOFFSET,
+		PSO_VISBUFFERPIXELINFO,
+		PSO_VISBUFFERGBUFFERARGS,
+		PSO_VISBUFFERGBUFFER,
+		PSO_VISBUFFER,
+		PSO_TEXPREVIEWFLOAT,
+		PSO_TEXPREVIEWUINT,
+		PSO_INSTCULL,
+		PSO_PREPCULLARGS,
+		PSO_GROUPCULL,
 		PSO_END,
 	};
 }

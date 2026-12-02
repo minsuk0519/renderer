@@ -134,6 +134,11 @@ transform* camera::getTransform() const
 	return transformPtr;
 }
 
+bool camera::hasPrevViewProj() const
+{
+	return prevViewProjValid;
+}
+
 DirectX::XMMATRIX camera::getViewProj() const
 {
 	return curViewProj;

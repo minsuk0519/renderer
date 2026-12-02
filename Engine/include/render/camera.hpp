@@ -75,7 +75,7 @@ public:
 
 	DirectX::XMMATRIX getMat() const;
 
-	bool hasPrevViewProj() const { return prevViewProjValid; }
+	bool hasPrevViewProj() const;
 	DirectX::XMMATRIX getViewProj() const;
 	DirectX::XMVECTOR getEyePosition() const;
 
