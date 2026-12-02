@@ -1,6 +1,7 @@
 #include "property_harness.hpp"
 #include "sgh_test_support.hpp"
 
+#include <sgh_bake.hpp>
 #include <world/spatial_hierarchy.hpp>
 
 #include <DirectXMath.h>

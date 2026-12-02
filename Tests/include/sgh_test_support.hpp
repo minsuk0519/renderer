@@ -1,5 +1,6 @@
 #pragma once
 
+#include <sgh_bake.hpp>
 #include <world/spatial_hierarchy.hpp>
 
 #include <rapidcheck.h>

@@ -59,7 +59,7 @@
       <ConformanceMode>true</ConformanceMode>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard>stdcpplatest</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <UseStandardPreprocessor>true</UseStandardPreprocessor>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
       <AdditionalOptions>/utf-8 /external:I"$(MSBuildThisFileDirectory)external\rapidcheck\include" %(AdditionalOptions)</AdditionalOptions>
@@ -68,7 +68,7 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(SolutionDir)$(Configuration)-Validator\;$(SolutionDir)external\libs\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>SghBake.lib;Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -81,7 +81,7 @@
       <ConformanceMode>true</ConformanceMode>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard>stdcpplatest</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /external:I"$(MSBuildThisFileDirectory)external\rapidcheck\include" %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -90,7 +90,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(SolutionDir)$(Configuration)-Validator\;$(SolutionDir)external\libs;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>SghBake.lib;Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -110,6 +110,11 @@
   <ItemGroup>
     <ProjectReference Include="..\Engine\Engine.vcxproj">
       <Project>{69610f1e-f30e-4255-a949-8969dbbf416e}</Project>
+      <AdditionalProperties>EngineValidator=true</AdditionalProperties>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
+    <ProjectReference Include="..\tools\baker\SghBake.vcxproj">
+      <Project>{0e8c7917-c81b-4428-b1ca-1a7392673e1b}</Project>
       <AdditionalProperties>EngineValidator=true</AdditionalProperties>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
@@ -139,5 +144,11 @@
   </Target>
   <Target Name="CleanValidatorEngine" BeforeTargets="Clean" Condition="'$(BuildingInsideVisualStudio)'=='true'">
     <MSBuild Projects="$(MSBuildThisFileDirectory)..\Engine\Engine.vcxproj" Targets="Clean" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
+  </Target>
+  <Target Name="BuildValidatorSghBake" BeforeTargets="ResolveProjectReferences" AfterTargets="BuildValidatorEngine" Condition="'$(BuildingInsideVisualStudio)'=='true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\tools\baker\SghBake.vcxproj" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
+  </Target>
+  <Target Name="CleanValidatorSghBake" BeforeTargets="Clean" Condition="'$(BuildingInsideVisualStudio)'=='true'">
+    <MSBuild Projects="$(MSBuildThisFileDirectory)..\tools\baker\SghBake.vcxproj" Targets="Clean" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
   </Target>
 </Project>
