@@ -1,8 +1,10 @@
 #include "property_harness.hpp"
+#include "sgh_test_support.hpp"
 
 #include <world/spatial_hierarchy.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -25,6 +27,8 @@
 
 namespace
 {
+    using namespace sghtest;
+
     std::atomic<int> g_sghAssertCount{ 0 };
     std::mutex g_sghAssertMutex;
     std::string g_sghFirstAssert;
@@ -118,57 +122,6 @@ namespace
         return out;
     }
 
-    struct splitMix64
-    {
-        uint64_t state = 0;
-
-        uint64_t next()
-        {
-            state += 0x9e3779b97f4a7c15ull;
-            uint64_t z = state;
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-            return z ^ (z >> 31);
-        }
-
-        int64_t below(int64_t bound)
-        {
-            return static_cast<int64_t>(next() % static_cast<uint64_t>(bound));
-        }
-
-        double unit()
-        {
-            return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0);
-        }
-    };
-
-    sgh::InstanceIn makeBox(uint64_t key, int64_t x, int64_t y, int64_t z, int64_t ex, int64_t ey, int64_t ez)
-    {
-        sgh::InstanceIn in;
-        in.key = key;
-        in.worldMin[0] = static_cast<double>(x);
-        in.worldMin[1] = static_cast<double>(y);
-        in.worldMin[2] = static_cast<double>(z);
-        in.worldMax[0] = static_cast<double>(x + ex);
-        in.worldMax[1] = static_cast<double>(y + ey);
-        in.worldMax[2] = static_cast<double>(z + ez);
-        return in;
-    }
-
-    sgh::InstanceIn makeCube(uint64_t key, int64_t x, int64_t y, int64_t z, int64_t ext)
-    {
-        return makeBox(key, x, y, z, ext, ext, ext);
-    }
-
-    sgh::BuildParams exactParams(uint32_t threads, bool crossCheck)
-    {
-        sgh::BuildParams p;
-        p.quantShift = 0;
-        p.threadCount = threads;
-        p.crossCheckBrute = crossCheck;
-        return p;
-    }
-
     struct exactConfig
     {
         uint32_t threads;
@@ -178,8 +131,8 @@ namespace
 
     std::string describe(const sgh::BuildParams& p)
     {
-        return std::format("threads={} crossCheck={} quantShift={} bvhWidth={} k={}/{}",
-            p.threadCount, p.crossCheckBrute ? 1 : 0, p.quantShift, p.bvhWidth, p.mergeKNum, p.mergeKDen);
+        return std::format("threads={} crossCheck={} bvhWidth={} k={}/{}",
+            p.threadCount, p.crossCheckBrute ? 1 : 0, p.bvhWidth, p.mergeKNum, p.mergeKDen);
     }
 
     std::vector<sgh::InstanceIn> zQuadScene(int plane, bool withIsolated)
@@ -216,119 +169,18 @@ namespace
         return scene;
     }
 
-    std::vector<sgh::InstanceIn> gridScene(uint32_t side, int64_t spacing, int64_t ext)
+    std::vector<sgh::InstanceIn> quadGridScene(uint32_t columns, uint32_t rows, int64_t side)
     {
         std::vector<sgh::InstanceIn> scene;
-        scene.reserve(static_cast<size_t>(side) * side * side);
+        scene.reserve(static_cast<size_t>(columns) * rows);
         uint64_t key = 1;
-        for (uint32_t z = 0; z < side; ++z)
+        for (uint32_t r = 0; r < rows; ++r)
         {
-            for (uint32_t y = 0; y < side; ++y)
+            for (uint32_t c = 0; c < columns; ++c)
             {
-                for (uint32_t x = 0; x < side; ++x)
-                {
-                    scene.push_back(makeCube(key, x * spacing, y * spacing, z * spacing, ext));
-                    key += 1;
-                }
-            }
-        }
-        return scene;
-    }
-
-    std::vector<sgh::InstanceIn> uniformScene(uint32_t n, int64_t span, uint32_t octaves, int64_t baseExt, uint64_t seed)
-    {
-        splitMix64 rng{ seed };
-        std::vector<sgh::InstanceIn> scene;
-        scene.reserve(n);
-        for (uint32_t i = 0; i < n; ++i)
-        {
-            const int64_t maxExt = baseExt << rng.below(octaves);
-            const int64_t x = rng.below(span);
-            const int64_t y = rng.below(span);
-            const int64_t z = rng.below(span);
-            scene.push_back(makeBox(static_cast<uint64_t>(i) + 1, x, y, z, 1 + rng.below(maxExt), 1 + rng.below(maxExt), 1 + rng.below(maxExt)));
-        }
-        return scene;
-    }
-
-    std::vector<sgh::InstanceIn> clusteredScene(uint32_t n, uint32_t clusters, int64_t worldSpan, int64_t radius, int64_t maxExt, uint64_t seed)
-    {
-        splitMix64 rng{ seed };
-        std::vector<int64_t> centers(static_cast<size_t>(clusters) * 3);
-        for (int64_t& c : centers)
-        {
-            c = rng.below(worldSpan);
-        }
-        std::vector<sgh::InstanceIn> scene;
-        scene.reserve(n);
-        for (uint32_t i = 0; i < n; ++i)
-        {
-            const size_t c = static_cast<size_t>(rng.below(clusters)) * 3;
-            const int64_t x = centers[c] + rng.below(2 * radius);
-            const int64_t y = centers[c + 1] + rng.below(2 * radius);
-            const int64_t z = centers[c + 2] + rng.below(2 * radius);
-            scene.push_back(makeBox(static_cast<uint64_t>(i) + 1, x, y, z, 1 + rng.below(maxExt), 1 + rng.below(maxExt), 1 + rng.below(maxExt)));
-        }
-        return scene;
-    }
-
-    std::vector<sgh::InstanceIn> stackField(uint32_t stacks, uint32_t perStack, int64_t spacing, int64_t ext)
-    {
-        std::vector<sgh::InstanceIn> scene;
-        scene.reserve(static_cast<size_t>(stacks) * perStack);
-        uint64_t key = 1;
-        for (uint32_t s = 0; s < stacks; ++s)
-        {
-            const int64_t x = static_cast<int64_t>(s % 16) * spacing;
-            const int64_t y = static_cast<int64_t>((s / 16) % 16) * spacing;
-            const int64_t z = static_cast<int64_t>(s / 256) * spacing;
-            for (uint32_t i = 0; i < perStack; ++i)
-            {
-                scene.push_back(makeCube(key, x, y, z, ext));
+                scene.push_back(makeBox(key, static_cast<int64_t>(c) * side, 0, static_cast<int64_t>(r) * side, side, 0, side));
                 key += 1;
             }
-        }
-        return scene;
-    }
-
-    std::vector<sgh::InstanceIn> pairedGridScene()
-    {
-        std::vector<sgh::InstanceIn> scene;
-        uint64_t key = 1;
-        for (int64_t z = 0; z < 4; ++z)
-        {
-            for (int64_t y = 0; y < 4; ++y)
-            {
-                for (int64_t x = 0; x < 4; ++x)
-                {
-                    scene.push_back(makeCube(key, x * 100, y * 100, z * 100, 10));
-                    key += 1;
-                    if ((x + y + z) % 2 == 0)
-                    {
-                        scene.push_back(makeCube(key, x * 100 + 2, y * 100 + 2, z * 100 + 2, 10));
-                        key += 1;
-                    }
-                }
-            }
-        }
-        return scene;
-    }
-
-    constexpr int64_t WORLD_EXTENT_QUANTA = int64_t{ 1 } << 30;
-
-    std::vector<sgh::InstanceIn> skewedChainScene()
-    {
-        std::vector<sgh::InstanceIn> scene;
-        int64_t x = 0;
-        int64_t gap = 5;
-        uint64_t key = 1;
-        scene.push_back(makeBox(key, x, 0, 0, 0, 0, 0));
-        while (x + gap <= WORLD_EXTENT_QUANTA)
-        {
-            x += gap;
-            key += 1;
-            scene.push_back(makeBox(key, x, 0, 0, 0, 0, 0));
-            gap *= 3;
         }
         return scene;
     }
@@ -351,42 +203,80 @@ namespace
         {
             for (int a = 0; a < 3; ++a)
             {
-                in.worldMin[a] += static_cast<double>(d[a]);
-                in.worldMax[a] += static_cast<double>(d[a]);
+                in.worldMin[a] += exactWorld(d[a]);
+                in.worldMax[a] += exactWorld(d[a]);
             }
         }
         return scene;
     }
 
-    std::vector<sgh::InstanceIn> genSmallScene()
+    uint32_t ceilLog2Of(int64_t d)
     {
-        const int n = *rc::gen::inRange(1, 301);
-        const int64_t span = *rc::gen::inRange<int64_t>(8, 513);
-        const int octaves = *rc::gen::inRange(1, 6);
-        std::vector<sgh::InstanceIn> scene;
-        scene.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i)
+        return d <= 1 ? 0u : static_cast<uint32_t>(std::bit_width(static_cast<uint64_t>(d - 1)));
+    }
+
+    int64_t quantizedLongestAxis(const sgh::InstanceIn& in, uint32_t quantShift)
+    {
+        int64_t longest = 1;
+        for (int a = 0; a < 3; ++a)
         {
-            const uint64_t key = static_cast<uint64_t>(i) + 1;
-            const bool duplicate = !scene.empty() && *rc::gen::inRange(0, 5) == 0;
-            if (duplicate)
-            {
-                sgh::InstanceIn copy = scene.back();
-                copy.key = key;
-                scene.push_back(copy);
-                continue;
-            }
-            const int octave = *rc::gen::inRange(0, octaves);
-            const int64_t maxExt = int64_t{ 4 } << octave;
-            const int64_t x = *rc::gen::inRange<int64_t>(0, span);
-            const int64_t y = *rc::gen::inRange<int64_t>(0, span);
-            const int64_t z = *rc::gen::inRange<int64_t>(0, span);
-            const int64_t ex = *rc::gen::inRange<int64_t>(0, maxExt + 1);
-            const int64_t ey = *rc::gen::inRange<int64_t>(0, maxExt + 1);
-            const int64_t ez = *rc::gen::inRange<int64_t>(0, maxExt + 1);
-            scene.push_back(makeBox(key, x, y, z, ex, ey, ez));
+            const double lo = std::floor(std::ldexp(in.worldMin[a], static_cast<int>(quantShift)));
+            const double hi = std::ceil(std::ldexp(in.worldMax[a], static_cast<int>(quantShift)));
+            longest = (std::max)(longest, static_cast<int64_t>(hi - lo));
         }
-        return scene;
+        return longest;
+    }
+
+    uint32_t nativeExpOf(const sgh::InstanceIn& in, uint32_t quantShift)
+    {
+        return ceilLog2Of(quantizedLongestAxis(in, quantShift));
+    }
+
+    struct nativeSpan
+    {
+        uint32_t eMin = 0;
+        uint32_t eMax = 0;
+    };
+
+    nativeSpan nativeSpanOf(const std::vector<sgh::InstanceIn>& scene, uint32_t quantShift)
+    {
+        nativeSpan s;
+        for (size_t i = 0; i < scene.size(); ++i)
+        {
+            const uint32_t e = nativeExpOf(scene[i], quantShift);
+            s.eMin = i == 0 ? e : (std::min)(s.eMin, e);
+            s.eMax = i == 0 ? e : (std::max)(s.eMax, e);
+        }
+        return s;
+    }
+
+    uint64_t totalLeaves(const sgh::BuildStats& s)
+    {
+        uint64_t leaves = 0;
+        for (const sgh::LevelStats& lv : s.levels)
+        {
+            leaves += lv.leafCount;
+        }
+        return leaves;
+    }
+
+    std::string levelSummary(const sgh::BuildStats& s)
+    {
+        std::string out;
+        for (size_t L = 0; L < s.levels.size(); ++L)
+        {
+            const sgh::LevelStats& lv = s.levels[L];
+            std::string fill;
+            for (uint32_t k = 0; k <= sgh::GROUP_MAX; ++k)
+            {
+                if (lv.fill[k] != 0)
+                {
+                    fill += std::format("{}{}:{}", fill.empty() ? "" : " ", k, lv.fill[k]);
+                }
+            }
+            out += std::format("{}L{} exp={} groups={} leaves={} fill=[{}]", L == 0 ? "" : " | ", L, lv.exp, lv.groupCount, lv.leafCount, fill);
+        }
+        return out;
     }
 
     std::vector<sgh::InstanceIn> genFractionalScene()
@@ -508,6 +398,36 @@ namespace
             if (L == 0 && !lv.roundStats.empty() && lv.roundStats[0].mergedPool != 0)
             {
                 return std::format("lowest level starts with {} merged items{}", lv.roundStats[0].mergedPool, at);
+            }
+            if (L == 0 && lv.poolGroups != 0)
+            {
+                return std::format("lowest level pool holds {} groups{}", lv.poolGroups, at);
+            }
+            if (!lv.roundStats.empty() && (lv.roundStats[0].mergedPool != lv.poolGroups || lv.roundStats[0].unmergedPool != lv.poolSingles))
+            {
+                return std::format("round 0 pool {}g+{}s differs from the level pool {}g+{}s{}",
+                    lv.roundStats[0].mergedPool, lv.roundStats[0].unmergedPool, lv.poolGroups, lv.poolSingles, at);
+            }
+            if (lv.roundStats.empty() && static_cast<uint64_t>(lv.poolGroups) + lv.poolSingles >= 2)
+            {
+                return std::format("level pool {}g+{}s ran no round{}", lv.poolGroups, lv.poolSingles, at);
+            }
+            for (size_t ri = 1; ri < lv.roundStats.size(); ++ri)
+            {
+                const sgh::RoundStats& prev = lv.roundStats[ri - 1];
+                const sgh::RoundStats& cur = lv.roundStats[ri];
+                if (cur.unmergedPool > prev.unmergedPool)
+                {
+                    return std::format("singles grew from {} to {} in round {}{}", prev.unmergedPool, cur.unmergedPool, ri, at);
+                }
+                if (prev.unmergedPool - cur.unmergedPool > 2ull * prev.merges)
+                {
+                    return std::format("{} singles vanished in round {} with only {} merges{}", prev.unmergedPool - cur.unmergedPool, ri - 1, prev.merges, at);
+                }
+                if (cur.mergedPool > static_cast<uint64_t>(prev.mergedPool) + prev.merges)
+                {
+                    return std::format("groups grew from {} to {} in round {} with only {} merges{}", prev.mergedPool, cur.mergedPool, ri - 1, prev.merges, at);
+                }
             }
             if (lv.groupAreaSum > lv.areaSum)
             {
@@ -667,21 +587,46 @@ namespace
 
     void expectOneQuadGroup(const std::string& where, const sgh::BuildResult& r, bool withIsolated)
     {
-        if (!r.ok || r.stats.levels.size() != 1)
+        if (!r.ok || r.stats.levels.size() != 3)
         {
-            SGH_TEST_FAIL(where + ": expected one level");
+            SGH_TEST_FAIL(std::format("{}: expected 3 levels (native exp 4 plus 2 promote levels), got {}", where, r.stats.levels.size()));
             return;
         }
-        const sgh::LevelStats& lv = r.stats.levels[0];
-        if (lv.exp != 4 || lv.groupCount != 1 || lv.fill[4] != 1 || lv.leafCount != (withIsolated ? 1u : 0u))
+        const sgh::LevelStats& native = r.stats.levels[0];
+        const sgh::LevelStats& closing = r.stats.levels[1];
+        const sgh::LevelStats& top = r.stats.levels[2];
+        if (native.exp != 4 || closing.exp != 5 || top.exp != 6)
         {
-            SGH_TEST_FAIL(std::format("{}: quad did not end as one group of 4 (exp {} groups {} fill4 {} leaves {})",
-                where, lv.exp, lv.groupCount, lv.fill[4], lv.leafCount));
+            SGH_TEST_FAIL(std::format("{}: level exps {} {} {}, expected 4 5 6", where, native.exp, closing.exp, top.exp));
         }
-        EXPECT_TRUE(lv.groupAreaSum > 0 && lv.groupAreaSum <= lv.areaSum);
+        if (native.groupCount != 0 || native.leafCount != 0)
+        {
+            SGH_TEST_FAIL(std::format("{}: native level closed {} groups and {} leaves, expected none (a non-full merged group rises)", where, native.groupCount, native.leafCount));
+        }
+        if (closing.groupCount != 1 || closing.fill[4] != 1 || closing.leafCount != 0)
+        {
+            SGH_TEST_FAIL(std::format("{}: quad did not close as one group of 4 one level above its merges (exp {} groups {} fill4 {} leaves {})",
+                where, closing.exp, closing.groupCount, closing.fill[4], closing.leafCount));
+        }
+        if (top.groupCount != 0 || top.leafCount != (withIsolated ? 1u : 0u))
+        {
+            SGH_TEST_FAIL(std::format("{}: top level groups {} leaves {}, expected 0 groups and {} leaves", where, top.groupCount, top.leafCount, withIsolated ? 1 : 0));
+        }
+        EXPECT_TRUE(closing.groupAreaSum > 0 && closing.groupAreaSum <= closing.areaSum);
+        double groupArea = 0.0;
+        double allArea = 0.0;
+        for (const sgh::LevelStats& lv : r.stats.levels)
+        {
+            groupArea += lv.groupAreaSum;
+            allArea += lv.areaSum;
+        }
         if (withIsolated)
         {
-            EXPECT_TRUE(lv.groupAreaSum < lv.areaSum);
+            EXPECT_TRUE(groupArea < allArea);
+        }
+        else
+        {
+            EXPECT_TRUE(groupArea == allArea);
         }
     }
 
@@ -793,8 +738,8 @@ namespace
                 }
             }
             const std::string occMean = blockSum > 0 ? std::format("{:.2f}", static_cast<double>(poolSum) / static_cast<double>(blockSum)) : std::string("-");
-            const uint32_t poolGroups = lv.roundStats.empty() ? 0u : lv.roundStats[0].mergedPool;
-            const uint32_t poolSingles = lv.roundStats.empty() ? 0u : lv.roundStats[0].unmergedPool;
+            const uint32_t poolGroups = lv.poolGroups;
+            const uint32_t poolSingles = lv.poolSingles;
             const std::string line = std::format("{} L={} exp={} pool={} groups + {} singles rounds={} occMax={} occMean={} aabbTests={} pairEvals={} groups={} leaves={} areaSum={:.0f} groupAreaSum={:.0f} mergeMs={:.3f} fill=[{}] {}",
                 tag, L, lv.exp, poolGroups, poolSingles, lv.roundStats.size(), occMax, occMean, aabbTests, pairEvals, lv.groupCount, lv.leafCount, lv.areaSum, lv.groupAreaSum, lv.mergeMs, fill,
                 formatRejections(levelTotals));
@@ -1043,7 +988,7 @@ namespace
     {
         const sgh::BuildStats& s = r.stats;
         const uint32_t N = f.instanceCount;
-        const uint32_t qs = p.quantShift;
+        const uint32_t qs = sgh::QUANT_SHIFT;
         if (f.version != sgh::FILE_VERSION)
         {
             return std::format("version {} != {}", f.version, sgh::FILE_VERSION);
@@ -1052,31 +997,21 @@ namespace
         {
             return std::format("header quantShift {} != params {}", f.quantShift, qs);
         }
-        if (f.instanceCount != s.instanceCount || f.groupCount != s.groupCount || f.nodeCount != s.nodeCount || f.levelCount != s.levelCount)
+        if (f.instanceCount != s.instanceCount || f.groupCount != s.groupCount || f.nodeCount != s.nodeCount)
         {
-            return std::format("header counts (inst {} groups {} nodes {} levels {}) differ from BuildStats ({} {} {} {})",
-                f.instanceCount, f.groupCount, f.nodeCount, f.levelCount, s.instanceCount, s.groupCount, s.nodeCount, s.levelCount);
+            return std::format("header counts (inst {} groups {} nodes {}) differ from BuildStats ({} {} {})",
+                f.instanceCount, f.groupCount, f.nodeCount, s.instanceCount, s.groupCount, s.nodeCount);
         }
         if (N != input.size())
         {
             return std::format("instanceCount {} != input size {}", N, input.size());
         }
-        if (f.levelExp.size() != s.levels.size())
-        {
-            return "levelExp size differs from stats levels";
-        }
-        for (size_t L = 0; L < s.levels.size(); ++L)
-        {
-            if (f.levelExp[L] != s.levels[L].exp)
-            {
-                return std::format("levelExp[{}] {} != stats exp {}", L, f.levelExp[L], s.levels[L].exp);
-            }
-        }
         if (f.groupSlotBegin.size() != static_cast<size_t>(f.groupCount) + 1 || f.groupSlotBegin[0] != 0 || f.groupSlotBegin.back() > N)
         {
             return "group slot table malformed";
         }
-        std::vector<uint32_t> fill(static_cast<size_t>(f.levelCount) * (sgh::GROUP_MAX + 1), 0);
+        const uint32_t levelCount = static_cast<uint32_t>(s.levels.size());
+        std::vector<uint32_t> fill(static_cast<size_t>(levelCount) * (sgh::GROUP_MAX + 1), 0);
         for (uint32_t g = 0; g < f.groupCount; ++g)
         {
             if (f.groupSlotBegin[g] >= f.groupSlotBegin[g + 1])
@@ -1088,14 +1023,14 @@ namespace
             {
                 return std::format("group {} has size {}", g, size);
             }
-            if (f.groupLevel[g] >= f.levelCount)
+            if (f.groupLevel[g] >= levelCount)
             {
                 return std::format("group {} level {} out of range", g, f.groupLevel[g]);
             }
             fill[static_cast<size_t>(f.groupLevel[g]) * (sgh::GROUP_MAX + 1) + size] += 1;
         }
         uint64_t leafTotal = 0;
-        for (uint32_t L = 0; L < f.levelCount; ++L)
+        for (uint32_t L = 0; L < levelCount; ++L)
         {
             leafTotal += s.levels[L].leafCount;
             for (uint32_t k = 0; k <= sgh::GROUP_MAX; ++k)
@@ -1173,6 +1108,22 @@ namespace
                 return std::format("key table entry {} is inconsistent", i);
             }
         }
+        if (f.groupBoxes.size() != f.groupCount)
+        {
+            return std::format("group box table holds {} entries for {} groups", f.groupBoxes.size(), f.groupCount);
+        }
+        for (uint32_t g = 0; g < f.groupCount; ++g)
+        {
+            sgh::FloatBox members = emptyBox();
+            for (uint32_t s = f.groupSlotBegin[g]; s < f.groupSlotBegin[g + 1]; ++s)
+            {
+                members = boxUnion(members, f.instanceBoxes[s]);
+            }
+            if (!sameBox(f.groupBoxes[g], members))
+            {
+                return std::format("group box {} {} is not the union of its members {}", g, boxText(f.groupBoxes[g]), boxText(members));
+            }
+        }
 
         if (f.nodeCount > 0)
         {
@@ -1246,247 +1197,6 @@ namespace
         return {};
     }
 
-    struct planeSet
-    {
-        sgh::Plane planes[6] = {};
-    };
-
-    struct sceneBounds
-    {
-        double lo[3] = { 0.0, 0.0, 0.0 };
-        double hi[3] = { 1.0, 1.0, 1.0 };
-    };
-
-    sceneBounds boundsOf(const std::vector<sgh::InstanceIn>& scene)
-    {
-        sceneBounds b;
-        if (scene.empty())
-        {
-            return b;
-        }
-        for (int a = 0; a < 3; ++a)
-        {
-            b.lo[a] = scene[0].worldMin[a];
-            b.hi[a] = scene[0].worldMax[a];
-        }
-        for (const sgh::InstanceIn& in : scene)
-        {
-            for (int a = 0; a < 3; ++a)
-            {
-                b.lo[a] = (std::min)(b.lo[a], in.worldMin[a]);
-                b.hi[a] = (std::max)(b.hi[a], in.worldMax[a]);
-            }
-        }
-        return b;
-    }
-
-    double dot3(const double x[3], const double y[3])
-    {
-        return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-    }
-
-    void normalize3(double v[3])
-    {
-        const double len = std::sqrt(dot3(v, v));
-        if (len > 0.0)
-        {
-            for (int a = 0; a < 3; ++a)
-            {
-                v[a] /= len;
-            }
-        }
-    }
-
-    void cross3(const double x[3], const double y[3], double out[3])
-    {
-        out[0] = x[1] * y[2] - x[2] * y[1];
-        out[1] = x[2] * y[0] - x[0] * y[2];
-        out[2] = x[0] * y[1] - x[1] * y[0];
-    }
-
-    sgh::Plane planeFrom(const double n[3], double d)
-    {
-        sgh::Plane p;
-        p.nx = static_cast<float>(n[0]);
-        p.ny = static_cast<float>(n[1]);
-        p.nz = static_cast<float>(n[2]);
-        p.d = static_cast<float>(d);
-        return p;
-    }
-
-    planeSet cameraFrustum(const double eye[3], const double dir[3], double fovY, double aspect, double nearDist, double farDist)
-    {
-        double f[3] = { dir[0], dir[1], dir[2] };
-        normalize3(f);
-        double upRef[3] = { 0.0, 1.0, 0.0 };
-        if (std::abs(f[1]) > 0.99)
-        {
-            upRef[0] = 1.0;
-            upRef[1] = 0.0;
-        }
-        double r[3] = {};
-        cross3(f, upRef, r);
-        normalize3(r);
-        double u[3] = {};
-        cross3(r, f, u);
-        const double ty = std::tan(fovY * 0.5);
-        const double tx = ty * aspect;
-        const double fe = dot3(f, eye);
-
-        planeSet ps;
-        const double negF[3] = { -f[0], -f[1], -f[2] };
-        ps.planes[0] = planeFrom(f, -(fe + nearDist));
-        ps.planes[1] = planeFrom(negF, fe + farDist);
-        const double sides[4][3] = {
-            { r[0] + f[0] * tx, r[1] + f[1] * tx, r[2] + f[2] * tx },
-            { -r[0] + f[0] * tx, -r[1] + f[1] * tx, -r[2] + f[2] * tx },
-            { u[0] + f[0] * ty, u[1] + f[1] * ty, u[2] + f[2] * ty },
-            { -u[0] + f[0] * ty, -u[1] + f[1] * ty, -u[2] + f[2] * ty },
-        };
-        for (int i = 0; i < 4; ++i)
-        {
-            ps.planes[2 + i] = planeFrom(sides[i], -dot3(sides[i], eye));
-        }
-        return ps;
-    }
-
-    double spanOf(const sceneBounds& b)
-    {
-        double span = 1.0;
-        for (int a = 0; a < 3; ++a)
-        {
-            span = (std::max)(span, b.hi[a] - b.lo[a]);
-        }
-        return span;
-    }
-
-    planeSet randomCameraFrustum(splitMix64& rng, const sceneBounds& b)
-    {
-        const double span = spanOf(b);
-        double eye[3] = {};
-        for (int a = 0; a < 3; ++a)
-        {
-            eye[a] = b.lo[a] - 0.25 * span + rng.unit() * (b.hi[a] - b.lo[a] + 0.5 * span);
-        }
-        double dir[3] = { 0.0, 0.0, 1.0 };
-        if (rng.below(4) == 0)
-        {
-            for (int a = 0; a < 3; ++a)
-            {
-                dir[a] = 0.5 * (b.lo[a] + b.hi[a]) - eye[a];
-            }
-        }
-        else
-        {
-            for (int a = 0; a < 3; ++a)
-            {
-                dir[a] = 2.0 * rng.unit() - 1.0;
-            }
-        }
-        if (dot3(dir, dir) < 1e-6)
-        {
-            dir[0] = 0.0;
-            dir[1] = 0.0;
-            dir[2] = 1.0;
-        }
-        const double fovY = 0.35 + rng.unit() * 1.75;
-        const double aspect = 0.5 + rng.unit() * 2.0;
-        const double nearDist = 0.05 + rng.unit() * span * 0.1;
-        const double farDist = nearDist + 1.0 + rng.unit() * span * 2.0;
-        return cameraFrustum(eye, dir, fovY, aspect, nearDist, farDist);
-    }
-
-    planeSet randomHalfSpaces(splitMix64& rng, const sceneBounds& b)
-    {
-        const double span = spanOf(b);
-        planeSet ps;
-        for (int i = 0; i < 6; ++i)
-        {
-            double n[3] = {};
-            double p[3] = {};
-            for (int a = 0; a < 3; ++a)
-            {
-                n[a] = rng.below(3) == 0 ? 0.0 : 2.0 * rng.unit() - 1.0;
-                p[a] = b.lo[a] + rng.unit() * (b.hi[a] - b.lo[a]);
-            }
-            const double d = -dot3(n, p) + (rng.unit() - 0.3) * span * 0.5;
-            ps.planes[i] = planeFrom(n, d);
-        }
-        return ps;
-    }
-
-    planeSet uniformPlanes(float d)
-    {
-        planeSet ps;
-        for (sgh::Plane& p : ps.planes)
-        {
-            p.nx = 0.0f;
-            p.ny = 0.0f;
-            p.nz = 0.0f;
-            p.d = d;
-        }
-        return ps;
-    }
-
-    planeSet boxPlanes(const double lo[3], const double hi[3])
-    {
-        planeSet ps;
-        for (int a = 0; a < 3; ++a)
-        {
-            double n[3] = { 0.0, 0.0, 0.0 };
-            n[a] = 1.0;
-            ps.planes[2 * a] = planeFrom(n, -lo[a]);
-            n[a] = -1.0;
-            ps.planes[2 * a + 1] = planeFrom(n, hi[a]);
-        }
-        return ps;
-    }
-
-    std::vector<planeSet> planeSetsFor(const std::vector<sgh::InstanceIn>& scene, uint32_t cameras, uint32_t halfSpaces, uint64_t seed)
-    {
-        const sceneBounds b = boundsOf(scene);
-        splitMix64 rng{ seed };
-        std::vector<planeSet> sets;
-        sets.push_back(uniformPlanes(1.0f));
-        sets.push_back(uniformPlanes(-1.0f));
-        sets.push_back(boxPlanes(b.lo, b.hi));
-        double mid[3] = {};
-        for (int a = 0; a < 3; ++a)
-        {
-            mid[a] = 0.5 * (b.lo[a] + b.hi[a]);
-        }
-        sets.push_back(boxPlanes(b.lo, mid));
-        sets.push_back(boxPlanes(mid, b.hi));
-        for (uint32_t i = 0; i < cameras; ++i)
-        {
-            sets.push_back(randomCameraFrustum(rng, b));
-        }
-        for (uint32_t i = 0; i < halfSpaces; ++i)
-        {
-            sets.push_back(randomHalfSpaces(rng, b));
-        }
-        return sets;
-    }
-
-    bool slotOutside(const sgh::FloatBox& box, const sgh::Plane (&planes)[6])
-    {
-        for (const sgh::Plane& plane : planes)
-        {
-            const float px = plane.nx >= 0.0f ? box.mx[0] : box.mn[0];
-            const float py = plane.ny >= 0.0f ? box.mx[1] : box.mn[1];
-            const float pz = plane.nz >= 0.0f ? box.mx[2] : box.mn[2];
-            float t = plane.nx * px;
-            t = t + plane.ny * py;
-            t = t + plane.nz * pz;
-            t = t + plane.d;
-            if (!(t >= 0.0f))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
     std::string rangeViolation(const std::vector<sgh::IndexRange>& ranges, uint32_t lo, uint32_t hi)
     {
         for (size_t i = 0; i < ranges.size(); ++i)
@@ -1502,46 +1212,6 @@ namespace
             if (i > 0 && ranges[i - 1].end >= ranges[i].begin)
             {
                 return std::format("ranges {} and {} are not strictly ascending and coalesced", i - 1, i);
-            }
-        }
-        return {};
-    }
-
-    std::string emittedSlots(const sgh::File& f, const sgh::CullResult& c, std::vector<uint8_t>& emitted)
-    {
-        emitted.assign(f.instanceCount, 0);
-        if (f.groupSlotBegin.size() != static_cast<size_t>(f.groupCount) + 1)
-        {
-            return "group slot table size mismatch";
-        }
-        for (const sgh::IndexRange& r : c.groupRanges)
-        {
-            if (r.begin >= r.end || r.end > f.groupCount)
-            {
-                return "group range out of bounds";
-            }
-            for (uint32_t s = f.groupSlotBegin[r.begin]; s < f.groupSlotBegin[r.end]; ++s)
-            {
-                if (s >= f.instanceCount || emitted[s] != 0)
-                {
-                    return std::format("group slot {} out of range or emitted twice", s);
-                }
-                emitted[s] = 1;
-            }
-        }
-        for (const sgh::IndexRange& r : c.leafRanges)
-        {
-            if (r.begin >= r.end || r.begin < f.groupSlotBegin.back() || r.end > f.instanceCount)
-            {
-                return "leaf range out of bounds";
-            }
-            for (uint32_t s = r.begin; s < r.end; ++s)
-            {
-                if (emitted[s] != 0)
-                {
-                    return std::format("leaf slot {} emitted twice", s);
-                }
-                emitted[s] = 1;
             }
         }
         return {};
@@ -1686,8 +1356,9 @@ namespace
     {
         const double rate = t.emitted > 0 ? static_cast<double>(t.falsePositives) / static_cast<double>(t.emitted) : 0.0;
         const double perFrustum = t.frustums > 0 ? static_cast<double>(t.falsePositives) / static_cast<double>(t.frustums) : 0.0;
-        const std::string line = std::format("[sgh-cull] scene={} n={} bvhWidth={} path={} frustums={} survivors={} emitted={} falsePositives={} fpRate={:.4f} fpPerFrustum={:.2f} falseNegatives={} maxDepth={} maxStackDepth={} stackBound={}",
-            scene, f.instanceCount, p.bvhWidth, path, t.frustums, t.survivors, t.emitted, t.falsePositives, rate, perFrustum, t.falseNegatives, f.maxDepth, t.maxStackDepth, stackBoundOf(f));
+        const uint32_t leafSlots = f.groupSlotBegin.empty() ? f.instanceCount : f.instanceCount - f.groupSlotBegin.back();
+        const std::string line = std::format("[sgh-cull] scene={} n={} bvhWidth={} path={} frustums={} survivors={} emitted={} falsePositives={} fpRate={:.4f} fpPerFrustum={:.2f} falseNegatives={} maxDepth={} maxStackDepth={} stackBound={} groupCount={} leafCount={}",
+            scene, f.instanceCount, p.bvhWidth, path, t.frustums, t.survivors, t.emitted, t.falsePositives, rate, perFrustum, t.falseNegatives, f.maxDepth, t.maxStackDepth, stackBoundOf(f), f.groupCount, leafSlots);
         std::printf("%s\n", line.c_str());
     }
 
@@ -1712,9 +1383,9 @@ namespace
         }
 
         const std::vector<planeSet> sets = planeSetsFor(scene, cameras, halfSpaces, seed);
-        const bool avx2 = sgh::cpuHasAvx2();
+        const bool hasSimd = sgh::cpuHasSimd();
         cullTally scalarTally;
-        cullTally avxTally;
+        cullTally simdTally;
         const assertRecorder recorder;
         for (size_t i = 0; i < sets.size(); ++i)
         {
@@ -1731,26 +1402,26 @@ namespace
                 SGH_TEST_FAIL(std::format("{} [{}] frustum {} scalar: {}", sceneName, describe(params), i, scalarStack));
             }
             const sgh::CullResult cauto = sgh::cullFrustum(file, ps.planes, sgh::CullPath::Auto);
-            if (avx2)
+            if (hasSimd)
             {
-                const sgh::CullResult ca = sgh::cullFrustum(file, ps.planes, sgh::CullPath::Avx2);
-                const std::string avxError = tallyCull(file, ps.planes, ca, avxTally);
-                if (!avxError.empty())
+                const sgh::CullResult ca = sgh::cullFrustum(file, ps.planes, sgh::CullPath::Simd);
+                const std::string simdError = tallyCull(file, ps.planes, ca, simdTally);
+                if (!simdError.empty())
                 {
-                    SGH_TEST_FAIL(std::format("{} [{}] frustum {} avx2: {}", sceneName, describe(params), i, avxError));
+                    SGH_TEST_FAIL(std::format("{} [{}] frustum {} simd: {}", sceneName, describe(params), i, simdError));
                 }
-                const std::string avxStack = stackBoundViolation(file, ca);
-                if (!avxStack.empty())
+                const std::string simdStack = stackBoundViolation(file, ca);
+                if (!simdStack.empty())
                 {
-                    SGH_TEST_FAIL(std::format("{} [{}] frustum {} avx2: {}", sceneName, describe(params), i, avxStack));
+                    SGH_TEST_FAIL(std::format("{} [{}] frustum {} simd: {}", sceneName, describe(params), i, simdStack));
                 }
                 if (!sameCull(cs, ca))
                 {
-                    SGH_TEST_FAIL(std::format("{} [{}] frustum {}: Scalar and Avx2 cull results differ", sceneName, describe(params), i));
+                    SGH_TEST_FAIL(std::format("{} [{}] frustum {}: Scalar and Simd cull results differ", sceneName, describe(params), i));
                 }
                 if (!sameCull(cauto, ca))
                 {
-                    SGH_TEST_FAIL(std::format("{} frustum {}: Auto differs from Avx2 on an AVX2 CPU", sceneName, i));
+                    SGH_TEST_FAIL(std::format("{} frustum {}: Auto differs from Simd on an AVX2 CPU", sceneName, i));
                 }
             }
             else if (!sameCull(cauto, cs))
@@ -1772,13 +1443,13 @@ namespace
             SGH_TEST_FAIL(std::format("{}: {} SGH_VERIFY failure(s) while culling, first: {}", sceneName, recorder.count(), recorder.first()));
         }
         EXPECT_EQ(scalarTally.falseNegatives, uint64_t{ 0 });
-        EXPECT_EQ(avxTally.falseNegatives, uint64_t{ 0 });
+        EXPECT_EQ(simdTally.falseNegatives, uint64_t{ 0 });
         EXPECT_TRUE(scalarTally.maxStackDepth <= stackBoundOf(file));
-        EXPECT_TRUE(avxTally.maxStackDepth <= stackBoundOf(file));
+        EXPECT_TRUE(simdTally.maxStackDepth <= stackBoundOf(file));
         printTally(sceneName, file, params, "scalar", scalarTally);
-        if (avx2)
+        if (hasSimd)
         {
-            printTally(sceneName, file, params, "avx2", avxTally);
+            printTally(sceneName, file, params, "simd", simdTally);
         }
     }
 
@@ -1822,13 +1493,14 @@ namespace
     }
 
     constexpr size_t SECTION_ELEMENT_SIZE[sgh::SECTION_COUNT] = {
-        sizeof(sgh::Node), sizeof(sgh::FloatBox), sizeof(uint32_t), sizeof(uint32_t), sizeof(uint32_t),
-        sizeof(uint32_t), sizeof(uint32_t), sizeof(uint64_t), sizeof(sgh::KeySlot)
+        sizeof(sgh::Node), sizeof(sgh::FloatBox), sizeof(uint32_t), sizeof(uint32_t),
+        sizeof(uint32_t), sizeof(uint32_t), sizeof(uint64_t), sizeof(sgh::KeySlot),
+        sizeof(sgh::FloatBox)
     };
 
     constexpr size_t HEADER_VERSION_AT = 4;
     constexpr size_t HEADER_QUANT_SHIFT_AT = 20;
-    constexpr size_t HEADER_LEVEL_COUNT_AT = 48;
+    constexpr size_t HEADER_RESERVED_AT = 48;
     constexpr size_t HEADER_INSTANCE_COUNT_AT = 52;
     constexpr size_t HEADER_GROUP_COUNT_AT = 56;
     constexpr size_t HEADER_NODE_COUNT_AT = 60;
@@ -1874,7 +1546,7 @@ namespace
         {
             appendValue<int64_t>(out, f.origin[a]);
         }
-        appendValue<uint32_t>(out, f.levelCount);
+        appendValue<uint32_t>(out, 0u);
         appendValue<uint32_t>(out, f.instanceCount);
         appendValue<uint32_t>(out, f.groupCount);
         appendValue<uint32_t>(out, f.nodeCount);
@@ -1887,8 +1559,9 @@ namespace
         out.resize(tableAt + static_cast<size_t>(sgh::SECTION_COUNT) * sgh::SECTION_ENTRY_SIZE, 0);
 
         const std::vector<uint8_t> payload[sgh::SECTION_COUNT] = {
-            rawBytes(f.nodes), rawBytes(f.instanceBoxes), rawBytes(f.cullFlags), rawBytes(f.groupSlotBegin), rawBytes(f.levelExp),
-            rawBytes(f.groupLevel), rawBytes(f.slotInstance), rawBytes(f.slotKey), rawBytes(f.keyToSlot)
+            rawBytes(f.nodes), rawBytes(f.instanceBoxes), rawBytes(f.cullFlags), rawBytes(f.groupSlotBegin),
+            rawBytes(f.groupLevel), rawBytes(f.slotInstance), rawBytes(f.slotKey), rawBytes(f.keyToSlot),
+            rawBytes(f.groupBoxes)
         };
         for (uint32_t i = 0; i < sgh::SECTION_COUNT; ++i)
         {
@@ -2002,8 +1675,53 @@ namespace
     constexpr const char* DEPTH_EXCEEDS_NODES = "header maxDepth exceeds node count";
     constexpr const char* DEPTH_MISMATCH = "header maxDepth does not match the tree";
     constexpr const char* HEADER_CRC_BAD = "header crc mismatch";
+    constexpr const char* RESERVED_BAD = "header reserved field is not zero";
     constexpr const char* QUANT_SHIFT_BAD = "header quantShift exceeds 16";
     constexpr const char* STACK_BOUND_EXCEEDED = "traversal stack exceeds the header depth bound";
+    constexpr const char* GROUP_LANE_BOX_DIFFERS = "box differs from its group box";
+
+    std::string groupBoxNotUnionError(uint32_t g)
+    {
+        return std::format("group box {} is not the union of its members", g);
+    }
+
+    std::string groupBoxBadError(uint32_t g)
+    {
+        return std::format("group box {} is non-finite or inverted", g);
+    }
+
+    std::string groupSpanError(uint32_t g, uint32_t span)
+    {
+        return std::format("group {} has {} members, outside [2, {}]", g, span, sgh::GROUP_MAX);
+    }
+
+    sgh::File groupRootFile(const sgh::File& header, uint32_t members)
+    {
+        const sgh::FloatBox unit{ { 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 1.0f } };
+        sgh::File f = header;
+        f.instanceCount = members;
+        f.groupCount = 1;
+        f.nodeCount = 0;
+        f.rootRef = sgh::CHILD_LEAF_BIT | 0u;
+        f.maxDepth = 0;
+        f.rootBox = unit;
+        f.nodes.clear();
+        f.instanceBoxes.assign(members, unit);
+        f.cullFlags.assign(members, sgh::CULL_FLAG_CAST_SHADOW);
+        f.slotInstance.resize(members);
+        f.slotKey.resize(members);
+        f.keyToSlot.resize(members);
+        for (uint32_t slot = 0; slot < members; ++slot)
+        {
+            f.slotInstance[slot] = slot;
+            f.slotKey[slot] = static_cast<uint64_t>(slot) + 1;
+            f.keyToSlot[slot] = sgh::KeySlot{ static_cast<uint64_t>(slot) + 1, slot, 0 };
+        }
+        f.groupSlotBegin = { 0u, members };
+        f.groupLevel = { 0u };
+        f.groupBoxes = { unit };
+        return f;
+    }
 
     std::string invalidRefError(uint32_t n, uint32_t k, uint32_t ref)
     {
@@ -2088,6 +1806,7 @@ namespace
         }
         f.groupSlotBegin = { 0 };
         f.groupLevel.clear();
+        f.groupBoxes.clear();
         f.nodes.assign(depth, sgh::Node{});
         for (uint32_t i = 0; i < depth; ++i)
         {
@@ -2387,20 +2106,20 @@ namespace
         };
     }
 
-    std::string originViolation(const sgh::File& f, const std::vector<sgh::InstanceIn>& scene)
+    std::string originViolation(const sgh::File& f, const sgh::BuildStats& s, const std::vector<sgh::InstanceIn>& scene)
     {
-        if (f.levelExp.empty() || scene.empty())
+        if (s.levels.empty() || scene.empty())
         {
             return "no levels to derive the origin from";
         }
-        const uint32_t eTop = f.levelExp.back() + 1;
+        const uint32_t eTop = s.levels.back().exp + 1;
         const int64_t step = int64_t{ 1 } << eTop;
         for (int a = 0; a < 3; ++a)
         {
             double wm = std::numeric_limits<double>::infinity();
             for (const sgh::InstanceIn& in : scene)
             {
-                wm = (std::min)(wm, std::floor(std::ldexp(in.worldMin[a], static_cast<int>(f.quantShift))));
+                wm = (std::min)(wm, std::floor(std::ldexp(in.worldMin[a], static_cast<int>(sgh::QUANT_SHIFT))));
             }
             const int64_t worldMinQ = static_cast<int64_t>(wm);
             const int64_t o = f.origin[a];
@@ -2558,10 +2277,18 @@ TEST(spatialHierarchy_invariant_equal_key_stack_pairs_partners_every_round)
         const std::string where = std::format("equal-key stack m=64 threads={}", cfg.threads);
         const recordedBuild b = expectCleanBuild(where, scene, exactParams(cfg.threads, true));
         EXPECT_TRUE(b.result.ok);
-        EXPECT_EQ(b.result.stats.levels.size(), size_t{ 1 });
-        if (b.result.stats.levels.size() != 1)
+        EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+        if (b.result.stats.levels.size() != 3)
         {
             continue;
+        }
+        for (size_t L = 1; L < 3; ++L)
+        {
+            const sgh::LevelStats& above = b.result.stats.levels[L];
+            if (above.groupCount != 0 || above.leafCount != 0 || !above.roundStats.empty() || above.poolGroups != 0 || above.poolSingles != 0)
+            {
+                SGH_TEST_FAIL(std::format("{}: level {} is not empty (groups {} leaves {} rounds {}); full groups close where they fill", where, L, above.groupCount, above.leafCount, above.roundStats.size()));
+            }
         }
         const sgh::LevelStats& lv = b.result.stats.levels[0];
         EXPECT_TRUE(lv.roundStats.size() <= size_t{ 8 });
@@ -2734,36 +2461,51 @@ TEST(spatialHierarchy_fuzz_degenerate_counts_zero_one_two)
             const recordedBuild b = expectCleanBuild("n=1", { makeCube(1, 5, 5, 5, 10) }, params);
             EXPECT_EQ(b.result.stats.instanceCount, 1u);
             EXPECT_EQ(b.result.stats.groupCount, 0u);
-            if (b.result.stats.levels.size() == 1)
+            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+            if (b.result.stats.levels.size() == 3)
             {
-                EXPECT_EQ(b.result.stats.levels[0].leafCount, 1u);
-                EXPECT_TRUE(b.result.stats.levels[0].roundStats.empty());
+                EXPECT_EQ(b.result.stats.levels[0].leafCount, 0u);
+                EXPECT_EQ(b.result.stats.levels[1].leafCount, 0u);
+                EXPECT_EQ(b.result.stats.levels[2].leafCount, 1u);
+                EXPECT_EQ(b.result.stats.levels[2].exp, 6u);
+                for (const sgh::LevelStats& lv : b.result.stats.levels)
+                {
+                    EXPECT_TRUE(lv.roundStats.empty());
+                }
             }
         }
         {
             const recordedBuild b = expectCleanBuild("n=2 allowed", { makeCube(1, 0, 0, 0, 10), makeCube(2, 2, 2, 2, 10) }, params);
             EXPECT_EQ(b.result.stats.groupCount, 1u);
-            if (b.result.stats.levels.size() == 1)
+            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+            if (b.result.stats.levels.size() == 3)
             {
-                EXPECT_EQ(b.result.stats.levels[0].fill[2], 1u);
-                EXPECT_EQ(b.result.stats.levels[0].leafCount, 0u);
+                EXPECT_EQ(b.result.stats.levels[0].groupCount, 0u);
+                EXPECT_EQ(b.result.stats.levels[1].fill[2], 1u);
+                EXPECT_EQ(b.result.stats.levels[1].groupCount, 1u);
+                EXPECT_EQ(b.result.stats.levels[2].groupCount, 0u);
+                EXPECT_EQ(totalLeaves(b.result.stats), uint64_t{ 0 });
             }
         }
         {
             const recordedBuild b = expectCleanBuild("n=2 disallowed", { makeCube(1, 0, 0, 0, 10), makeCube(2, 500, 0, 0, 10) }, params);
             EXPECT_EQ(b.result.stats.groupCount, 0u);
-            if (b.result.stats.levels.size() == 1)
+            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+            if (b.result.stats.levels.size() == 3)
             {
-                EXPECT_EQ(b.result.stats.levels[0].leafCount, 2u);
+                EXPECT_EQ(b.result.stats.levels[2].leafCount, 2u);
+                EXPECT_EQ(totalLeaves(b.result.stats), uint64_t{ 2 });
             }
         }
         {
             const std::vector<sgh::InstanceIn> isolated = gridScene(6, 100, 10);
             const recordedBuild b = expectCleanBuild("all isolated", isolated, params);
             EXPECT_EQ(b.result.stats.groupCount, 0u);
-            if (b.result.stats.levels.size() == 1)
+            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+            if (b.result.stats.levels.size() == 3)
             {
-                EXPECT_EQ(b.result.stats.levels[0].leafCount, static_cast<uint32_t>(isolated.size()));
+                EXPECT_EQ(b.result.stats.levels[2].leafCount, static_cast<uint32_t>(isolated.size()));
+                EXPECT_EQ(totalLeaves(b.result.stats), static_cast<uint64_t>(isolated.size()));
             }
         }
     }
@@ -2791,14 +2533,19 @@ TEST(spatialHierarchy_fuzz_zero_extent_points_and_tiny_levels)
     {
         const sgh::BuildParams params = exactParams(cfg.threads, true);
         const recordedBuild p = expectCleanBuild("zero-extent points", points, params);
+        EXPECT_FALSE(p.result.stats.levels.empty());
         if (!p.result.stats.levels.empty())
         {
             EXPECT_EQ(p.result.stats.levels[0].exp, 0u);
+            EXPECT_EQ(p.result.stats.levels.back().exp, 0u + sgh::PROMOTE_LEVELS);
         }
         const recordedBuild t = expectCleanBuild("extent <= 2 boxes", twos, params);
+        const uint32_t twosNativeMax = nativeSpanOf(twos, sgh::QUANT_SHIFT).eMax;
+        EXPECT_EQ(twosNativeMax, 1u);
+        EXPECT_FALSE(t.result.stats.levels.empty());
         if (!t.result.stats.levels.empty())
         {
-            EXPECT_TRUE(t.result.stats.levels.back().exp <= 1u);
+            EXPECT_EQ(t.result.stats.levels.back().exp, twosNativeMax + sgh::PROMOTE_LEVELS);
         }
         expectCleanBuild("coincident points", coincidentPoints, params);
     }
@@ -2821,45 +2568,64 @@ TEST(spatialHierarchy_fuzz_extent_power_of_two_boundary)
         {
             const recordedBuild b = expectCleanBuild(std::format("extents {} and {}", e, e + 1), scene, exactParams(cfg.threads, true));
             const uint32_t eLog = static_cast<uint32_t>(std::bit_width(static_cast<uint64_t>(e - 1)));
-            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 2 });
-            if (b.result.stats.levels.size() == 2)
+            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 4 });
+            if (b.result.stats.levels.size() == 4)
             {
-                EXPECT_EQ(b.result.stats.levels[0].exp, eLog);
-                EXPECT_EQ(b.result.stats.levels[1].exp, eLog + 1);
+                for (uint32_t L = 0; L < 4; ++L)
+                {
+                    EXPECT_EQ(b.result.stats.levels[L].exp, eLog + L);
+                }
             }
         }
     }
 }
 
-TEST(spatialHierarchy_fuzz_promotion_threshold_boundary)
+TEST(spatialHierarchy_fuzz_max_promote_levels_sweep_far_cubes_close_at_native_plus_p)
 {
     struct promoCase
     {
         int64_t ext;
         int64_t bigExt;
-        bool promoted;
+        uint32_t smallExp;
     };
     const promoCase cases[] = {
-        { 13, 20, false }, { 14, 20, true }, { 15, 20, true },
-        { 6, 12, false }, { 7, 12, true }, { 8, 12, true },
+        { 13, 20, 4 }, { 14, 20, 4 }, { 15, 20, 4 },
+        { 6, 12, 3 }, { 7, 12, 3 }, { 8, 12, 3 },
     };
     for (const promoCase& pc : cases)
     {
         const std::vector<sgh::InstanceIn> scene = { makeCube(1, 0, 0, 0, pc.ext), makeCube(2, 1000, 0, 0, pc.bigExt) };
-        for (const sgh::BuildParams& params : { exactParams(1, true), exactParams(8, true) })
+        for (const uint32_t P : { sgh::PROMOTE_LEVELS })
         {
-            const std::string where = std::format("promotion ext={} big={} [{}]", pc.ext, pc.bigExt, describe(params));
-            const recordedBuild b = expectCleanBuild(where, scene, params);
-            EXPECT_EQ(b.result.stats.levels.size(), size_t{ 2 });
-            if (b.result.stats.levels.size() != 2)
+            for (const uint32_t threads : { 1u, 8u })
             {
-                continue;
-            }
-            const uint32_t lowLeaves = b.result.stats.levels[0].leafCount;
-            const uint32_t highLeaves = b.result.stats.levels[1].leafCount;
-            if (lowLeaves != (pc.promoted ? 0u : 1u) || highLeaves != (pc.promoted ? 2u : 1u))
-            {
-                SGH_TEST_FAIL(std::format("{}: leaves low={} high={}, expected promoted={}", where, lowLeaves, highLeaves, pc.promoted));
+                const sgh::BuildParams params = exactParams(threads, true);
+                const std::string where = std::format("far cubes ext={} big={} P={} [{}]", pc.ext, pc.bigExt, P, describe(params));
+                const builtFile bf = buildAndRead(where, scene, params);
+                if (!bf.ok)
+                {
+                    continue;
+                }
+                const sgh::BuildStats& s = bf.build.result.stats;
+                if (s.levels.size() != static_cast<size_t>(2 + P))
+                {
+                    SGH_TEST_FAIL(std::format("{}: {} levels, expected native span 2 + P = {}", where, s.levels.size(), 2 + P));
+                    continue;
+                }
+                for (uint32_t L = 0; L < s.levels.size(); ++L)
+                {
+                    EXPECT_EQ(s.levels[L].exp, pc.smallExp + L);
+                    const uint32_t expectedLeaves = (L == P || L == P + 1) ? 1u : 0u;
+                    if (s.levels[L].leafCount != expectedLeaves || s.levels[L].groupCount != 0)
+                    {
+                        SGH_TEST_FAIL(std::format("{}: level {} has {} leaves and {} groups, expected {} leaves and no group", where, L, s.levels[L].leafCount, s.levels[L].groupCount, expectedLeaves));
+                    }
+                }
+                const std::string fv = fileViolation(bf.file, bf.build.result, scene, params);
+                if (!fv.empty())
+                {
+                    SGH_TEST_FAIL(where + ": " + fv);
+                }
             }
         }
     }
@@ -2872,10 +2638,15 @@ TEST(spatialHierarchy_fuzz_group_max_plus_one_identical_boxes)
     {
         const recordedBuild b = expectCleanBuild("GROUP_MAX+1 identical", scene, exactParams(cfg.threads, true));
         EXPECT_EQ(b.result.stats.groupCount, 1u);
-        if (b.result.stats.levels.size() == 1)
+        EXPECT_EQ(b.result.stats.levels.size(), size_t{ 3 });
+        if (b.result.stats.levels.size() == 3)
         {
             EXPECT_EQ(b.result.stats.levels[0].fill[sgh::GROUP_MAX], 1u);
-            EXPECT_EQ(b.result.stats.levels[0].leafCount, 1u);
+            EXPECT_EQ(b.result.stats.levels[0].groupCount, 1u);
+            EXPECT_EQ(b.result.stats.levels[0].leafCount, 0u);
+            EXPECT_EQ(b.result.stats.levels[1].leafCount, 0u);
+            EXPECT_EQ(b.result.stats.levels[2].leafCount, 1u);
+            EXPECT_EQ(totalLeaves(b.result.stats), uint64_t{ 1 });
         }
     }
 }
@@ -2937,12 +2708,6 @@ TEST(spatialHierarchy_fuzz_invalid_inputs_and_params_fail_cleanly)
         p.bvhWidth = w;
         badParams.push_back(p);
     }
-    for (const uint32_t qs : { 17u, 64u, U32_MAX })
-    {
-        sgh::BuildParams p = exactParams(1, true);
-        p.quantShift = qs;
-        badParams.push_back(p);
-    }
     const uint32_t badK[][2] = { { 2, 0 }, { 1, 1 }, { 2, 2 }, { 3, 3 }, { 1, 2 }, { 4, 1 }, { 4, 3 }, { U32_MAX, 1 }, { 0, 0 } };
     for (const auto& k : badK)
     {
@@ -2978,11 +2743,6 @@ TEST(spatialHierarchy_fuzz_invalid_inputs_and_params_fail_cleanly)
     {
         sgh::BuildParams p = exactParams(1, true);
         p.bvhWidth = w;
-        edgeParams.push_back(p);
-    }
-    {
-        sgh::BuildParams p = exactParams(1, true);
-        p.quantShift = 16;
         edgeParams.push_back(p);
     }
     const uint32_t goodK[][2] = { { 2, 1 }, { 3, 1 }, { 3, 2 } };
@@ -3031,6 +2791,7 @@ TEST(spatialHierarchy_fuzz_default_params_fractional_coordinates)
         sgh::BuildParams params;
         params.threadCount = t;
         params.crossCheckBrute = true;
+        params.verbose = true;
         expectCleanBuild("default params fractional", scene, params);
     }
 }
@@ -3186,6 +2947,17 @@ TEST(spatialHierarchy_bench_exact)
             printBench(scene.name, scene.instances.size(), exact, buildRecorded(scene.instances, exact));
         }
     }
+
+    const std::vector<sgh::InstanceIn> quadGrid = quadGridScene(256, 256, 12);
+    for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+    {
+        const std::string name = std::format("quad-grid-p{}", P);
+        for (const uint32_t t : threadCounts)
+        {
+            const sgh::BuildParams exact = exactParams(t, false);
+            printBench(name.c_str(), quadGrid.size(), exact, buildRecorded(quadGrid, exact));
+        }
+    }
     std::fflush(stdout);
 }
 
@@ -3222,11 +2994,15 @@ TEST(spatialHierarchy_invariant_point_line_quad_levels_and_surface_area)
                 continue;
             }
             const sgh::BuildStats& s = bf.build.result.stats;
-            if (s.levels.size() != 1 || s.levels[0].exp != sc.exp || s.levels[0].leafCount != 1 || s.levels[0].areaSum != sc.area || s.levels[0].groupAreaSum != 0.0)
+            const bool shapeOk = s.levels.size() == 3 && s.levels[0].exp == sc.exp && s.levels[2].exp == sc.exp + 2
+                && s.levels[0].leafCount == 0 && s.levels[1].leafCount == 0 && s.levels[2].leafCount == 1
+                && s.levels[0].areaSum == 0.0 && s.levels[1].areaSum == 0.0 && s.levels[2].areaSum == sc.area
+                && s.levels[0].groupAreaSum == 0.0 && s.levels[1].groupAreaSum == 0.0 && s.levels[2].groupAreaSum == 0.0;
+            if (!shapeOk)
             {
-                SGH_TEST_FAIL(std::format("{}: levels={} exp={} leaves={} areaSum={} groupAreaSum={}, expected exp {} area {}",
-                    sc.name, s.levels.size(), s.levels.empty() ? 0u : s.levels[0].exp, s.levels.empty() ? 0u : s.levels[0].leafCount,
-                    s.levels.empty() ? 0.0 : s.levels[0].areaSum, s.levels.empty() ? 0.0 : s.levels[0].groupAreaSum, sc.exp, sc.area));
+                SGH_TEST_FAIL(std::format("{}: levels={} exp={} top leaves={} top areaSum={}, expected 3 levels from exp {}, the leaf at level 2 with area {} ({})",
+                    sc.name, s.levels.size(), s.levels.empty() ? 0u : s.levels[0].exp, s.levels.size() == 3 ? s.levels[2].leafCount : 0u,
+                    s.levels.size() == 3 ? s.levels[2].areaSum : 0.0, sc.exp, sc.area, levelSummary(s)));
             }
             const sgh::FloatBox& box = bf.file.instanceBoxes[0];
             const int64_t ext[3] = { sc.ex, sc.ey, sc.ez };
@@ -3248,16 +3024,21 @@ TEST(spatialHierarchy_invariant_point_line_quad_levels_and_surface_area)
     for (const exactConfig& cfg : EXACT_CONFIGS)
     {
         const recordedBuild b = expectCleanBuild("two coincident points", { makeBox(1, 4, 4, 4, 0, 0, 0), makeBox(2, 4, 4, 4, 0, 0, 0) }, exactParams(cfg.threads, true));
-        if (b.result.stats.levels.size() == 1)
+        if (b.result.stats.levels.size() == 3)
         {
-            EXPECT_EQ(b.result.stats.levels[0].groupCount, 1u);
-            EXPECT_EQ(b.result.stats.levels[0].fill[2], 1u);
-            EXPECT_TRUE(b.result.stats.levels[0].areaSum == 3.0);
-            EXPECT_TRUE(b.result.stats.levels[0].groupAreaSum == 3.0);
+            const sgh::LevelStats& closing = b.result.stats.levels[1];
+            EXPECT_EQ(closing.exp, 1u);
+            EXPECT_EQ(closing.groupCount, 1u);
+            EXPECT_EQ(closing.fill[2], 1u);
+            EXPECT_TRUE(closing.areaSum == 3.0);
+            EXPECT_TRUE(closing.groupAreaSum == 3.0);
+            EXPECT_EQ(b.result.stats.levels[0].groupCount, 0u);
+            EXPECT_EQ(b.result.stats.levels[2].groupCount, 0u);
+            EXPECT_EQ(totalLeaves(b.result.stats), uint64_t{ 0 });
         }
         else
         {
-            SGH_TEST_FAIL("two coincident points: expected one level");
+            SGH_TEST_FAIL(std::format("two coincident points: expected 3 levels, got {}", b.result.stats.levels.size()));
         }
     }
 }
@@ -3271,17 +3052,22 @@ TEST(spatialHierarchy_invariant_point_below_top_level_is_promoted_once)
             const std::string where = std::format("point-like ex={} below cube 8 threads={}", ex, cfg.threads);
             const recordedBuild b = expectCleanBuild(where, { makeBox(1, 0, 0, 0, ex, 0, 0), makeCube(2, 1000, 0, 0, 8) }, exactParams(cfg.threads, true));
             const sgh::BuildStats& s = b.result.stats;
-            if (s.levels.size() != 4)
+            if (s.levels.size() != 6)
             {
-                SGH_TEST_FAIL(std::format("{}: expected 4 levels (exp 0..3), got {}", where, s.levels.size()));
+                SGH_TEST_FAIL(std::format("{}: expected 6 levels (exp 0..5), got {}", where, s.levels.size()));
                 continue;
             }
-            EXPECT_EQ(s.levels[0].exp, 0u);
-            EXPECT_EQ(s.levels[3].exp, 3u);
-            if (s.levels[0].leafCount != 0 || s.levels[1].leafCount != 1 || s.levels[2].leafCount != 0 || s.levels[3].leafCount != 1)
+            const uint32_t expectedLeaves[6] = { 0, 0, 1, 0, 0, 1 };
+            for (uint32_t L = 0; L < 6; ++L)
             {
-                SGH_TEST_FAIL(std::format("{}: leaves per level {} {} {} {}, expected 0 1 0 1", where,
-                    s.levels[0].leafCount, s.levels[1].leafCount, s.levels[2].leafCount, s.levels[3].leafCount));
+                EXPECT_EQ(s.levels[L].exp, L);
+                EXPECT_EQ(s.levels[L].groupCount, 0u);
+            }
+            if (s.levels[0].leafCount != expectedLeaves[0] || s.levels[1].leafCount != expectedLeaves[1] || s.levels[2].leafCount != expectedLeaves[2]
+                || s.levels[3].leafCount != expectedLeaves[3] || s.levels[4].leafCount != expectedLeaves[4] || s.levels[5].leafCount != expectedLeaves[5])
+            {
+                SGH_TEST_FAIL(std::format("{}: leaves per level {} {} {} {} {} {}, expected 0 0 1 0 0 1", where,
+                    s.levels[0].leafCount, s.levels[1].leafCount, s.levels[2].leafCount, s.levels[3].leafCount, s.levels[4].leafCount, s.levels[5].leafCount));
             }
         }
     }
@@ -3395,20 +3181,24 @@ TEST(spatialHierarchy_invariant_growth_k_boundary_equality_never_merges)
                     const std::vector<sgh::InstanceIn> scene = kBoundaryPair(kc.a, kc.b, kc.c, sign * t, axis);
                     const std::string where = std::format("k={}/{} box ({},{},{}) offset {} axis {}", kc.kNum, kc.kDen, kc.a, kc.b, kc.c, sign * t, axis);
                     const recordedBuild r = expectCleanBuild(where, scene, params);
-                    if (r.result.stats.levels.size() != 1)
+                    const sgh::BuildStats& s = r.result.stats;
+                    if (s.levels.size() != 3)
                     {
-                        SGH_TEST_FAIL(where + ": expected one level");
+                        SGH_TEST_FAIL(std::format("{}: expected 3 levels, got {}", where, s.levels.size()));
                         continue;
                     }
-                    const sgh::LevelStats& lv = r.result.stats.levels[0];
+                    EXPECT_EQ(s.levels[0].exp, nativeExpOf(scene[0], sgh::QUANT_SHIFT));
                     const bool shouldMerge = t < kc.tEqual;
-                    if (shouldMerge && (lv.groupCount != 1 || lv.fill[2] != 1 || lv.leafCount != 0))
+                    const bool mergedOk = s.levels[0].groupCount == 0 && s.levels[1].groupCount == 1 && s.levels[1].fill[2] == 1
+                        && s.levels[2].groupCount == 0 && totalLeaves(s) == 0;
+                    const bool unmergedOk = s.groupCount == 0 && s.levels[0].leafCount == 0 && s.levels[1].leafCount == 0 && s.levels[2].leafCount == 2;
+                    if (shouldMerge && !mergedOk)
                     {
-                        SGH_TEST_FAIL(std::format("{}: strictly below the growth bound but groups={} leaves={}", where, lv.groupCount, lv.leafCount));
+                        SGH_TEST_FAIL(std::format("{}: strictly below the growth bound, expected one group of 2 at level 1: {}", where, levelSummary(s)));
                     }
-                    if (!shouldMerge && (lv.groupCount != 0 || lv.leafCount != 2))
+                    if (!shouldMerge && !unmergedOk)
                     {
-                        SGH_TEST_FAIL(std::format("{}: SA(u)*kDen >= kNum*SA(self) but groups={} leaves={}", where, lv.groupCount, lv.leafCount));
+                        SGH_TEST_FAIL(std::format("{}: SA(u)*kDen >= kNum*SA(self), expected 2 leaves at level 2: {}", where, levelSummary(s)));
                     }
                 }
             }
@@ -3438,20 +3228,31 @@ TEST(spatialHierarchy_invariant_area_sums_exceeding_uint64_are_exact_in_double)
                 continue;
             }
             const sgh::BuildStats& s = bf.build.result.stats;
-            if (s.levels.size() != 1)
+            if (s.levels.size() != 3)
             {
-                SGH_TEST_FAIL(where + ": expected one level");
+                SGH_TEST_FAIL(std::format("{}: expected 3 levels (exp 30, 31, 32), got {}", where, s.levels.size()));
                 continue;
             }
             const sgh::LevelStats& lv = s.levels[0];
             EXPECT_EQ(lv.exp, 30u);
+            EXPECT_EQ(s.levels[1].exp, 31u);
+            EXPECT_EQ(s.levels[2].exp, 32u);
             EXPECT_EQ(lv.groupCount, 8u);
-            EXPECT_EQ(lv.leafCount, extra);
+            EXPECT_EQ(lv.fill[sgh::GROUP_MAX], 8u);
+            EXPECT_EQ(lv.leafCount, 0u);
+            EXPECT_EQ(s.levels[1].groupCount, 0u);
+            EXPECT_EQ(s.levels[1].leafCount, 0u);
+            EXPECT_EQ(s.levels[2].groupCount, 0u);
+            EXPECT_EQ(s.levels[2].leafCount, extra);
             const double expectedGroups = 8.0 * groupArea;
-            const double expectedAll = expectedGroups + static_cast<double>(extra) * groupArea;
-            if (lv.groupAreaSum != expectedGroups || lv.areaSum != expectedAll)
+            const double expectedLeaf = static_cast<double>(extra) * groupArea;
+            if (lv.groupAreaSum != expectedGroups || lv.areaSum != expectedGroups)
             {
-                SGH_TEST_FAIL(std::format("{}: groupAreaSum {} areaSum {}, expected {} and {}", where, lv.groupAreaSum, lv.areaSum, expectedGroups, expectedAll));
+                SGH_TEST_FAIL(std::format("{}: level 0 groupAreaSum {} areaSum {}, expected {} for both", where, lv.groupAreaSum, lv.areaSum, expectedGroups));
+            }
+            if (s.levels[2].areaSum != expectedLeaf || s.levels[2].groupAreaSum != 0.0 || s.levels[1].areaSum != 0.0)
+            {
+                SGH_TEST_FAIL(std::format("{}: level 2 areaSum {} groupAreaSum {}, level 1 areaSum {}, expected {} 0 0", where, s.levels[2].areaSum, s.levels[2].groupAreaSum, s.levels[1].areaSum, expectedLeaf));
             }
             const std::string fv = fileViolation(bf.file, bf.build.result, scene, params);
             if (!fv.empty())
@@ -3489,7 +3290,7 @@ TEST(spatialHierarchy_invariant_points_on_block_multiples_match_bruteforce)
             {
                 SGH_TEST_FAIL(where + ": " + fv);
             }
-            const std::string ov = originViolation(bf.file, moved);
+            const std::string ov = originViolation(bf.file, bf.build.result.stats, moved);
             if (!ov.empty())
             {
                 SGH_TEST_FAIL(where + ": " + ov);
@@ -3523,7 +3324,7 @@ TEST(spatialHierarchy_metamorphic_negative_translation_preserves_level_stats)
             {
                 SGH_TEST_FAIL(where + ": level stats changed: " + diff);
             }
-            const std::string ov = originViolation(bf.file, moved);
+            const std::string ov = originViolation(bf.file, bf.build.result.stats, moved);
             if (!ov.empty())
             {
                 SGH_TEST_FAIL(where + ": " + ov);
@@ -3543,7 +3344,7 @@ TEST(spatialHierarchy_invariant_origin_is_floor_pow2_multiple_of_world_min)
         {
             continue;
         }
-        const std::string ov = originViolation(bf.file, moved);
+        const std::string ov = originViolation(bf.file, bf.build.result.stats, moved);
         if (!ov.empty())
         {
             SGH_TEST_FAIL(std::format("shift {}: {}", shift, ov));
@@ -3560,7 +3361,7 @@ TEST(spatialHierarchy_invariant_origin_is_floor_pow2_multiple_of_world_min)
         const recordedRead rd = readRecorded(built.bytes);
         RC_ASSERT(rd.result.ok);
         RC_ASSERT(rd.assertCount == 0);
-        const std::string ov = originViolation(rd.result.file, moved);
+        const std::string ov = originViolation(rd.result.file, built.stats, moved);
         if (!ov.empty())
         {
             RC_LOG() << ov << "\n";
@@ -3571,7 +3372,7 @@ TEST(spatialHierarchy_invariant_origin_is_floor_pow2_multiple_of_world_min)
 
 TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
 {
-    const bool avx2 = sgh::cpuHasAvx2();
+    const bool hasSimd = sgh::cpuHasSimd();
     {
         const builtFile bf = buildAndRead("n=0", {}, exactParams(1, true));
         if (bf.ok)
@@ -3581,7 +3382,6 @@ TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
             EXPECT_EQ(f.instanceCount, 0u);
             EXPECT_EQ(f.groupCount, 0u);
             EXPECT_EQ(f.nodeCount, 0u);
-            EXPECT_EQ(f.levelCount, 0u);
             EXPECT_EQ(f.rootRef, sgh::CHILD_EMPTY);
             EXPECT_TRUE(isEmptyBox(f.rootBox));
             EXPECT_EQ(f.groupSlotBegin.size(), size_t{ 1 });
@@ -3589,8 +3389,9 @@ TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
             {
                 EXPECT_EQ(f.groupSlotBegin[0], 0u);
             }
-            EXPECT_TRUE(f.nodes.empty() && f.instanceBoxes.empty() && f.cullFlags.empty() && f.levelExp.empty());
+            EXPECT_TRUE(f.nodes.empty() && f.instanceBoxes.empty() && f.cullFlags.empty());
             EXPECT_TRUE(f.groupLevel.empty() && f.slotInstance.empty() && f.slotKey.empty() && f.keyToSlot.empty());
+            EXPECT_TRUE(f.groupBoxes.empty());
             const sgh::BuildStats& s = bf.build.result.stats;
             EXPECT_TRUE(s.laneAreaQuantized == 0.0 && s.laneAreaFinal == 0.0 && s.instanceAreaQuantized == 0.0 && s.instanceAreaFinal == 0.0);
             EXPECT_TRUE(encodeFile(f) == bf.build.result.bytes);
@@ -3601,9 +3402,9 @@ TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
             std::vector<planeSet> sets = { uniformPlanes(1.0f), uniformPlanes(-1.0f), randomCameraFrustum(rng, b), randomHalfSpaces(rng, b) };
             for (const planeSet& ps : sets)
             {
-                for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Auto, sgh::CullPath::Avx2 })
+                for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Auto, sgh::CullPath::Simd })
                 {
-                    if (path == sgh::CullPath::Avx2 && !avx2)
+                    if (path == sgh::CullPath::Simd && !hasSimd)
                     {
                         continue;
                     }
@@ -3631,10 +3432,10 @@ TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
             EXPECT_EQ(f.groupCount, 0u);
             EXPECT_EQ(f.rootRef, sgh::CHILD_INST_BIT | 0u);
             const assertRecorder recorder;
-            const double lo[3] = { 5.0, 5.0, 5.0 };
-            const double hi[3] = { 15.0, 15.0, 15.0 };
-            const double outsideLo[3] = { 16.0, 5.0, 5.0 };
-            const double outsideHi[3] = { 30.0, 15.0, 15.0 };
+            const double lo[3] = { exactWorld(5), exactWorld(5), exactWorld(5) };
+            const double hi[3] = { exactWorld(15), exactWorld(15), exactWorld(15) };
+            const double outsideLo[3] = { exactWorld(16), exactWorld(5), exactWorld(5) };
+            const double outsideHi[3] = { exactWorld(30), exactWorld(15), exactWorld(15) };
             const sgh::CullResult all = sgh::cullFrustum(f, uniformPlanes(1.0f).planes, sgh::CullPath::Scalar);
             const sgh::CullResult exact = sgh::cullFrustum(f, boxPlanes(lo, hi).planes, sgh::CullPath::Scalar);
             const sgh::CullResult none = sgh::cullFrustum(f, boxPlanes(outsideLo, outsideHi).planes, sgh::CullPath::Scalar);
@@ -3686,13 +3487,13 @@ TEST(spatialHierarchy_roundtrip_degenerate_counts_read_and_cull)
             const sgh::File& f = bf.file;
             EXPECT_EQ(f.nodeCount, 1u);
             EXPECT_EQ(f.rootRef, 0u);
-            const double lo[3] = { 250.0, -100.0, -100.0 };
-            const double hi[3] = { 1000.0, 100.0, 100.0 };
+            const double lo[3] = { exactWorld(250), exactWorld(-100), exactWorld(-100) };
+            const double hi[3] = { exactWorld(1000), exactWorld(100), exactWorld(100) };
             const planeSet farHalf = boxPlanes(lo, hi);
             const assertRecorder recorder;
-            for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Avx2 })
+            for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Simd })
             {
-                if (path == sgh::CullPath::Avx2 && !avx2)
+                if (path == sgh::CullPath::Simd && !hasSimd)
                 {
                     continue;
                 }
@@ -3739,7 +3540,7 @@ TEST(spatialHierarchy_invariant_slot_boxes_are_outward_rounded_sources)
     EXPECT_PROPERTY("file boxes contain the input doubles tightly, lie inside the quantized box, and every lane is the tight union of its child", [] {
         const std::vector<sgh::InstanceIn> scene = genFractionalScene();
         sgh::BuildParams params;
-        params.quantShift = *rc::gen::element(0u, 3u, 8u, 16u);
+        params.verbose = true;
         params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
         params.threadCount = *rc::gen::element(1u, 4u);
         const sgh::BuildResult built = rcCleanBuild(scene, params);
@@ -3760,7 +3561,7 @@ TEST(spatialHierarchy_invariant_shrink_stats_never_negative)
     EXPECT_PROPERTY("laneAreaFinal <= laneAreaQuantized and instanceAreaFinal <= instanceAreaQuantized", [] {
         const std::vector<sgh::InstanceIn> scene = genFractionalScene();
         sgh::BuildParams params;
-        params.quantShift = *rc::gen::element(0u, 3u, 8u, 16u);
+        params.verbose = true;
         params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
         const sgh::BuildResult built = rcCleanBuild(scene, params);
         const sgh::BuildStats& s = built.stats;
@@ -3780,35 +3581,28 @@ TEST(spatialHierarchy_metamorphic_aligned_inputs_have_zero_shrink_fractional_str
     {
         for (int a = 0; a < 3; ++a)
         {
-            in.worldMin[a] += 0.25;
-            in.worldMax[a] -= 0.25;
+            in.worldMin[a] += exactWorld(1) * 0.25;
+            in.worldMax[a] -= exactWorld(1) * 0.25;
         }
     }
-    for (const uint32_t qs : { 0u, 8u })
+    for (const uint32_t w : { 2u, 8u })
     {
-        for (const uint32_t w : { 2u, 8u })
+        sgh::BuildParams params = exactParams(1, false);
+        params.bvhWidth = w;
+        const recordedBuild a = expectCleanBuild("aligned shrink", aligned, params);
+        const sgh::BuildStats& sa = a.result.stats;
+        if (sa.instanceAreaFinal != sa.instanceAreaQuantized || sa.laneAreaFinal != sa.laneAreaQuantized)
         {
-            sgh::BuildParams params = exactParams(1, false);
-            params.quantShift = qs;
-            params.bvhWidth = w;
-            const recordedBuild a = expectCleanBuild("aligned shrink", aligned, params);
-            const sgh::BuildStats& sa = a.result.stats;
-            if (sa.instanceAreaFinal != sa.instanceAreaQuantized || sa.laneAreaFinal != sa.laneAreaQuantized)
-            {
-                SGH_TEST_FAIL(std::format("aligned inputs [{}]: lane {} of {}, instance {} of {}; expected zero shrink",
-                    describe(params), sa.laneAreaFinal, sa.laneAreaQuantized, sa.instanceAreaFinal, sa.instanceAreaQuantized));
-            }
-            EXPECT_TRUE(sa.instanceAreaQuantized > 0.0);
-            if (qs == 0)
-            {
-                const recordedBuild f = expectCleanBuild("fractional shrink", fractional, params);
-                const sgh::BuildStats& sf = f.result.stats;
-                if (!(sf.instanceAreaFinal < sf.instanceAreaQuantized) || !(sf.laneAreaFinal < sf.laneAreaQuantized))
-                {
-                    SGH_TEST_FAIL(std::format("fractional inputs [{}]: lane {} of {}, instance {} of {}; expected a strict shrink",
-                        describe(params), sf.laneAreaFinal, sf.laneAreaQuantized, sf.instanceAreaFinal, sf.instanceAreaQuantized));
-                }
-            }
+            SGH_TEST_FAIL(std::format("aligned inputs [{}]: lane {} of {}, instance {} of {}; expected zero shrink",
+                describe(params), sa.laneAreaFinal, sa.laneAreaQuantized, sa.instanceAreaFinal, sa.instanceAreaQuantized));
+        }
+        EXPECT_TRUE(sa.instanceAreaQuantized > 0.0);
+        const recordedBuild f = expectCleanBuild("fractional shrink", fractional, params);
+        const sgh::BuildStats& sf = f.result.stats;
+        if (!(sf.instanceAreaFinal < sf.instanceAreaQuantized) || !(sf.laneAreaFinal < sf.laneAreaQuantized))
+        {
+            SGH_TEST_FAIL(std::format("fractional inputs [{}]: lane {} of {}, instance {} of {}; expected a strict shrink",
+                describe(params), sf.laneAreaFinal, sf.laneAreaQuantized, sf.instanceAreaFinal, sf.instanceAreaQuantized));
         }
     }
 }
@@ -3840,7 +3634,7 @@ TEST(spatialHierarchy_invariant_cull_superset_bench_scenes)
 
 TEST(spatialHierarchy_invariant_cull_superset_random_scenes)
 {
-    EXPECT_PROPERTY("cull emits every brute-force survivor, ranges are valid, Scalar == Avx2, raising d only adds slots", [] {
+    EXPECT_PROPERTY("cull emits every brute-force survivor, ranges are valid, Scalar == Simd, raising d only adds slots", [] {
         const std::vector<sgh::InstanceIn> scene = genSmallScene();
         sgh::BuildParams params = exactParams(1, false);
         params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
@@ -3859,7 +3653,7 @@ TEST(spatialHierarchy_invariant_cull_superset_random_scenes)
         const uint64_t seed = *rc::gen::arbitrary<uint64_t>();
         const std::vector<planeSet> sets = planeSetsFor(scene, 3, 2, seed);
         splitMix64 rng{ seed ^ 0x5bd1e995ull };
-        const bool avx2 = sgh::cpuHasAvx2();
+        const bool hasSimd = sgh::cpuHasSimd();
         const assertRecorder recorder;
         for (const planeSet& ps : sets)
         {
@@ -3872,9 +3666,9 @@ TEST(spatialHierarchy_invariant_cull_superset_random_scenes)
             }
             RC_ASSERT(miss.empty());
             RC_ASSERT(tally.falseNegatives == 0u);
-            if (avx2)
+            if (hasSimd)
             {
-                const sgh::CullResult ca = sgh::cullFrustum(file, ps.planes, sgh::CullPath::Avx2);
+                const sgh::CullResult ca = sgh::cullFrustum(file, ps.planes, sgh::CullPath::Simd);
                 RC_ASSERT(sameCull(cs, ca));
             }
             const uint32_t planeIndex = static_cast<uint32_t>(rng.below(7));
@@ -3920,15 +3714,15 @@ TEST(spatialHierarchy_bench_cull_false_positives)
     std::fflush(stdout);
 }
 
-TEST(spatialHierarchy_commutativity_classify_scalar_matches_avx2)
+TEST(spatialHierarchy_commutativity_classify_scalar_matches_simd)
 {
-    const bool avx2 = sgh::cpuHasAvx2();
-    if (!avx2)
+    const bool hasSimd = sgh::cpuHasSimd();
+    if (!hasSimd)
     {
         std::printf("    [sgh] CPU without AVX2: comparing scalar invariants only\n");
     }
 
-    EXPECT_PROPERTY("classifyNodeScalar == classifyNodeAvx2 bit for bit, and the scalar result is well formed", [avx2] {
+    EXPECT_PROPERTY("classifyNodeScalar == classifyNodeSimd bit for bit, and the scalar result is well formed", [hasSimd] {
         const sgh::Node node = genLaneNode();
         const planeSet ps = genPlaneSet();
         const uint32_t activeMask = *rc::gen::inRange<uint32_t>(0, 256);
@@ -3939,9 +3733,9 @@ TEST(spatialHierarchy_commutativity_classify_scalar_matches_avx2)
             RC_LOG() << v << "\n";
         }
         RC_ASSERT(v.empty());
-        if (avx2)
+        if (hasSimd)
         {
-            const sgh::LaneClass simd = sgh::classifyNodeAvx2(node, ps.planes, activeMask);
+            const sgh::LaneClass simd = sgh::classifyNodeSimd(node, ps.planes, activeMask);
             RC_ASSERT(sameLaneClass(scalar, simd));
         }
     });
@@ -3987,9 +3781,9 @@ TEST(spatialHierarchy_commutativity_classify_scalar_matches_avx2)
             {
                 SGH_TEST_FAIL(std::format("{} filled lanes trial {}: {}", filled, trial, v));
             }
-            if (avx2 && !sameLaneClass(scalar, sgh::classifyNodeAvx2(node, ps.planes, activeMask)))
+            if (hasSimd && !sameLaneClass(scalar, sgh::classifyNodeSimd(node, ps.planes, activeMask)))
             {
-                SGH_TEST_FAIL(std::format("{} filled lanes trial {}: Scalar and Avx2 lane classes differ", filled, trial));
+                SGH_TEST_FAIL(std::format("{} filled lanes trial {}: Scalar and Simd lane classes differ", filled, trial));
             }
         }
     }
@@ -4021,9 +3815,9 @@ TEST(spatialHierarchy_invariant_classify_empty_lanes_outside_and_masks_subset)
             {
                 SGH_TEST_FAIL(std::format("empty node mask {}: {}", mask, v));
             }
-            if (sgh::cpuHasAvx2() && !sameLaneClass(scalar, sgh::classifyNodeAvx2(empty, ps.planes, mask)))
+            if (sgh::cpuHasSimd() && !sameLaneClass(scalar, sgh::classifyNodeSimd(empty, ps.planes, mask)))
             {
-                SGH_TEST_FAIL(std::format("empty node mask {}: Scalar and Avx2 differ", mask));
+                SGH_TEST_FAIL(std::format("empty node mask {}: Scalar and Simd differ", mask));
             }
         }
     }
@@ -4075,7 +3869,7 @@ TEST(spatialHierarchy_roundtrip_readfile_matches_build_stats_and_inputs)
     EXPECT_PROPERTY("readFile(build) decodes the stats, the cull flags, the key mapping and re-encodes to the same bytes", [] {
         const std::vector<sgh::InstanceIn> scene = genFractionalScene();
         sgh::BuildParams params;
-        params.quantShift = *rc::gen::element(0u, 8u);
+        params.verbose = true;
         params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
         const sgh::BuildResult built = rcCleanBuild(scene, params);
         const recordedRead first = readRecorded(built.bytes);
@@ -4100,7 +3894,7 @@ TEST(spatialHierarchy_roundtrip_level_id_and_header_fields_survive)
     for (const uint32_t levelId : { 0u, 7u, 0xFFFFFFFEu })
     {
         sgh::BuildParams params;
-        params.quantShift = 5;
+        params.verbose = true;
         params.bvhWidth = 6;
         sgh::BuildResult built;
         int asserts = 0;
@@ -4114,7 +3908,7 @@ TEST(spatialHierarchy_roundtrip_level_id_and_header_fields_survive)
         const recordedRead rd = readRecorded(built.bytes);
         EXPECT_TRUE(rd.result.ok);
         EXPECT_EQ(rd.result.file.levelId, levelId);
-        EXPECT_EQ(rd.result.file.quantShift, 5u);
+        EXPECT_EQ(rd.result.file.quantShift, sgh::QUANT_SHIFT);
         EXPECT_TRUE(encodeFile(rd.result.file) == built.bytes);
         const std::string fv = fileViolation(rd.result.file, built, scene, params);
         if (!fv.empty())
@@ -4304,7 +4098,7 @@ TEST(spatialHierarchy_fuzz_section_corruption_rejected)
     {
         expectRejectedWith(std::format("version {}", version), withU32(bytes, HEADER_VERSION_AT, version), std::format("unsupported version {}", version));
     }
-    for (const uint32_t count : { 0u, 8u, 10u, 0xFFFFFFFFu })
+    for (const uint32_t count : { 0u, sgh::SECTION_COUNT - 1, sgh::SECTION_COUNT + 1, 0xFFFFFFFFu })
     {
         expectRejectedWith(std::format("section count {}", count), withU32(bytes, HEADER_SECTION_COUNT_AT, count), std::format("unexpected section count {}", count));
     }
@@ -4331,6 +4125,14 @@ TEST(spatialHierarchy_fuzz_section_corruption_rejected)
         EXPECT_EQ(edge.assertCount, 0);
     }
 
+    for (const uint32_t reserved : { 1u, 0xFFFFFFFFu })
+    {
+        expectRejectedWith(std::format("reserved header field {}", reserved), withU32(bytes, HEADER_RESERVED_AT, reserved), RESERVED_BAD);
+        std::vector<uint8_t> stale = bytes;
+        putU32(stale, HEADER_RESERVED_AT, reserved);
+        expectRejectedWith(std::format("reserved header field {} without a CRC rewrite", reserved), stale, HEADER_CRC_BAD);
+    }
+
     struct countField
     {
         size_t at;
@@ -4338,7 +4140,6 @@ TEST(spatialHierarchy_fuzz_section_corruption_rejected)
         size_t elementSize;
     };
     const countField counts[] = {
-        { HEADER_LEVEL_COUNT_AT, static_cast<uint32_t>(sgh::SectionId::LevelExp), sizeof(uint32_t) },
         { HEADER_INSTANCE_COUNT_AT, static_cast<uint32_t>(sgh::SectionId::InstanceBoxes), sizeof(sgh::FloatBox) },
         { HEADER_GROUP_COUNT_AT, static_cast<uint32_t>(sgh::SectionId::GroupSlotBegin), sizeof(uint32_t) },
         { HEADER_NODE_COUNT_AT, static_cast<uint32_t>(sgh::SectionId::Nodes), sizeof(sgh::Node) },
@@ -4514,8 +4315,33 @@ TEST(spatialHierarchy_fuzz_structural_mutations_rejected)
         if (G >= 2)
         {
             sgh::File m = base;
+            const uint32_t other = (g + 1) % G;
+            m.nodes[n].childRef[k] = sgh::CHILD_LEAF_BIT | other;
+            setLane(m.nodes[n], k, base.groupBoxes[other]);
+            mutations.push_back({ "group lane points at another group and carries that group's box", m, laneError(n, k, RANGES_MISMATCH) });
+        }
+        if (G >= 2 && std::memcmp(&base.groupBoxes[g], &base.groupBoxes[(g + 1) % G], sizeof(sgh::FloatBox)) != 0)
+        {
+            sgh::File m = base;
             m.nodes[n].childRef[k] = sgh::CHILD_LEAF_BIT | ((g + 1) % G);
-            mutations.push_back({ "group lane points at another group", m, laneError(n, k, RANGES_MISMATCH) });
+            mutations.push_back({ "group lane points at another group but keeps its own box", m, laneError(n, k, GROUP_LANE_BOX_DIFFERS) });
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            for (const bool maxFace : { false, true })
+            {
+                sgh::File m = base;
+                setLane(m.nodes[n], k, movedFace(laneOf(base.nodes[n], k), axis, maxFace, true));
+                mutations.push_back({ std::format("group lane box {} face on axis {} moved one ulp outward", maxFace ? "max" : "min", axis), m,
+                    laneError(n, k, GROUP_LANE_BOX_DIFFERS) });
+            }
+        }
+        {
+            sgh::File m = base;
+            const sgh::FloatBox moved = movedFace(base.groupBoxes[g], 2, true, true);
+            m.groupBoxes[g] = moved;
+            setLane(m.nodes[n], k, moved);
+            mutations.push_back({ "group box and its lane grown together one ulp past the member union", m, groupBoxNotUnionError(g) });
         }
         {
             sgh::File m = base;
@@ -4686,16 +4512,82 @@ TEST(spatialHierarchy_fuzz_structural_mutations_rejected)
         m.groupSlotBegin[0] = 1;
         mutations.push_back({ "group slot table does not start at 0", m, "group slot table does not start at 0" });
     }
+    if (G >= 1)
     {
         sgh::File m = base;
         m.groupSlotBegin.back() = N + 1;
-        mutations.push_back({ "group slot table exceeds N", m, "group slot table exceeds the instance count" });
+        const uint32_t lastSpan = N + 1 - base.groupSlotBegin[G - 1];
+        const std::string expected = lastSpan >= 2 && lastSpan <= sgh::GROUP_MAX ? std::string("group slot table exceeds the instance count") : groupSpanError(G - 1, lastSpan);
+        mutations.push_back({ "group slot table end raised to N + 1", m, expected });
     }
     if (G >= 2)
     {
         sgh::File m = base;
-        m.groupSlotBegin[1] = m.groupSlotBegin[2] + 1;
-        mutations.push_back({ "group slot table decreases", m, "group slot table is decreasing" });
+        m.groupSlotBegin[2] = m.groupSlotBegin[1] - 1;
+        mutations.push_back({ "group slot table decreases after a valid first group", m, "group slot table is decreasing" });
+    }
+    if (G >= 2)
+    {
+        sgh::File m = base;
+        m.groupSlotBegin[1] = m.groupSlotBegin[0] + 1;
+        mutations.push_back({ "first group shrunk to one member", m, groupSpanError(0, 1) });
+    }
+    if (G >= 2)
+    {
+        sgh::File m = base;
+        m.groupSlotBegin[1] = m.groupSlotBegin[0];
+        mutations.push_back({ "first group emptied", m, groupSpanError(0, 0) });
+    }
+    if (G >= 2)
+    {
+        sgh::File m = base;
+        m.groupSlotBegin[1] = m.groupSlotBegin[0] + sgh::GROUP_MAX + 1;
+        mutations.push_back({ "first group grown to GROUP_MAX + 1 members", m, groupSpanError(0, sgh::GROUP_MAX + 1) });
+    }
+    if (G >= 2)
+    {
+        sgh::File m = base;
+        m.groupSlotBegin.back() = m.groupSlotBegin[G - 1] + 1;
+        mutations.push_back({ "last group shrunk to one member", m, groupSpanError(G - 1, 1) });
+    }
+    if (G >= 1 && base.groupSlotBegin[1] > 0)
+    {
+        for (const boxCorruption& c : BOX_CORRUPTIONS)
+        {
+            sgh::File m = base;
+            m.groupBoxes[G - 1] = corruptedBox(base.groupBoxes[G - 1], c);
+            mutations.push_back({ std::format("last group box {}", c.name), m, groupBoxBadError(G - 1) });
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            for (const bool maxFace : { false, true })
+            {
+                for (const bool outward : { false, true })
+                {
+                    sgh::File m = base;
+                    m.groupBoxes[0] = movedFace(base.groupBoxes[0], axis, maxFace, outward);
+                    mutations.push_back({ std::format("group box 0 {} face on axis {} moved one ulp {}", maxFace ? "max" : "min", axis, outward ? "outward" : "inward"), m,
+                        groupBoxNotUnionError(0) });
+                }
+            }
+        }
+        {
+            sgh::File m = base;
+            m.instanceBoxes[0].mx[0] = base.groupBoxes[0].mx[0] + 1.0f;
+            mutations.push_back({ "a grouped instance box grows past its group box", m, groupBoxNotUnionError(0) });
+        }
+        {
+            sgh::File m = base;
+            m.groupBoxes[0] = base.groupBoxes[G - 1];
+            if (G >= 2 && std::memcmp(&base.groupBoxes[0], &base.groupBoxes[G - 1], sizeof(sgh::FloatBox)) != 0)
+            {
+                mutations.push_back({ "group box 0 replaced by the last group's box", m, groupBoxNotUnionError(0) });
+            }
+        }
+    }
+    else
+    {
+        SGH_TEST_FAIL("structural base has no non-empty first group");
     }
     {
         sgh::File m = base;
@@ -4815,6 +4707,50 @@ TEST(spatialHierarchy_fuzz_crafted_chain_and_span_mismatch_rejected)
     }
 }
 
+TEST(spatialHierarchy_fuzz_group_member_count_outside_two_to_group_max_rejected)
+{
+    const builtFile chunk = buildAndRead("group span header base", { makeCube(1, 0, 0, 0, 10), makeCube(2, 2, 2, 2, 10) }, exactParams(1, false));
+    if (!chunk.ok)
+    {
+        return;
+    }
+    EXPECT_TRUE(chunk.file.nodeCount == 0 && chunk.file.groupCount == 1 && chunk.file.rootRef == (sgh::CHILD_LEAF_BIT | 0u));
+    for (const uint32_t members : { 2u, 3u, sgh::GROUP_MAX - 1, sgh::GROUP_MAX })
+    {
+        const recordedRead rd = readRecorded(encodeFile(groupRootFile(chunk.file, members)));
+        if (!rd.result.ok)
+        {
+            SGH_TEST_FAIL(std::format("a group root with {} members was rejected: {}", members, rd.result.error));
+        }
+        EXPECT_EQ(rd.assertCount, 0);
+    }
+    for (const uint32_t members : { 1u, sgh::GROUP_MAX + 1, sgh::GROUP_MAX + 2, 2 * sgh::GROUP_MAX })
+    {
+        expectRejectedWith(std::format("group root with {} members", members), encodeFile(groupRootFile(chunk.file, members)), groupSpanError(0, members));
+    }
+    {
+        sgh::File m = groupRootFile(chunk.file, 2);
+        m.groupSlotBegin = { 0u, 3u };
+        expectRejectedWith("in-range span ending past N", encodeFile(m), "group slot table exceeds the instance count");
+    }
+    {
+        sgh::File m = groupRootFile(chunk.file, 2);
+        m.groupSlotBegin = { 0u, sgh::GROUP_MAX + 8 };
+        expectRejectedWith("over-wide span ending past N (span check fires first)", encodeFile(m), groupSpanError(0, sgh::GROUP_MAX + 8));
+    }
+    {
+        sgh::File m = groupRootFile(chunk.file, 2);
+        m.groupSlotBegin = { 0u, 1u };
+        expectRejectedWith("one-member span inside N", encodeFile(m), groupSpanError(0, 1));
+    }
+    {
+        sgh::File m = groupRootFile(chunk.file, sgh::GROUP_MAX + 1);
+        m.groupBoxes[0].mx[0] = std::numeric_limits<float>::quiet_NaN();
+        m.groupSlotBegin = { 0u, sgh::GROUP_MAX + 1 };
+        expectRejectedWith("over-wide group with a NaN group box (span check precedes group boxes)", encodeFile(m), groupSpanError(0, sgh::GROUP_MAX + 1));
+    }
+}
+
 TEST(spatialHierarchy_fuzz_empty_file_mutations_rejected)
 {
     const builtFile bf = buildAndRead("empty base", {}, exactParams(1, false));
@@ -4828,13 +4764,8 @@ TEST(spatialHierarchy_fuzz_empty_file_mutations_rejected)
         m.groupCount = 1;
         m.groupSlotBegin = { 0, 0 };
         m.groupLevel = { 0 };
+        m.groupBoxes = { sgh::FloatBox{ { 0.0f, 0.0f, 0.0f }, { 1.0f, 1.0f, 1.0f } } };
         expectRejectedWith("empty file declares a group", encodeFile(m), "empty file declares groups");
-    }
-    {
-        sgh::File m = base;
-        m.levelCount = 1;
-        m.levelExp = { 0 };
-        expectRejectedWith("empty file declares a level", encodeFile(m), "empty file declares levels");
     }
     {
         sgh::File m = base;
@@ -4976,7 +4907,7 @@ TEST(spatialHierarchy_fuzz_random_corruption_crash_free)
     });
 }
 
-TEST(spatialHierarchy_fuzz_cull_rejects_non_finite_planes_and_missing_avx2)
+TEST(spatialHierarchy_fuzz_cull_rejects_non_finite_planes_and_missing_simd)
 {
     sgh::BuildParams params = exactParams(1, false);
     params.bvhWidth = 2;
@@ -4984,7 +4915,7 @@ TEST(spatialHierarchy_fuzz_cull_rejects_non_finite_planes_and_missing_avx2)
     const builtFile single = buildAndRead("single", { makeCube(1, 5, 5, 5, 10) }, params);
     const builtFile grid = buildAndRead("paired grid", pairedGridScene(), params);
     const float bad[] = { std::numeric_limits<float>::quiet_NaN(), FLOAT_INF, -FLOAT_INF };
-    const bool avx2 = sgh::cpuHasAvx2();
+    const bool hasSimd = sgh::cpuHasSimd();
     const assertRecorder recorder;
     for (const builtFile* bf : { &empty, &single, &grid })
     {
@@ -5012,14 +4943,14 @@ TEST(spatialHierarchy_fuzz_cull_rejects_non_finite_planes_and_missing_avx2)
                 }
             }
         }
-        const sgh::CullResult forced = sgh::cullFrustum(bf->file, uniformPlanes(1.0f).planes, sgh::CullPath::Avx2);
-        if (forced.ok != avx2)
+        const sgh::CullResult forced = sgh::cullFrustum(bf->file, uniformPlanes(1.0f).planes, sgh::CullPath::Simd);
+        if (forced.ok != hasSimd)
         {
-            SGH_TEST_FAIL(std::format("n={}: CullPath::Avx2 ok={} on a CPU with avx2={}", bf->file.instanceCount, forced.ok, avx2));
+            SGH_TEST_FAIL(std::format("n={}: CullPath::Simd ok={} on a CPU with simd={}", bf->file.instanceCount, forced.ok, hasSimd));
         }
-        if (!avx2 && forced.error.empty())
+        if (!hasSimd && forced.error.empty())
         {
-            SGH_TEST_FAIL("CullPath::Avx2 without AVX2 failed without an error");
+            SGH_TEST_FAIL("CullPath::Simd without AVX2 failed without an error");
         }
     }
 
@@ -5028,8 +4959,8 @@ TEST(spatialHierarchy_fuzz_cull_rejects_non_finite_planes_and_missing_avx2)
     {
         sgh::File stripped = two.file;
         stripped.nodes.clear();
-        const double lo[3] = { 250.0, -100.0, -100.0 };
-        const double hi[3] = { 1000.0, 100.0, 100.0 };
+        const double lo[3] = { exactWorld(250), exactWorld(-100), exactWorld(-100) };
+        const double hi[3] = { exactWorld(1000), exactWorld(100), exactWorld(100) };
         const sgh::CullResult c = sgh::cullFrustum(stripped, boxPlanes(lo, hi).planes, sgh::CullPath::Scalar);
         if (c.ok)
         {
@@ -5098,7 +5029,7 @@ TEST(spatialHierarchy_invariant_skewed_chain_depth_and_stack_bound)
     const uint32_t items = static_cast<uint32_t>(chain.size());
     EXPECT_EQ(items, 19u);
     const sceneBounds chainBounds = boundsOf(chain);
-    EXPECT_TRUE(chainBounds.hi[0] - chainBounds.lo[0] <= static_cast<double>(WORLD_EXTENT_QUANTA));
+    EXPECT_TRUE(std::ldexp(chainBounds.hi[0] - chainBounds.lo[0], sgh::QUANT_SHIFT) <= static_cast<double>(WORLD_EXTENT_QUANTA));
 
     struct widthCase
     {
@@ -5177,18 +5108,18 @@ TEST(spatialHierarchy_invariant_skewed_chain_depth_and_stack_bound)
     {
         sets.push_back(randomHalfSpaces(rng, deepBounds));
     }
-    const bool avx2 = sgh::cpuHasAvx2();
+    const bool hasSimd = sgh::cpuHasSimd();
     {
         const assertRecorder recorder;
         for (size_t i = 0; i < sets.size(); ++i)
         {
-            for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Avx2 })
+            for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Simd })
             {
-                if (path == sgh::CullPath::Avx2 && !avx2)
+                if (path == sgh::CullPath::Simd && !hasSimd)
                 {
                     continue;
                 }
-                const char* pathName = path == sgh::CullPath::Scalar ? "scalar" : "avx2";
+                const char* pathName = path == sgh::CullPath::Scalar ? "scalar" : "simd";
                 const sgh::CullResult c = sgh::cullFrustum(deep, sets[i].planes, path);
                 cullTally tally;
                 const std::string miss = tallyCull(deep, sets[i].planes, c, tally);
@@ -5221,9 +5152,9 @@ TEST(spatialHierarchy_invariant_skewed_chain_depth_and_stack_bound)
     {
         sgh::File m = deep;
         m.maxDepth = shallowDepth;
-        for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Avx2 })
+        for (const sgh::CullPath path : { sgh::CullPath::Scalar, sgh::CullPath::Simd })
         {
-            if (path == sgh::CullPath::Avx2 && !avx2)
+            if (path == sgh::CullPath::Simd && !hasSimd)
             {
                 continue;
             }
@@ -5249,5 +5180,1122 @@ TEST(spatialHierarchy_invariant_skewed_chain_depth_and_stack_bound)
             SGH_TEST_FAIL(std::format("crafted chain with maxDepth nodes + 1: ok={} error='{}', expected '{}'", c.ok, c.error, DEPTH_EXCEEDS_NODES));
         }
         EXPECT_EQ(recorder.count(), 0);
+    }
+}
+
+namespace
+{
+    using namespace sghtest;
+
+    std::unordered_map<uint64_t, size_t> inputIndexByKey(const std::vector<sgh::InstanceIn>& scene)
+    {
+        std::unordered_map<uint64_t, size_t> index;
+        index.reserve(scene.size());
+        for (size_t i = 0; i < scene.size(); ++i)
+        {
+            index[scene[i].key] = i;
+        }
+        return index;
+    }
+
+    struct quantBox
+    {
+        int64_t mn[3] = {};
+        int64_t mx[3] = {};
+    };
+
+    quantBox quantizedBoxOf(const sgh::InstanceIn& in, uint32_t quantShift)
+    {
+        quantBox b;
+        for (int a = 0; a < 3; ++a)
+        {
+            b.mn[a] = static_cast<int64_t>(std::floor(std::ldexp(in.worldMin[a], static_cast<int>(quantShift))));
+            b.mx[a] = static_cast<int64_t>(std::ceil(std::ldexp(in.worldMax[a], static_cast<int>(quantShift))));
+        }
+        return b;
+    }
+
+    std::string levelRuleViolation(const sgh::File& f, const sgh::BuildResult& r, const std::vector<sgh::InstanceIn>& scene, const sgh::BuildParams&)
+    {
+        const sgh::BuildStats& s = r.stats;
+        if (scene.empty())
+        {
+            return s.levels.empty() ? std::string{} : std::string("levels recorded for an empty scene");
+        }
+        const uint32_t promote = sgh::PROMOTE_LEVELS;
+        const nativeSpan span = nativeSpanOf(scene, sgh::QUANT_SHIFT);
+        const size_t levelCount = static_cast<size_t>(span.eMax - span.eMin) + 1 + promote;
+        if (s.levels.size() != levelCount || s.levelCount != levelCount)
+        {
+            return std::format("{} levels (stats levelCount {}), expected native exps {}..{} plus PROMOTE_LEVELS {} = {}",
+                s.levels.size(), s.levelCount, span.eMin, span.eMax, promote, levelCount);
+        }
+        for (size_t L = 0; L < levelCount; ++L)
+        {
+            if (s.levels[L].exp != span.eMin + L)
+            {
+                return std::format("level {} exp {}, expected contiguous exp {}", L, s.levels[L].exp, span.eMin + L);
+            }
+        }
+
+        const std::unordered_map<uint64_t, size_t> index = inputIndexByKey(scene);
+        const uint32_t firstLeafSlot = f.groupSlotBegin.empty() ? 0u : f.groupSlotBegin.back();
+        std::vector<uint64_t> leavesByNative(levelCount, 0);
+        for (uint32_t slot = firstLeafSlot; slot < f.instanceCount; ++slot)
+        {
+            const auto found = index.find(f.slotKey[slot]);
+            if (found == index.end())
+            {
+                return std::format("leaf slot {} key {} is not an input key", slot, f.slotKey[slot]);
+            }
+            leavesByNative[nativeExpOf(scene[found->second], sgh::QUANT_SHIFT) - span.eMin] += 1;
+        }
+        for (size_t L = 0; L < levelCount; ++L)
+        {
+            const uint64_t expected = L >= promote ? leavesByNative[L - promote] : 0;
+            if (s.levels[L].leafCount != expected)
+            {
+                return std::format("level {} has {} leaves, expected {} (every leaf closes at its native level + {})", L, s.levels[L].leafCount, expected, promote);
+            }
+        }
+
+        if (levelCount > 1)
+        {
+            for (uint32_t k = 2; k < sgh::GROUP_MAX; ++k)
+            {
+                if (s.levels[0].fill[k] != 0)
+                {
+                    return std::format("level 0 closed {} non-full groups of size {} although {} levels exist", s.levels[0].fill[k], k, levelCount);
+                }
+            }
+        }
+
+        for (uint32_t g = 0; g < f.groupCount; ++g)
+        {
+            const uint32_t level = f.groupLevel[g];
+            if (level >= levelCount)
+            {
+                return std::format("group {} level {} out of range", g, level);
+            }
+            const uint32_t exp = s.levels[level].exp;
+            const int64_t cap = int64_t{ 1 } << exp;
+            quantBox u;
+            int64_t minLongest = 0;
+            int64_t maxLongest = 0;
+            uint32_t maxMemberExp = 0;
+            bool first = true;
+            for (uint32_t slot = f.groupSlotBegin[g]; slot < f.groupSlotBegin[g + 1]; ++slot)
+            {
+                const auto found = index.find(f.slotKey[slot]);
+                if (found == index.end())
+                {
+                    return std::format("group {} slot {} key {} is not an input key", g, slot, f.slotKey[slot]);
+                }
+                const sgh::InstanceIn& in = scene[found->second];
+                const quantBox q = quantizedBoxOf(in, sgh::QUANT_SHIFT);
+                const int64_t longest = quantizedLongestAxis(in, sgh::QUANT_SHIFT);
+                if (first)
+                {
+                    u = q;
+                    minLongest = longest;
+                    maxLongest = longest;
+                    first = false;
+                }
+                else
+                {
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        u.mn[a] = (std::min)(u.mn[a], q.mn[a]);
+                        u.mx[a] = (std::max)(u.mx[a], q.mx[a]);
+                    }
+                    minLongest = (std::min)(minLongest, longest);
+                    maxLongest = (std::max)(maxLongest, longest);
+                }
+                maxMemberExp = (std::max)(maxMemberExp, nativeExpOf(in, sgh::QUANT_SHIFT));
+            }
+            for (int a = 0; a < 3; ++a)
+            {
+                if (u.mx[a] - u.mn[a] > cap)
+                {
+                    return std::format("group {} at level {} has extent {} on axis {}, above the cap 2^{} = {}", g, level, u.mx[a] - u.mn[a], a, exp, cap);
+                }
+            }
+            if (maxMemberExp > exp)
+            {
+                return std::format("group {} at level {} (exp {}) holds a member of native exp {}", g, level, exp, maxMemberExp);
+            }
+            if (maxLongest > static_cast<int64_t>(sgh::MERGE_SIZE_RATIO) * minLongest)
+            {
+                return std::format("group {} mixes longest axes {} and {}, above the size ratio {}", g, minLongest, maxLongest, sgh::MERGE_SIZE_RATIO);
+            }
+        }
+        return {};
+    }
+
+    std::string nodeInvariantViolation(const sgh::File& f, const sgh::BuildStats& s, const sgh::BuildParams& p)
+    {
+        if (f.instanceCount == 0)
+        {
+            if (f.nodeCount != 0 || s.nodeRounds != 0 || s.treeDepth != 0)
+            {
+                return std::format("empty build has nodes {} nodeRounds {} treeDepth {}", f.nodeCount, s.nodeRounds, s.treeDepth);
+            }
+            return {};
+        }
+        const uint64_t leaves = static_cast<uint64_t>(f.instanceCount) - f.groupSlotBegin.back();
+        const uint64_t items = static_cast<uint64_t>(f.groupCount) + leaves;
+        uint64_t filledLanes = 0;
+        uint64_t nodesInFill = 0;
+        for (uint32_t k = 0; k <= sgh::NODE_WIDTH; ++k)
+        {
+            filledLanes += static_cast<uint64_t>(k) * s.nodeFill[k];
+            nodesInFill += s.nodeFill[k];
+            if (k < 2 && s.nodeFill[k] != 0)
+            {
+                return std::format("{} nodes with {} children", s.nodeFill[k], k);
+            }
+            if (k > p.bvhWidth && s.nodeFill[k] != 0)
+            {
+                return std::format("{} nodes with {} children above bvhWidth {}", s.nodeFill[k], k, p.bvhWidth);
+            }
+        }
+        if (nodesInFill != f.nodeCount)
+        {
+            return std::format("sum of nodeFill {} != nodeCount {}", nodesInFill, f.nodeCount);
+        }
+        if (filledLanes + 1 != static_cast<uint64_t>(f.nodeCount) + items)
+        {
+            return std::format("sum k*nodeFill[k] {} != nodeCount {} - 1 + groups {} + leaves {}", filledLanes, f.nodeCount, f.groupCount, leaves);
+        }
+        uint32_t decoded[sgh::NODE_WIDTH + 1] = {};
+        for (const sgh::Node& node : f.nodes)
+        {
+            uint32_t filled = 0;
+            for (const uint32_t ref : node.childRef)
+            {
+                if (ref != sgh::CHILD_EMPTY)
+                {
+                    filled += 1;
+                }
+            }
+            decoded[filled] += 1;
+        }
+        for (uint32_t k = 0; k <= sgh::NODE_WIDTH; ++k)
+        {
+            if (decoded[k] != s.nodeFill[k])
+            {
+                return std::format("decoded nodes with {} lanes: {}, nodeFill says {}", k, decoded[k], s.nodeFill[k]);
+            }
+        }
+        if (s.nodeRounds > items - 1)
+        {
+            return std::format("nodeRounds {} > items {} - 1", s.nodeRounds, items);
+        }
+        if ((items <= 1) != (f.nodeCount == 0))
+        {
+            return std::format("{} root items but {} nodes", items, f.nodeCount);
+        }
+        if (f.nodeCount > items - 1)
+        {
+            return std::format("{} nodes for {} items", f.nodeCount, items);
+        }
+        if (s.treeDepth != f.maxDepth || decodedTreeDepth(f) != f.maxDepth)
+        {
+            return std::format("treeDepth {} header maxDepth {} decoded depth {}", s.treeDepth, f.maxDepth, decodedTreeDepth(f));
+        }
+        return {};
+    }
+
+    std::string groupSignatureText(const sgh::File& f)
+    {
+        std::vector<std::string> entries;
+        for (uint32_t g = 0; g < f.groupCount; ++g)
+        {
+            sgh::FloatBox u = emptyBox();
+            for (uint32_t slot = f.groupSlotBegin[g]; slot < f.groupSlotBegin[g + 1]; ++slot)
+            {
+                u = boxUnion(u, f.instanceBoxes[slot]);
+            }
+            entries.push_back(std::format("g L{} n{} {}", f.groupLevel[g], f.groupSlotBegin[g + 1] - f.groupSlotBegin[g], boxText(u)));
+        }
+        for (uint32_t slot = f.groupSlotBegin.back(); slot < f.instanceCount; ++slot)
+        {
+            entries.push_back(std::format("l {}", boxText(f.instanceBoxes[slot])));
+        }
+        std::sort(entries.begin(), entries.end());
+        std::string out;
+        for (const std::string& e : entries)
+        {
+            out += e;
+            out += ';';
+        }
+        return out;
+    }
+
+    std::vector<sgh::InstanceIn> separatedLatticeScene(uint32_t n, uint64_t seed, int64_t offsetX, uint64_t keyBase)
+    {
+        constexpr int64_t SPACING = 8;
+        constexpr int64_t CELLS = 12;
+        splitMix64 rng{ seed };
+        std::vector<uint8_t> used(static_cast<size_t>(CELLS * CELLS * CELLS), 0);
+        std::vector<sgh::InstanceIn> scene;
+        scene.reserve(n);
+        while (scene.size() < n && scene.size() < used.size())
+        {
+            const int64_t cell = rng.below(CELLS * CELLS * CELLS);
+            if (used[static_cast<size_t>(cell)] != 0)
+            {
+                continue;
+            }
+            used[static_cast<size_t>(cell)] = 1;
+            const int64_t cx = cell % CELLS;
+            const int64_t cy = (cell / CELLS) % CELLS;
+            const int64_t cz = cell / (CELLS * CELLS);
+            const uint64_t key = keyBase + (static_cast<uint64_t>(scene.size()) + 1) * 0x9e3779b97f4a7c15ull;
+            scene.push_back(makeBox(key, offsetX + cx * SPACING + rng.below(2), cy * SPACING + rng.below(2), cz * SPACING + rng.below(2), rng.below(5), rng.below(5), rng.below(5)));
+        }
+        return scene;
+    }
+
+    std::vector<sgh::InstanceIn> relabeledKeys(const std::vector<sgh::InstanceIn>& scene, uint64_t seed)
+    {
+        std::vector<uint64_t> keys;
+        keys.reserve(scene.size());
+        for (const sgh::InstanceIn& in : scene)
+        {
+            keys.push_back(in.key);
+        }
+        splitMix64 rng{ seed };
+        for (size_t i = keys.size(); i > 1; --i)
+        {
+            const size_t j = static_cast<size_t>(rng.below(static_cast<int64_t>(i)));
+            std::swap(keys[i - 1], keys[j]);
+        }
+        std::vector<sgh::InstanceIn> out = scene;
+        for (size_t i = 0; i < out.size(); ++i)
+        {
+            out[i].key = keys[i];
+        }
+        return out;
+    }
+
+    uint64_t clampedSurfaceArea(int64_t ex, int64_t ey, int64_t ez)
+    {
+        const uint64_t dx = static_cast<uint64_t>((std::max)(int64_t{ 1 }, ex));
+        const uint64_t dy = static_cast<uint64_t>((std::max)(int64_t{ 1 }, ey));
+        const uint64_t dz = static_cast<uint64_t>((std::max)(int64_t{ 1 }, ez));
+        return dx * dy + dy * dz + dz * dx;
+    }
+
+    uint32_t referenceGrowthBucket(uint64_t saUnion, uint64_t saMin)
+    {
+        if (2 * saUnion < 3 * saMin)
+        {
+            return 0;
+        }
+        if (saUnion < 2 * saMin)
+        {
+            return 1;
+        }
+        if (2 * saUnion < 5 * saMin)
+        {
+            return 2;
+        }
+        if (saUnion < 3 * saMin)
+        {
+            return 3;
+        }
+        if (saUnion < 4 * saMin)
+        {
+            return 4;
+        }
+        return 5;
+    }
+
+    enum class pairVerdict
+    {
+        allowed,
+        growth,
+        sizeRatio
+    };
+
+    std::string growthBucketViolation(const sgh::BuildStats& s, uint32_t bin, pairVerdict verdict, bool expectTested)
+    {
+        uint32_t testedRounds = 0;
+        for (size_t L = 0; L < s.levels.size(); ++L)
+        {
+            const sgh::LevelStats& lv = s.levels[L];
+            for (size_t r = 0; r < lv.roundStats.size(); ++r)
+            {
+                const sgh::RoundStats& rs = lv.roundStats[r];
+                if (rs.aabbPasses == 0)
+                {
+                    continue;
+                }
+                testedRounds += 1;
+                const std::string at = std::format(" in round {} at level {} (exp {})", r, L, lv.exp);
+                if (rs.aabbPasses != 2)
+                {
+                    return std::format("aabbPasses {} != 2 for a two-instance scene{}", rs.aabbPasses, at);
+                }
+                for (uint32_t b = 0; b < sgh::GROWTH_BUCKETS; ++b)
+                {
+                    const uint64_t expectedAll = b == bin ? 2u : 0u;
+                    const uint64_t expectedK = (b == bin && verdict != pairVerdict::sizeRatio) ? 2u : 0u;
+                    if (rs.growthHist[b] != expectedAll || rs.growthHistKTested[b] != expectedK)
+                    {
+                        return std::format("growth bin {} holds {} (k-tested {}), expected {} ({}) for bin {}{}", b, rs.growthHist[b], rs.growthHistKTested[b], expectedAll, expectedK, bin, at);
+                    }
+                }
+                if (verdict == pairVerdict::sizeRatio && (rs.rejectRatio != 2 || rs.rejectGrowth != 0 || rs.pairEvals != 0))
+                {
+                    return std::format("size-ratio pair counted ratio {} growth {} allowed {}{}", rs.rejectRatio, rs.rejectGrowth, rs.pairEvals, at);
+                }
+                if (verdict == pairVerdict::growth && (rs.rejectGrowth != 2 || rs.rejectRatio != 0 || rs.pairEvals != 0))
+                {
+                    return std::format("k-rejected pair counted ratio {} growth {} allowed {}{}", rs.rejectRatio, rs.rejectGrowth, rs.pairEvals, at);
+                }
+                if (verdict == pairVerdict::allowed && (rs.pairEvals != 2 || rs.merges != 1))
+                {
+                    return std::format("allowed pair counted allowed {} merges {}{}", rs.pairEvals, rs.merges, at);
+                }
+            }
+        }
+        if (expectTested && testedRounds == 0)
+        {
+            return "the pair was never extent-tested although its union fits the top level";
+        }
+        if (!expectTested && testedRounds != 0)
+        {
+            return std::format("the pair was extent-tested in {} rounds although its union exceeds every level cap", testedRounds);
+        }
+        if (verdict == pairVerdict::allowed && expectTested && testedRounds != 1)
+        {
+            return std::format("an allowed pair was tested in {} rounds instead of merging in the first", testedRounds);
+        }
+        return {};
+    }
+
+    struct bucketShape
+    {
+        const char* name;
+        int64_t a;
+        int64_t b;
+        int64_t c;
+        int64_t tMax;
+    };
+
+    void checkBucketPair(const std::string& where, int64_t a, int64_t b, int64_t c, int64_t t, int axis, uint32_t kNum)
+    {
+        const std::vector<sgh::InstanceIn> scene = kBoundaryPair(a, b, c, t, axis);
+        sgh::BuildParams params = exactParams(1, true);
+        params.mergeKNum = kNum;
+        params.mergeKDen = 1;
+        const recordedBuild r = expectCleanBuild(where, scene, params);
+        if (!r.result.ok)
+        {
+            return;
+        }
+        const int64_t dt = t < 0 ? -t : t;
+        const uint64_t saSelf = clampedSurfaceArea(a, b, c);
+        const uint64_t saUnion = clampedSurfaceArea(a + dt, b, c);
+        const uint32_t bin = referenceGrowthBucket(saUnion, saSelf);
+        const pairVerdict verdict = saUnion * params.mergeKDen < static_cast<uint64_t>(kNum) * saSelf ? pairVerdict::allowed : pairVerdict::growth;
+        const uint32_t e = nativeExpOf(scene[0], sgh::QUANT_SHIFT);
+        const int64_t unionLongest = (std::max)({ a + dt, b, c });
+        const bool tested = unionLongest <= (int64_t{ 1 } << (e + sgh::PROMOTE_LEVELS));
+        const std::string v = growthBucketViolation(r.result.stats, bin, verdict, tested);
+        if (!v.empty())
+        {
+            SGH_TEST_FAIL(std::format("{} (saU {} saMin {} bin {}): {}", where, saUnion, saSelf, bin, v));
+        }
+    }
+}
+
+TEST(spatialHierarchy_invariant_level_end_rule_leaf_levels_and_group_caps_property)
+{
+    EXPECT_PROPERTY("levels = native span + P, leaves close at native + P, level 0 has no non-full group, group extent / member level / size ratio hold, bytes independent of threads", [] {
+        const std::vector<sgh::InstanceIn> scene = genSmallScene();
+        const uint32_t P = sgh::PROMOTE_LEVELS;
+        const bool crossCheck = *rc::gen::arbitrary<bool>();
+        const sgh::BuildParams params = exactParams(1, crossCheck);
+        const sgh::BuildResult built = rcCleanBuild(scene, params);
+        const recordedRead rd = readRecorded(built.bytes);
+        RC_ASSERT(rd.result.ok);
+        RC_ASSERT(rd.assertCount == 0);
+        const std::string fv = fileViolation(rd.result.file, built, scene, params);
+        const std::string lv = levelRuleViolation(rd.result.file, built, scene, params);
+        if (!fv.empty() || !lv.empty())
+        {
+            RC_LOG() << "P=" << P << " n=" << scene.size() << " file: " << fv << " levels: " << lv << "\n";
+        }
+        RC_ASSERT(fv.empty());
+        RC_ASSERT(lv.empty());
+        const sgh::BuildResult threaded = rcCleanBuild(scene, exactParams(7, crossCheck));
+        RC_ASSERT(threaded.bytes == built.bytes);
+    });
+}
+
+TEST(spatialHierarchy_invariant_level_end_rule_on_bench_like_scenes)
+{
+    struct namedScene
+    {
+        std::string name;
+        std::vector<sgh::InstanceIn> instances;
+    };
+    std::vector<namedScene> scenes;
+    scenes.push_back({ "uniform 600", uniformScene(600, 400, 4, 4, 0x1e01ull) });
+    scenes.push_back({ "clustered 600", clusteredScene(600, 6, 2000, 40, 48, 0x1e02ull) });
+    scenes.push_back({ "grid 8 spacing 16 ext 9", gridScene(8, 16, 9) });
+    scenes.push_back({ "stack field 16x20", stackField(16, 20, 100, 10) });
+    scenes.push_back({ "paired grid", pairedGridScene() });
+    scenes.push_back({ "quad grid 16x16 side 12", quadGridScene(16, 16, 12) });
+    scenes.push_back({ "skewed chain", skewedChainScene() });
+    for (const namedScene& scene : scenes)
+    {
+        for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+        {
+            const sgh::BuildParams params = exactParams(1, false);
+            const std::string where = std::format("{} P={}", scene.name, P);
+            const builtFile bf = buildAndRead(where, scene.instances, params);
+            if (!bf.ok)
+            {
+                continue;
+            }
+            const std::string fv = fileViolation(bf.file, bf.build.result, scene.instances, params);
+            if (!fv.empty())
+            {
+                SGH_TEST_FAIL(where + ": " + fv);
+            }
+            const std::string lv = levelRuleViolation(bf.file, bf.build.result, scene.instances, params);
+            if (!lv.empty())
+            {
+                SGH_TEST_FAIL(where + ": " + lv);
+            }
+        }
+    }
+}
+
+TEST(spatialHierarchy_invariant_equal_quad_grid_ends_mostly_in_groups)
+{
+    struct gridShape
+    {
+        uint32_t columns;
+        uint32_t rows;
+    };
+    const gridShape shapes[] = { { 8, 8 }, { 7, 9 } };
+    for (const gridShape& shape : shapes)
+    {
+        for (const int64_t side : { int64_t{ 1 }, int64_t{ 12 }, int64_t{ 15 }, int64_t{ 16 } })
+        {
+            const std::vector<sgh::InstanceIn> scene = quadGridScene(shape.columns, shape.rows, side);
+            const uint64_t n = scene.size();
+            std::string printed;
+            for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+            {
+                std::vector<uint8_t> reference;
+                for (const uint32_t threads : { 1u, 8u })
+                {
+                    const sgh::BuildParams params = exactParams(threads, false);
+                    const std::string where = std::format("quad grid {}x{} side {} P={} threads={}", shape.columns, shape.rows, side, P, threads);
+                    const builtFile bf = buildAndRead(where, scene, params);
+                    if (!bf.ok)
+                    {
+                        continue;
+                    }
+                    const sgh::BuildStats& s = bf.build.result.stats;
+                    const std::string fv = fileViolation(bf.file, bf.build.result, scene, params);
+                    if (!fv.empty())
+                    {
+                        SGH_TEST_FAIL(where + ": " + fv);
+                    }
+                    const std::string lv = levelRuleViolation(bf.file, bf.build.result, scene, params);
+                    if (!lv.empty())
+                    {
+                        SGH_TEST_FAIL(where + ": " + lv);
+                    }
+                    for (uint32_t slot = 0; slot < bf.file.instanceCount; ++slot)
+                    {
+                        if (bf.file.instanceBoxes[slot].mn[1] != 0.0f || bf.file.instanceBoxes[slot].mx[1] != 0.0f)
+                        {
+                            SGH_TEST_FAIL(std::format("{}: slot {} box {} gained thickness on the flat axis", where, slot, boxText(bf.file.instanceBoxes[slot])));
+                            break;
+                        }
+                    }
+                    const uint64_t leaves = totalLeaves(s);
+                    const uint64_t members = n - leaves;
+                    if (!(members > leaves))
+                    {
+                        SGH_TEST_FAIL(std::format("{}: {} group members vs {} leaves, expected mostly groups: {}", where, members, leaves, levelSummary(s)));
+                    }
+                    if (threads == 1)
+                    {
+                        reference = bf.build.result.bytes;
+                        printed = std::format("groups={} members={} leaves={} {}", s.groupCount, members, leaves, levelSummary(s));
+                    }
+                    else if (!reference.empty() && bf.build.result.bytes != reference)
+                    {
+                        SGH_TEST_FAIL(where + ": bytes differ from threads=1");
+                    }
+                }
+            }
+            std::printf("[sgh-quadgrid] grid=%ux%u side=%lld n=%llu P2: %s\n", shape.columns, shape.rows, static_cast<long long>(side),
+                static_cast<unsigned long long>(n), printed.c_str());
+        }
+    }
+    std::fflush(stdout);
+}
+
+TEST(spatialHierarchy_invariant_sa_clamp_flat_and_degenerate_pairs_merge_where_expected)
+{
+    enum class outcome
+    {
+        groupAtLevel1,
+        groupAtLevel2,
+        leavesAtTop
+    };
+    struct flatPair
+    {
+        std::string name;
+        int64_t ext[3];
+        int64_t offset[3];
+        outcome atP2;
+    };
+    std::vector<flatPair> cases;
+    for (const int64_t s : { int64_t{ 1 }, int64_t{ 3 }, int64_t{ 12 }, int64_t{ 15 }, int64_t{ 16 }, int64_t{ 100 } })
+    {
+        cases.push_back({ std::format("quads side {} on y=0 adjacent in x", s), { s, 0, s }, { s, 0, 0 }, outcome::groupAtLevel2 });
+        cases.push_back({ std::format("quads side {} on x=0 adjacent in z", s), { 0, s, s }, { 0, 0, s }, outcome::groupAtLevel2 });
+        cases.push_back({ std::format("quads side {} on z=0 adjacent in y", s), { s, s, 0 }, { 0, s, 0 }, outcome::groupAtLevel2 });
+    }
+    for (const int64_t s : { int64_t{ 1 }, int64_t{ 4 }, int64_t{ 5 } })
+    {
+        cases.push_back({ std::format("collinear segments length {}", s), { s, 0, 0 }, { s, 0, 0 }, outcome::groupAtLevel2 });
+    }
+    cases.push_back({ "coincident segments length 4", { 0, 4, 0 }, { 0, 0, 0 }, outcome::groupAtLevel1 });
+    cases.push_back({ "coincident points", { 0, 0, 0 }, { 0, 0, 0 }, outcome::groupAtLevel1 });
+    cases.push_back({ "points 1 apart", { 0, 0, 0 }, { 1, 0, 0 }, outcome::groupAtLevel1 });
+    cases.push_back({ "points 2 apart", { 0, 0, 0 }, { 0, 2, 0 }, outcome::groupAtLevel2 });
+    cases.push_back({ "points 3 apart", { 0, 0, 0 }, { 0, 0, 3 }, outcome::leavesAtTop });
+
+    for (const flatPair& fp : cases)
+    {
+        const std::vector<sgh::InstanceIn> scene = {
+            makeBox(1, 0, 0, 0, fp.ext[0], fp.ext[1], fp.ext[2]),
+            makeBox(2, fp.offset[0], fp.offset[1], fp.offset[2], fp.ext[0], fp.ext[1], fp.ext[2])
+        };
+        const uint32_t e = nativeExpOf(scene[0], sgh::QUANT_SHIFT);
+        for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+        {
+            for (const uint32_t threads : { 1u, 8u })
+            {
+                const sgh::BuildParams params = exactParams(threads, true);
+                const std::string where = std::format("{} P={} threads={}", fp.name, P, threads);
+                const builtFile bf = buildAndRead(where, scene, params);
+                if (!bf.ok)
+                {
+                    continue;
+                }
+                const sgh::BuildStats& s = bf.build.result.stats;
+                if (s.levels.size() != static_cast<size_t>(1 + P) || s.levels.back().exp != e + P)
+                {
+                    SGH_TEST_FAIL(std::format("{}: {} levels up to exp {}, expected {} levels up to exp {}", where, s.levels.size(), s.levels.empty() ? 0u : s.levels.back().exp, 1 + P, e + P));
+                    continue;
+                }
+                bool ok = false;
+                const uint32_t groupLevel = fp.atP2 == outcome::groupAtLevel1 ? 1u : 2u;
+                if (fp.atP2 == outcome::leavesAtTop)
+                {
+                    ok = s.groupCount == 0 && s.levels[2].leafCount == 2 && totalLeaves(s) == 2;
+                }
+                else
+                {
+                    ok = s.groupCount == 1 && s.levels[groupLevel].groupCount == 1 && s.levels[groupLevel].fill[2] == 1 && totalLeaves(s) == 0;
+                }
+                if (!ok)
+                {
+                    SGH_TEST_FAIL(std::format("{}: unexpected placement: {}", where, levelSummary(s)));
+                }
+                for (uint32_t slot = 0; slot < bf.file.instanceCount; ++slot)
+                {
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        if (fp.ext[a] == 0 && bf.file.instanceBoxes[slot].mn[a] != bf.file.instanceBoxes[slot].mx[a])
+                        {
+                            SGH_TEST_FAIL(std::format("{}: slot {} box {} gained thickness on axis {} (the SA clamp leaked into the box)", where, slot, boxText(bf.file.instanceBoxes[slot]), a));
+                        }
+                    }
+                }
+                const std::string fv = fileViolation(bf.file, bf.build.result, scene, params);
+                if (!fv.empty())
+                {
+                    SGH_TEST_FAIL(where + ": " + fv);
+                }
+            }
+        }
+    }
+}
+
+TEST(spatialHierarchy_invariant_growth_bucket_edges_land_in_expected_bins)
+{
+    struct anchoredEdge
+    {
+        int64_t t;
+        uint32_t bin;
+    };
+    const anchoredEdge anchored[] = {
+        { 0, 0 }, { 1, 0 }, { 2, 1 }, { 3, 1 }, { 4, 2 }, { 5, 2 }, { 6, 3 }, { 7, 3 }, { 8, 4 }, { 9, 4 }, { 11, 4 }, { 12, 5 }, { 13, 5 }
+    };
+    for (const anchoredEdge& ae : anchored)
+    {
+        const uint64_t saSelf = clampedSurfaceArea(1, 6, 6);
+        const uint64_t saUnion = clampedSurfaceArea(1 + ae.t, 6, 6);
+        if (referenceGrowthBucket(saUnion, saSelf) != ae.bin)
+        {
+            SGH_TEST_FAIL(std::format("reference bucket for box (1,6,6) offset {} (saU {} saMin {}) is {}, hand value {}", ae.t, saUnion, saSelf, referenceGrowthBucket(saUnion, saSelf), ae.bin));
+        }
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            for (const int64_t sign : { int64_t{ 1 }, int64_t{ -1 } })
+            {
+                for (const uint32_t kNum : { 2u, 3u })
+                {
+                    checkBucketPair(std::format("box (1,6,6) offset {} axis {} k={}/1", sign * ae.t, axis, kNum), 1, 6, 6, sign * ae.t, axis, kNum);
+                }
+            }
+        }
+    }
+
+    const bucketShape shapes[] = {
+        { "points", 0, 0, 0, 7 },
+        { "flat quad across the offset axis", 0, 6, 6, 14 },
+        { "flat quad along the offset axis", 1, 6, 0, 14 },
+        { "collinear segment", 5, 0, 0, 12 },
+        { "perpendicular segment", 0, 0, 5, 12 },
+    };
+    for (const bucketShape& shape : shapes)
+    {
+        for (int64_t t = 0; t <= shape.tMax; ++t)
+        {
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                for (const uint32_t kNum : { 2u, 3u })
+                {
+                    checkBucketPair(std::format("{} ({},{},{}) offset {} axis {} k={}/1", shape.name, shape.a, shape.b, shape.c, t, axis, kNum), shape.a, shape.b, shape.c, t, axis, kNum);
+                }
+            }
+        }
+    }
+
+    struct ratioCase
+    {
+        int64_t smallExt;
+        int64_t bigExt;
+        pairVerdict verdict;
+    };
+    const ratioCase ratios[] = { { 3, 7, pairVerdict::sizeRatio }, { 3, 6, pairVerdict::growth }, { 4, 9, pairVerdict::sizeRatio }, { 4, 8, pairVerdict::growth } };
+    for (const ratioCase& ratio : ratios)
+    {
+        const std::vector<sgh::InstanceIn> scene = { makeCube(1, 0, 0, 0, ratio.smallExt), makeCube(2, 0, 0, 0, ratio.bigExt) };
+        const std::string where = std::format("nested cubes {} and {}", ratio.smallExt, ratio.bigExt);
+        const recordedBuild r = expectCleanBuild(where, scene, exactParams(1, true));
+        if (!r.result.ok)
+        {
+            continue;
+        }
+        const uint32_t bin = referenceGrowthBucket(clampedSurfaceArea(ratio.bigExt, ratio.bigExt, ratio.bigExt), clampedSurfaceArea(ratio.smallExt, ratio.smallExt, ratio.smallExt));
+        const std::string v = growthBucketViolation(r.result.stats, bin, ratio.verdict, true);
+        if (!v.empty())
+        {
+            SGH_TEST_FAIL(where + ": " + v);
+        }
+        EXPECT_EQ(r.result.stats.groupCount, 0u);
+    }
+}
+
+TEST(spatialHierarchy_fuzz_node_window_bounds_and_sweep_independence)
+{
+    constexpr uint32_t U32_MAX = (std::numeric_limits<uint32_t>::max)();
+    const std::vector<sgh::InstanceIn> uniform = uniformScene(500, 400, 4, 4, 0x9a01ull);
+    const std::vector<sgh::InstanceIn> clustered = clusteredScene(400, 5, 1500, 40, 24, 0x9a02ull);
+    const std::vector<sgh::InstanceIn> chain = skewedChainScene();
+    const std::vector<sgh::InstanceIn> tiny = { makeCube(1, 0, 0, 0, 10), makeCube(2, 500, 0, 0, 10) };
+    const std::vector<sgh::InstanceIn> empty;
+    for (const std::vector<sgh::InstanceIn>* scene : { &empty, &tiny, &uniform })
+    {
+        sgh::BuildParams params = exactParams(1, false);
+        params.nodeWindow = 0;
+        const recordedBuild b = buildRecorded(*scene, params);
+        if (b.result.ok)
+        {
+            SGH_TEST_FAIL(std::format("nodeWindow 0 accepted for n={}", scene->size()));
+        }
+        if (b.result.error != "nodeWindow must be >= 1")
+        {
+            SGH_TEST_FAIL(std::format("nodeWindow 0 for n={} rejected with '{}'", scene->size(), b.result.error));
+        }
+        EXPECT_TRUE(b.result.bytes.empty());
+        EXPECT_EQ(b.assertCount, 0);
+    }
+
+    struct namedScene
+    {
+        const char* name;
+        const std::vector<sgh::InstanceIn>* instances;
+    };
+    const namedScene scenes[] = { { "uniform 500", &uniform }, { "clustered 400", &clustered }, { "skewed chain", &chain }, { "two leaves", &tiny } };
+    for (const namedScene& scene : scenes)
+    {
+        for (const uint32_t width : { 2u, 8u })
+        {
+            sgh::BuildParams refParams = exactParams(1, false);
+            refParams.bvhWidth = width;
+            const recordedBuild ref = expectCleanBuild(std::format("{} nodeWindow 16 width {}", scene.name, width), *scene.instances, refParams);
+            for (const uint32_t window : { 1u, 2u, 16u, 100000u, U32_MAX })
+            {
+                sgh::BuildParams params = refParams;
+                params.nodeWindow = window;
+                const std::string where = std::format("{} nodeWindow {} width {}", scene.name, window, width);
+                const builtFile bf = buildAndRead(where, *scene.instances, params);
+                if (!bf.ok)
+                {
+                    continue;
+                }
+                const std::string fv = fileViolation(bf.file, bf.build.result, *scene.instances, params);
+                if (!fv.empty())
+                {
+                    SGH_TEST_FAIL(where + ": " + fv);
+                }
+                const std::string nv = nodeInvariantViolation(bf.file, bf.build.result.stats, params);
+                if (!nv.empty())
+                {
+                    SGH_TEST_FAIL(where + ": " + nv);
+                }
+                const std::string diff = mergeStatsDifference(ref.result.stats, bf.build.result.stats);
+                if (!diff.empty())
+                {
+                    SGH_TEST_FAIL(where + ": the grouping sweep changed with nodeWindow: " + diff);
+                }
+                sgh::BuildParams threaded = params;
+                threaded.threadCount = 8;
+                const recordedBuild t = expectCleanBuild(where + " threads 8", *scene.instances, threaded);
+                if (t.result.bytes != bf.build.result.bytes)
+                {
+                    SGH_TEST_FAIL(where + ": bytes differ between threads 1 and 8");
+                }
+            }
+        }
+    }
+}
+
+TEST(spatialHierarchy_invariant_node_pass_fill_identity_small_counts)
+{
+    for (const uint32_t n : { 1u, 2u, 3u, 9u, 33u })
+    {
+        std::vector<sgh::InstanceIn> isolated;
+        std::vector<sgh::InstanceIn> packed;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            isolated.push_back(makeCube(i + 1, static_cast<int64_t>(i) * 500, static_cast<int64_t>(i % 3) * 500, 0, 10));
+            packed.push_back(makeCube(i + 1, static_cast<int64_t>(i % 4) * 3, static_cast<int64_t>((i / 4) % 4) * 3, static_cast<int64_t>(i / 16) * 3, 10));
+        }
+        for (const auto* scene : { &isolated, &packed })
+        {
+            for (const uint32_t width : { 2u, 3u, 8u })
+            {
+                for (const uint32_t window : { 1u, 16u })
+                {
+                    for (const sgh::FoldMethod fold : { sgh::FoldMethod::LargestArea, sgh::FoldMethod::CostDp })
+                    {
+                        sgh::BuildParams params = exactParams(1, true);
+                        params.bvhWidth = width;
+                        params.nodeWindow = window;
+                        params.foldMethod = fold;
+                        const std::string where = std::format("{} n={} width {} window {} fold {}", scene == &isolated ? "isolated" : "packed", n, width, window, static_cast<uint32_t>(fold));
+                        const builtFile bf = buildAndRead(where, *scene, params);
+                        if (!bf.ok)
+                        {
+                            continue;
+                        }
+                        const std::string nv = nodeInvariantViolation(bf.file, bf.build.result.stats, params);
+                        if (!nv.empty())
+                        {
+                            SGH_TEST_FAIL(where + ": " + nv);
+                        }
+                        const std::string fv = fileViolation(bf.file, bf.build.result, *scene, params);
+                        if (!fv.empty())
+                        {
+                            SGH_TEST_FAIL(where + ": " + fv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    EXPECT_PROPERTY("node fill identity, decoded lane histogram, nodeRounds bound and depth agree for any scene, width, window and fold", [] {
+        const std::vector<sgh::InstanceIn> scene = genSmallScene();
+        sgh::BuildParams params = exactParams(1, false);
+        params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
+        params.nodeWindow = *rc::gen::element(1u, 2u, 16u, 1000u);
+        params.foldMethod = *rc::gen::element(sgh::FoldMethod::LargestArea, sgh::FoldMethod::CostDp);
+        const sgh::BuildResult built = rcCleanBuild(scene, params);
+        const recordedRead rd = readRecorded(built.bytes);
+        RC_ASSERT(rd.result.ok);
+        const std::string nv = nodeInvariantViolation(rd.result.file, built.stats, params);
+        if (!nv.empty())
+        {
+            RC_LOG() << nv << "\n";
+        }
+        RC_ASSERT(nv.empty());
+    });
+}
+
+TEST(spatialHierarchy_invariant_cull_superset_group_heavy_scenes)
+{
+    struct cullScene
+    {
+        const char* name;
+        std::vector<sgh::InstanceIn> instances;
+    };
+    std::vector<cullScene> scenes;
+    scenes.push_back({ "group-heavy stack field", stackField(16, 20, 100, 10) });
+    scenes.push_back({ "group-heavy quad grid", quadGridScene(24, 24, 12) });
+    scenes.push_back({ "group-heavy clustered", clusteredScene(600, 4, 400, 20, 6, 0x6e01ull) });
+    for (const cullScene& scene : scenes)
+    {
+        for (const uint32_t width : { 8u, 2u })
+        {
+            sgh::BuildParams params = exactParams(1, false);
+            params.bvhWidth = width;
+            const builtFile bf = buildAndRead(scene.name, scene.instances, params);
+            if (!bf.ok)
+            {
+                continue;
+            }
+            const uint32_t groupedSlots = bf.file.groupSlotBegin.back();
+            if (bf.file.groupCount == 0)
+            {
+                SGH_TEST_FAIL(std::format("{}: precondition failed, groupCount {} grouped slots {} of {}", scene.name, bf.file.groupCount, groupedSlots, bf.file.instanceCount));
+                continue;
+            }
+            runCullSuite(scene.name, scene.instances, params, 12, 4, 0x6e0ull + width);
+        }
+    }
+    std::fflush(stdout);
+}
+
+TEST(spatialHierarchy_invariant_rounds_bounded_on_ties_and_chains)
+{
+    struct namedScene
+    {
+        std::string name;
+        std::vector<sgh::InstanceIn> instances;
+    };
+    std::vector<namedScene> scenes;
+    scenes.push_back({ "identical 400", equalKeyStack(400, 10) });
+    scenes.push_back({ std::format("identical {}", 2 * sgh::GROUP_MAX + 1), equalKeyStack(2 * sgh::GROUP_MAX + 1, 10) });
+    {
+        std::vector<sgh::InstanceIn> chain;
+        for (uint64_t i = 0; i < 400; ++i)
+        {
+            chain.push_back(makeBox(i + 1, static_cast<int64_t>(i), 0, 0, 0, 0, 0));
+        }
+        scenes.push_back({ "point chain 400", chain });
+    }
+    {
+        std::vector<sgh::InstanceIn> cubes;
+        for (uint64_t i = 0; i < 300; ++i)
+        {
+            cubes.push_back(makeCube(i + 1, static_cast<int64_t>(i), 0, 0, 1));
+        }
+        scenes.push_back({ "touching unit cubes 300", cubes });
+    }
+    {
+        std::vector<sgh::InstanceIn> points;
+        for (uint64_t i = 0; i < 200; ++i)
+        {
+            points.push_back(makeBox(i + 1, 7, 7, 7, 0, 0, 0));
+        }
+        scenes.push_back({ "coincident points 200", points });
+    }
+    for (const namedScene& scene : scenes)
+    {
+        for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+        {
+            for (const uint32_t threads : { 1u, 8u })
+            {
+                const sgh::BuildParams params = exactParams(threads, true);
+                const std::string where = std::format("{} P={} threads={}", scene.name, P, threads);
+                const recordedBuild b = expectCleanBuild(where, scene.instances, params);
+                if (!b.result.ok)
+                {
+                    continue;
+                }
+                for (size_t L = 0; L < b.result.stats.levels.size(); ++L)
+                {
+                    const sgh::LevelStats& lv = b.result.stats.levels[L];
+                    const uint64_t pool = static_cast<uint64_t>(lv.poolGroups) + lv.poolSingles;
+                    const uint64_t bound = pool >= 2 ? pool - 1 : 0;
+                    if (lv.roundStats.size() > bound || (pool >= 2 && lv.roundStats.empty()))
+                    {
+                        SGH_TEST_FAIL(std::format("{}: level {} ran {} rounds on a pool of {}, expected 1..{}", where, L, lv.roundStats.size(), pool, bound));
+                    }
+                    for (size_t r = 0; r + 1 < lv.roundStats.size(); ++r)
+                    {
+                        if (lv.roundStats[r].merges < 1)
+                        {
+                            SGH_TEST_FAIL(std::format("{}: level {} round {} merged nothing but was not the last round", where, L, r));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(spatialHierarchy_commutativity_threads_order_promote_levels_at_chunk_boundaries)
+{
+    EXPECT_PROPERTY("bytes, hash and stats are identical across threadCount and input order for pool sizes around the parallel chunk", [] {
+        const uint32_t n = *rc::gen::element(1u, 2u, 63u, 64u, 65u, 127u, 128u, 129u, 193u);
+        const uint64_t seed = *rc::gen::arbitrary<uint64_t>();
+        const uint32_t clusters = *rc::gen::inRange<uint32_t>(1, 7);
+        std::vector<sgh::InstanceIn> scene = clusteredScene(n, clusters, 600, 40, 24, seed);
+        for (size_t i = 1; i < scene.size(); i += 5)
+        {
+            const uint64_t key = scene[i].key;
+            scene[i] = scene[i - 1];
+            scene[i].key = key;
+        }
+        sgh::BuildParams params = exactParams(1, false);
+        params.nodeWindow = *rc::gen::element(1u, 16u);
+        params.foldMethod = *rc::gen::element(sgh::FoldMethod::LargestArea, sgh::FoldMethod::CostDp);
+        params.bvhWidth = *rc::gen::inRange<uint32_t>(2, 9);
+        const sgh::BuildResult ref = rcCleanBuild(scene, params);
+        const std::vector<sgh::InstanceIn> permuted = shuffled(scene, seed ^ 0x2545f4914f6cdd1dull);
+        {
+            const uint32_t t = *rc::gen::element(2u, 7u, 16u);
+            sgh::BuildParams threaded = params;
+            threaded.threadCount = t;
+            const sgh::BuildResult other = rcCleanBuild(scene, threaded);
+            const sgh::BuildResult reordered = rcCleanBuild(permuted, threaded);
+            const std::string diff = mergeStatsDifference(ref.stats, other.stats);
+            if (!diff.empty())
+            {
+                RC_LOG() << "threads " << t << ": " << diff << "\n";
+            }
+            RC_ASSERT(diff.empty());
+            RC_ASSERT(other.bytes == ref.bytes);
+            RC_ASSERT(other.contentHash == ref.contentHash);
+            RC_ASSERT(reordered.bytes == ref.bytes);
+        }
+    });
+}
+
+TEST(spatialHierarchy_invariant_block_lattice_items_match_bruteforce_across_promote_levels)
+{
+    EXPECT_PROPERTY("points and boxes on multiples of 2*S_L, one quantum off them and at the far world edge give the brute-force best at every level", [] {
+        const uint32_t k = *rc::gen::inRange<uint32_t>(0, 6);
+        const int64_t step = int64_t{ 2 } << k;
+        const int64_t cells = *rc::gen::inRange<int64_t>(2, 7);
+        const int count = *rc::gen::inRange(2, 120);
+        std::vector<sgh::InstanceIn> scene;
+        scene.reserve(static_cast<size_t>(count) + 1);
+        for (int i = 0; i < count; ++i)
+        {
+            const int64_t x = *rc::gen::inRange<int64_t>(0, cells) * step;
+            const int64_t y = *rc::gen::inRange<int64_t>(0, cells) * step;
+            const int64_t z = *rc::gen::inRange<int64_t>(0, cells) * step;
+            const int kind = *rc::gen::inRange(0, 4);
+            const uint64_t key = static_cast<uint64_t>(i) + 1;
+            if (kind == 0)
+            {
+                scene.push_back(makeBox(key, x, y, z, 0, 0, 0));
+            }
+            else if (kind == 1)
+            {
+                scene.push_back(makeCube(key, x, y, z, int64_t{ 1 } << k));
+            }
+            else if (kind == 2)
+            {
+                scene.push_back(makeBox(key, x + 1, y, z, 0, 0, 0));
+            }
+            else
+            {
+                scene.push_back(makeBox(key, x, y + step - 1, z, 0, 0, 0));
+            }
+        }
+        if (*rc::gen::inRange(0, 4) == 0)
+        {
+            const sceneBounds b = boundsOf(scene);
+            scene.push_back(makeBox(static_cast<uint64_t>(count) + 1, static_cast<int64_t>(std::ldexp(b.lo[0], sgh::QUANT_SHIFT)) + WORLD_EXTENT_QUANTA, static_cast<int64_t>(std::ldexp(b.lo[1], sgh::QUANT_SHIFT)), static_cast<int64_t>(std::ldexp(b.lo[2], sgh::QUANT_SHIFT)), 0, 0, 0));
+        }
+        const uint32_t threads = *rc::gen::element(1u, 8u);
+        rcCleanBuild(scene, exactParams(threads, true));
+    });
+}
+
+TEST(spatialHierarchy_commutativity_key_relabel_preserves_groups_with_distinct_sfc_keys)
+{
+    struct relabelCase
+    {
+        const char* name;
+        std::vector<sgh::InstanceIn> instances;
+    };
+    std::vector<relabelCase> cases;
+    for (const uint64_t seed : { 0x5f01ull, 0x5f02ull, 0x5f03ull })
+    {
+        cases.push_back({ "separated lattice", separatedLatticeScene(300, seed, 0, 0) });
+    }
+    {
+        std::vector<sgh::InstanceIn> wide = separatedLatticeScene(150, 0x5f11ull, 0, 0);
+        const std::vector<sgh::InstanceIn> distant = separatedLatticeScene(150, 0x5f12ull, WORLD_EXTENT_QUANTA - 200, 0x1234567ull);
+        wide.insert(wide.end(), distant.begin(), distant.end());
+        cases.push_back({ "two lattices 2^30 apart", wide });
+    }
+    for (const relabelCase& entry : cases)
+    {
+        for (const uint32_t P : { sgh::PROMOTE_LEVELS })
+        {
+            const sgh::BuildParams params = exactParams(1, true);
+            const std::string where = std::format("{} n={} P={}", entry.name, entry.instances.size(), P);
+            const builtFile base = buildAndRead(where, entry.instances, params);
+            if (!base.ok)
+            {
+                continue;
+            }
+            const std::string lv = levelRuleViolation(base.file, base.build.result, entry.instances, params);
+            if (!lv.empty())
+            {
+                SGH_TEST_FAIL(where + ": " + lv);
+            }
+            for (uint32_t g = 0; g < base.file.groupCount; ++g)
+            {
+                sgh::FloatBox u = emptyBox();
+                for (uint32_t slot = base.file.groupSlotBegin[g]; slot < base.file.groupSlotBegin[g + 1]; ++slot)
+                {
+                    u = boxUnion(u, base.file.instanceBoxes[slot]);
+                }
+                if (u.mx[0] - u.mn[0] > static_cast<float>(exactWorld(1000)))
+                {
+                    SGH_TEST_FAIL(std::format("{}: group {} spans {} on x, across the gap", where, g, boxText(u)));
+                    break;
+                }
+            }
+            const std::string reference = groupSignatureText(base.file);
+            for (const uint64_t relabelSeed : { 0x71ull, 0x72ull, 0x73ull })
+            {
+                const std::vector<sgh::InstanceIn> relabeled = relabeledKeys(entry.instances, relabelSeed);
+                const builtFile other = buildAndRead(where + " relabeled", relabeled, params);
+                if (!other.ok)
+                {
+                    continue;
+                }
+                if (groupSignatureText(other.file) != reference)
+                {
+                    SGH_TEST_FAIL(std::format("{}: relabeling the caller keys (seed {:#x}) changed the multiset of group and leaf boxes", where, relabelSeed));
+                }
+            }
+        }
     }
 }
