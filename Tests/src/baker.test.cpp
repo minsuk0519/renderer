@@ -26,6 +26,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -304,6 +305,14 @@ namespace
     int exitCode(baker::ExitCode code)
     {
         return static_cast<int>(code);
+    }
+
+    int runBaker(const std::vector<std::string>& args)
+    {
+        std::istringstream emptyIn;
+        std::ostringstream out;
+        std::ostringstream err;
+        return baker::run(args, emptyIn, out, err);
     }
 }
 
@@ -1258,21 +1267,21 @@ TEST(baker_invariant_run_exit_codes_and_outputs)
     std::vector<uint8_t> levelBefore;
     EXPECT_TRUE(readBytes(level, levelBefore));
 
-    EXPECT_EQ(baker::run({}), exitCode(baker::ExitCode::Usage));
-    EXPECT_EQ(baker::run({ "--threads", "0", level.string() }), exitCode(baker::ExitCode::Usage));
-    EXPECT_EQ(baker::run({ level.string(), level.string() }), exitCode(baker::ExitCode::Usage));
+    EXPECT_EQ(runBaker({}), exitCode(baker::ExitCode::Usage));
+    EXPECT_EQ(runBaker({ "--threads", "0", level.string() }), exitCode(baker::ExitCode::Usage));
+    EXPECT_EQ(runBaker({ level.string(), level.string() }), exitCode(baker::ExitCode::Usage));
     std::vector<uint8_t> levelAfter;
     EXPECT_TRUE(readBytes(level, levelAfter) && levelAfter == levelBefore);
     EXPECT_FALSE(std::filesystem::exists(dir.root / "level.sgh"));
 
-    EXPECT_EQ(baker::run({ (dir.root / "missing.json").string() }), exitCode(baker::ExitCode::Bake));
+    EXPECT_EQ(runBaker({ (dir.root / "missing.json").string() }), exitCode(baker::ExitCode::Bake));
     EXPECT_FALSE(std::filesystem::exists(dir.root / "missing.sgh"));
 
     const std::filesystem::path unwritable = dir.root / "no_such_dir" / "out.sgh";
-    EXPECT_EQ(baker::run({ level.string(), unwritable.string() }), exitCode(baker::ExitCode::Write));
+    EXPECT_EQ(runBaker({ level.string(), unwritable.string() }), exitCode(baker::ExitCode::Write));
     EXPECT_FALSE(std::filesystem::exists(unwritable));
 
-    EXPECT_EQ(baker::run({ level.string() }), exitCode(baker::ExitCode::Ok));
+    EXPECT_EQ(runBaker({ level.string() }), exitCode(baker::ExitCode::Ok));
     const std::filesystem::path defaultOut = dir.root / "level.sgh";
     std::vector<uint8_t> written;
     if (!readBytes(defaultOut, written))
@@ -1302,10 +1311,10 @@ TEST(baker_invariant_run_exit_codes_and_outputs)
     EXPECT_FALSE(std::filesystem::exists(tmp));
 
     const std::filesystem::path named = dir.root / "Named.SGH";
-    EXPECT_EQ(baker::run({ level.string(), named.string(), "--threads", "3", "--fold", "greedy" }), exitCode(baker::ExitCode::Ok));
+    EXPECT_EQ(runBaker({ level.string(), named.string(), "--threads", "3", "--fold", "greedy" }), exitCode(baker::ExitCode::Ok));
     std::vector<uint8_t> namedBytes;
     EXPECT_TRUE(readBytes(named, namedBytes) && namedBytes == written);
-    EXPECT_EQ(baker::run({ level.string() }), exitCode(baker::ExitCode::Ok));
+    EXPECT_EQ(runBaker({ level.string() }), exitCode(baker::ExitCode::Ok));
     std::vector<uint8_t> rewritten;
     EXPECT_TRUE(readBytes(defaultOut, rewritten) && rewritten == written);
     EXPECT_TRUE(readBytes(level, levelAfter) && levelAfter == levelBefore);

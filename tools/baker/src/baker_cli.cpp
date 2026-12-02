@@ -6,15 +6,28 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <exception>
 #include <fstream>
+#include <istream>
 #include <iterator>
+#include <ostream>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
 
 namespace
 {
-	constexpr const char* USAGE = "usage: Baker.exe <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]";
+	constexpr const char* USAGE =
+		"usage: Baker.exe\n"
+		"       Baker.exe bvh <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]\n"
+		"       Baker.exe mesh <input.ply> [--out-dir DIR] [--lod-max 1-8] [--cluster-size 4-64, multiple of 4]\n"
+		"       Baker.exe <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]";
+	constexpr const char* MENU =
+		"Baker\n"
+		"  1. Build BVH  (level .json -> .sgh)\n"
+		"  2. Build mesh (.ply -> <name>_recon.obj + <name>.info)\n"
+		"  0. Quit\n";
 	constexpr size_t MAX_THREAD_DIGITS = 9;
 
 	std::string lowerExtension(const std::filesystem::path& path)
@@ -77,6 +90,143 @@ namespace
 	int exitCodeValue(const baker::ExitCode code)
 	{
 		return static_cast<int>(code);
+	}
+
+	enum class AnswerResult
+	{
+		Collected,
+		Cancelled,
+		EndOfInput
+	};
+
+	bool isBlankChar(const char c)
+	{
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+	}
+
+	std::string trimAnswer(std::string_view text)
+	{
+		size_t begin = 0;
+		size_t end = text.size();
+		while (begin < end && isBlankChar(text[begin]))
+		{
+			++begin;
+		}
+		while (end > begin && isBlankChar(text[end - 1]))
+		{
+			--end;
+		}
+		text = text.substr(begin, end - begin);
+		if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
+		{
+			text = text.substr(1, text.size() - 2);
+		}
+		return std::string(text);
+	}
+
+	bool readAnswer(std::istream& in, std::ostream& out, const std::string_view prompt, std::string& answer)
+	{
+		out << prompt << std::flush;
+		std::string line;
+		if (!std::getline(in, line))
+		{
+			answer.clear();
+			return false;
+		}
+		answer = trimAnswer(line);
+		return true;
+	}
+
+	AnswerResult collectOptionalFlag(std::istream& in, std::ostream& out, const std::string_view prompt, const char* const flag, std::vector<std::string>& tokens)
+	{
+		std::string answer;
+		if (!readAnswer(in, out, prompt, answer))
+		{
+			return AnswerResult::EndOfInput;
+		}
+		if (!answer.empty())
+		{
+			tokens.emplace_back(flag);
+			tokens.push_back(answer);
+		}
+		return AnswerResult::Collected;
+	}
+
+	AnswerResult collectBvhTokens(std::istream& in, std::ostream& out, std::vector<std::string>& tokens)
+	{
+		tokens.assign(1, "bvh");
+
+		std::string level;
+		if (!readAnswer(in, out, "Level .json path: ", level))
+		{
+			return AnswerResult::EndOfInput;
+		}
+		if (level.empty())
+		{
+			return AnswerResult::Cancelled;
+		}
+		tokens.push_back(level);
+
+		std::string output;
+		const std::string defaultOutput = baker::defaultOutputPath(level).string();
+		if (!readAnswer(in, out, std::format("Output .sgh path [{}]: ", defaultOutput), output))
+		{
+			return AnswerResult::EndOfInput;
+		}
+		if (!output.empty())
+		{
+			tokens.push_back(output);
+		}
+
+		if (collectOptionalFlag(in, out, "Threads [auto]: ", "--threads", tokens) == AnswerResult::EndOfInput)
+		{
+			return AnswerResult::EndOfInput;
+		}
+		return collectOptionalFlag(in, out, "Fold method greedy|dp [greedy]: ", "--fold", tokens);
+	}
+
+	AnswerResult collectMeshTokens(std::istream& in, std::ostream& out, std::vector<std::string>& tokens)
+	{
+		tokens.assign(1, "mesh");
+
+		std::string input;
+		if (!readAnswer(in, out, "Mesh .ply path: ", input))
+		{
+			return AnswerResult::EndOfInput;
+		}
+		if (input.empty())
+		{
+			return AnswerResult::Cancelled;
+		}
+		tokens.push_back(input);
+
+		std::string defaultDirectory = std::filesystem::path(input).parent_path().string();
+		if (defaultDirectory.empty())
+		{
+			defaultDirectory = ".";
+		}
+		if (collectOptionalFlag(in, out, std::format("Output directory [{}]: ", defaultDirectory), "--out-dir", tokens) == AnswerResult::EndOfInput)
+		{
+			return AnswerResult::EndOfInput;
+		}
+		if (collectOptionalFlag(in, out, std::format("LOD max 1-8 [{}]: ", meshrecon::DEFAULT_LOD_MAX), "--lod-max", tokens) == AnswerResult::EndOfInput)
+		{
+			return AnswerResult::EndOfInput;
+		}
+		return collectOptionalFlag(in, out, std::format("Cluster size 4-64, multiple of 4 [{}]: ", meshrecon::DEFAULT_CLUSTER_TRIANGLES), "--cluster-size", tokens);
+	}
+
+	baker::ExitCode exitCodeForMeshFailure(const meshrecon::MeshBakeFailure failure)
+	{
+		if (failure == meshrecon::MeshBakeFailure::Read)
+		{
+			return baker::ExitCode::Read;
+		}
+		if (failure == meshrecon::MeshBakeFailure::Write)
+		{
+			return baker::ExitCode::Write;
+		}
+		return baker::ExitCode::Bake;
 	}
 }
 
@@ -228,10 +378,8 @@ baker::BakeOutcome baker::bakeLevel(const Options& options)
 	}
 
 	const std::vector<sgh::WorldBounds> scene = scenebounds::boundsFromMap(map, table);
-	if (scene.size() < map.entities.size())
-	{
-		TC_LOG_WARNING(std::format("[Baker] {} of {} entities skipped (the game's loadMap skips the same ones)", map.entities.size() - scene.size(), map.entities.size()).c_str());
-	}
+	outcome.entityCount = map.entities.size();
+	outcome.skippedEntities = scene.size() < map.entities.size() ? map.entities.size() - scene.size() : 0;
 
 	const std::vector<sgh::InstanceIn> instances = instancesFromBounds(scene);
 	TC_ASSERT(instances.size() == scene.size());
@@ -317,31 +465,160 @@ bool baker::writeFileAtomically(const std::filesystem::path& path, const std::ve
 	return true;
 }
 
-int baker::run(const std::vector<std::string>& args)
+bool baker::parseCommand(const std::vector<std::string>& args, Command& out, std::string& error)
 {
-	Options options;
-	std::string error;
-	if (!parseArgs(args, options, error))
+	out = Command{};
+	error.clear();
+
+	if (args.empty())
 	{
-		TC_LOG_ERROR(error.c_str());
-		TC_LOG_ERROR(USAGE);
-		return exitCodeValue(ExitCode::Usage);
+		error = "missing arguments";
+		return false;
 	}
 
+	Command result;
+	bool parsed = false;
+	if (args[0] == "bvh")
+	{
+		const std::vector<std::string> rest(args.begin() + 1, args.end());
+		parsed = parseArgs(rest, result.bvh, error);
+	}
+	else if (args[0] == "mesh")
+	{
+		const std::vector<std::string> rest(args.begin() + 1, args.end());
+		result.mode = Mode::Mesh;
+		parsed = meshrecon::parseArgs(rest, result.mesh, error);
+	}
+	else
+	{
+		parsed = parseArgs(args, result.bvh, error);
+	}
+	if (!parsed)
+	{
+		return false;
+	}
+
+	out = std::move(result);
+	return true;
+}
+
+int baker::runBvh(const Options& options, std::ostream& out, std::ostream& err)
+{
 	const BakeOutcome outcome = bakeLevel(options);
+	if (outcome.skippedEntities > 0)
+	{
+		out << std::format("[Baker] {} of {} entities skipped (the game's loadMap skips the same ones)", outcome.skippedEntities, outcome.entityCount) << '\n';
+	}
 	if (!outcome.ok)
 	{
-		TC_LOG_ERROR(std::format("[Baker] bake failed: {}", outcome.error).c_str());
+		err << "[Baker] bake failed: " << outcome.error << '\n';
 		return exitCodeValue(ExitCode::Bake);
 	}
 
+	std::string error;
 	if (!writeFileAtomically(options.output, outcome.bytes, error))
 	{
-		TC_LOG_ERROR(std::format("[Baker] write failed: {}", error).c_str());
+		err << "[Baker] write failed: " << error << '\n';
 		return exitCodeValue(ExitCode::Write);
 	}
 
-	TC_LOG(std::format("[Baker] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
-		options.output.string(), outcome.stats.instanceCount, outcome.stats.levelCount, outcome.stats.groupCount, outcome.stats.nodeCount, outcome.contentHash).c_str());
+	out << std::format("[Baker] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
+		options.output.string(), outcome.stats.instanceCount, outcome.stats.levelCount, outcome.stats.groupCount, outcome.stats.nodeCount, outcome.contentHash) << '\n';
 	return exitCodeValue(ExitCode::Ok);
+}
+
+int baker::runMesh(const meshrecon::Options& options, std::ostream& out, std::ostream& err)
+{
+	const meshrecon::MeshBakeOutcome outcome = meshrecon::bakeMesh(options);
+	if (outcome.failure != meshrecon::MeshBakeFailure::None)
+	{
+		err << "[Baker] mesh: " << outcome.error << '\n';
+		return exitCodeValue(exitCodeForMeshFailure(outcome.failure));
+	}
+
+	const meshrecon::ReconResult& result = outcome.result;
+	out << std::format("[Baker] mesh: wrote '{}' and '{}': {} vertices, {} triangles at LOD 0, {} LODs",
+		outcome.objPath.string(), outcome.infoPath.string(), result.mesh.positions.size(), result.mesh.triangles.size(), result.chain.levels.size()) << '\n';
+	for (size_t i = 0; i < result.chain.levels.size(); ++i)
+	{
+		out << std::format("[Baker] mesh: lod {}: {} clusters, {} indices", i, result.chain.levels[i].clusterCount, result.chain.levels[i].indexCount) << '\n';
+	}
+	return exitCodeValue(ExitCode::Ok);
+}
+
+int baker::runInteractive(std::istream& in, std::ostream& out, std::ostream& err)
+{
+	int lastCode = exitCodeValue(ExitCode::Ok);
+	bool jobRan = false;
+
+	while (true)
+	{
+		out << MENU;
+		std::string choice;
+		if (!readAnswer(in, out, "Select: ", choice))
+		{
+			return jobRan ? lastCode : exitCodeValue(ExitCode::Usage);
+		}
+		if (choice == "0" || choice == "q" || choice == "Q")
+		{
+			return lastCode;
+		}
+		if (choice != "1" && choice != "2")
+		{
+			out << "unknown choice\n";
+			continue;
+		}
+
+		std::vector<std::string> tokens;
+		const AnswerResult collected = choice == "1" ? collectBvhTokens(in, out, tokens) : collectMeshTokens(in, out, tokens);
+		if (collected == AnswerResult::EndOfInput)
+		{
+			return jobRan ? lastCode : exitCodeValue(ExitCode::Usage);
+		}
+		if (collected == AnswerResult::Cancelled)
+		{
+			continue;
+		}
+
+		Command command;
+		std::string error;
+		if (!parseCommand(tokens, command, error))
+		{
+			err << "[Baker] " << error << '\n';
+			continue;
+		}
+
+		lastCode = command.mode == Mode::Mesh ? runMesh(command.mesh, out, err) : runBvh(command.bvh, out, err);
+		jobRan = true;
+	}
+}
+
+int baker::run(const std::vector<std::string>& args, std::istream& in, std::ostream& out, std::ostream& err)
+{
+	try
+	{
+		if (args.empty())
+		{
+			return runInteractive(in, out, err);
+		}
+
+		Command command;
+		std::string error;
+		if (!parseCommand(args, command, error))
+		{
+			err << "[Baker] " << error << '\n' << USAGE << '\n';
+			return exitCodeValue(ExitCode::Usage);
+		}
+
+		if (command.mode == Mode::Mesh)
+		{
+			return runMesh(command.mesh, out, err);
+		}
+		return runBvh(command.bvh, out, err);
+	}
+	catch (const std::exception& e)
+	{
+		err << "[Baker] internal error: " << e.what() << '\n';
+		return exitCodeValue(ExitCode::Internal);
+	}
 }
