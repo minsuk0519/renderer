@@ -39,9 +39,9 @@ WarningsAsErrors: >
   performance-move-const-arg,
   performance-unnecessary-value-param
 
-# Diagnose headers only under our own Engine/Game include+src trees;
+# Diagnose headers only under our own Engine/Game include+src trees and tools/baker include+src;
 # external/, packages/, and the Windows SDK / MSVC headers are excluded.
-HeaderFilterRegex: '(^|[/\])(Engine|Game)[/\](include|src)[/\].*'
+HeaderFilterRegex: '(^|[/\])((Engine|Game)[/\](include|src)|tools[/\]baker[/\](include|src))[/\].*'
 FormatStyle: none
 
 CheckOptions:
