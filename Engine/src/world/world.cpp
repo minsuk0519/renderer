@@ -9,16 +9,14 @@
 #include <system/input.hpp>
 #include <system/logger.hpp>
 #include <world/spatial_hierarchy.hpp>
+#include <world/scene_bounds.hpp>
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,18 +28,6 @@ world e_globWorld;
 
 namespace
 {
-	void computeWorldAabb(const DirectX::XMFLOAT4X4& m, const float* h, double outMin[3], double outMax[3])
-	{
-		for (int c = 0; c < 3; ++c)
-		{
-			const double ext = std::fabs(static_cast<double>(m.m[0][c])) * static_cast<double>(h[msh::AXIS_X])
-				+ std::fabs(static_cast<double>(m.m[1][c])) * static_cast<double>(h[msh::AXIS_Y])
-				+ std::fabs(static_cast<double>(m.m[2][c])) * static_cast<double>(h[msh::AXIS_Z]);
-			outMin[c] = static_cast<double>(m.m[3][c]) - ext;
-			outMax[c] = static_cast<double>(m.m[3][c]) + ext;
-		}
-	}
-
 	std::vector<sgh::WorldBounds> gatherSceneBounds(object* objects, uint objectNum)
 	{
 		if (objects == nullptr)
@@ -53,29 +39,10 @@ namespace
 		{
 			DirectX::XMFLOAT4X4 m{};
 			DirectX::XMStoreFloat4x4(&m, objects[i].getTransform()->getMat());
-			computeWorldAabb(m, objects[i].getMesh()->getData()->boundData.halfExtent, scene[i].mn, scene[i].mx);
+			const float* h = objects[i].getMesh()->getData()->boundData.halfExtent;
+			scene[i] = scenebounds::worldBoundsOf(m, { h[msh::AXIS_X], h[msh::AXIS_Y], h[msh::AXIS_Z] });
 		}
 		return scene;
-	}
-
-	std::vector<sgh::InstanceIn> gatherInstances(const std::vector<sgh::WorldBounds>& scene)
-	{
-		std::vector<sgh::InstanceIn> instances(scene.size());
-		for (size_t i = 0; i < scene.size(); ++i)
-		{
-			sgh::InstanceIn& in = instances[i];
-			in.key = i;
-			std::copy(std::begin(scene[i].mn), std::end(scene[i].mn), std::begin(in.worldMin));
-			std::copy(std::begin(scene[i].mx), std::end(scene[i].mx), std::begin(in.worldMax));
-		}
-		return instances;
-	}
-
-	sgh::BuildResult bakeHierarchy(const std::vector<sgh::WorldBounds>& scene)
-	{
-		sgh::BuildParams params;
-		params.threadCount = (std::max)(1u, std::thread::hardware_concurrency());
-		return sgh::build(gatherInstances(scene), 0, params);
 	}
 
 	bool readHierarchyBytes(const std::string& filePath, std::vector<uint8_t>& bytes)
@@ -96,18 +63,6 @@ namespace
 		{
 			memcpy(dst, source.data(), source.size() * sizeof(T));
 		}
-	}
-
-	bool writeHierarchyBytes(const std::string& filePath, const std::vector<uint8_t>& bytes)
-	{
-		std::ofstream f(filePath, std::ios::binary | std::ios::trunc);
-		if (!f.is_open())
-		{
-			TC_LOG_ERROR(std::format("[SpatialHierarchy] failed to open '{}' for writing", filePath).c_str());
-			return false;
-		}
-		f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-		return true;
 	}
 }
 
@@ -160,13 +115,6 @@ void world::guiLevelEditor()
 	if (ImGui::Button("Save Map"))
 	{
 		saveCurrentMap(worldload::DEFAULT_LEVEL_PATH);
-	}
-
-	ImGui::SameLine();
-
-	if (ImGui::Button("Build Spatial Hierarchy"))
-	{
-		buildSpatialHierarchy(worldload::DEFAULT_SPATIAL_HIERARCHY_PATH);
 	}
 
 	ImGui::SameLine();
@@ -405,43 +353,21 @@ bool world::loadSpatialHierarchy()
 		return true;
 	}
 
-	TC_LOG_WARNING(std::format("[SpatialHierarchy] '{}' unusable ({}); baking in memory", filePath, reason).c_str());
-
-	const sgh::BuildResult r = bakeHierarchy(scene);
-	if (r.ok && adoptHierarchy(r.bytes, scene, reason))
-	{
-		return true;
-	}
-	if (!r.ok)
-	{
-		reason = r.error;
-	}
-
-	TC_LOG_ERROR(std::format("[SpatialHierarchy] no usable hierarchy: {}", reason).c_str());
+	TC_LOG_ERROR(std::format("[SpatialHierarchy] '{}' unusable ({}); rebuild it with Baker.exe", filePath, reason).c_str());
 	dropHierarchy();
 	return false;
 }
 
 bool world::adoptHierarchy(const std::vector<uint8_t>& bytes, const std::vector<sgh::WorldBounds>& scene, std::string& error)
 {
-	sgh::ReadResult read = sgh::readFile(bytes);
-	if (!read.ok)
-	{
-		error = read.error;
-		return false;
-	}
-	if (read.file.instanceCount > MAX_CULL_INSTANCES || read.file.groupCount > MAX_CULL_INSTANCES)
-	{
-		error = std::format("{} instances and {} groups exceed the cull capacity {}", read.file.instanceCount, read.file.groupCount, MAX_CULL_INSTANCES);
-		return false;
-	}
-	error = sgh::checkSceneMatch(read.file, scene);
+	sgh::File file;
+	error = scenebounds::acceptHierarchy(bytes, scene, file);
 	if (!error.empty())
 	{
 		return false;
 	}
 
-	sghRuntime = std::move(read.file);
+	sghRuntime = std::move(file);
 	sghReady = true;
 	++sghVersion;
 	TC_LOG(std::format("[SpatialHierarchy] runtime: {} instances, {} groups, {} nodes", sghRuntime.instanceCount, sghRuntime.groupCount, sghRuntime.nodeCount).c_str());
@@ -485,35 +411,6 @@ bool world::loadCurrentMap(const std::string& filePath)
 bool world::saveCurrentMap(const std::string& filePath)
 {
 	return worldload::saveMap(filePath, *this);
-}
-
-bool world::buildSpatialHierarchy(const std::string& filePath)
-{
-	const std::vector<sgh::WorldBounds> scene = gatherSceneBounds(objects, objectNum);
-
-	const sgh::BuildResult r = bakeHierarchy(scene);
-	if (!r.ok)
-	{
-		TC_LOG_ERROR(std::format("[SpatialHierarchy] build failed: {}", r.error).c_str());
-		return false;
-	}
-
-	if (!writeHierarchyBytes(filePath, r.bytes))
-	{
-		return false;
-	}
-
-	TC_LOG(std::format("[SpatialHierarchy] wrote '{}': {} instances, {} levels, {} groups, {} nodes, hash {:016x}",
-		filePath, r.stats.instanceCount, r.stats.levelCount, r.stats.groupCount, r.stats.nodeCount, r.contentHash).c_str());
-
-	std::string reason;
-	if (!adoptHierarchy(r.bytes, scene, reason))
-	{
-		TC_LOG_ERROR(std::format("[SpatialHierarchy] built hierarchy rejected: {}", reason).c_str());
-		return false;
-	}
-
-	return true;
 }
 
 void world::clearMap()

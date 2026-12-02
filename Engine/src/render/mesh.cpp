@@ -118,9 +118,9 @@ namespace msh
             newData->getData()->lodNum = 1;
             newData->getData()->lodData.push_back(lodInfos(1, 36, { 36 }));
 
-            newData->getData()->boundData.halfExtent[msh::AXIS_X] = 1.0f;
-            newData->getData()->boundData.halfExtent[msh::AXIS_Y] = 1.0f;
-            newData->getData()->boundData.halfExtent[msh::AXIS_Z] = 1.0f;
+            newData->getData()->boundData.halfExtent[msh::AXIS_X] = CUBE_HALF_EXTENT[AXIS_X];
+            newData->getData()->boundData.halfExtent[msh::AXIS_Y] = CUBE_HALF_EXTENT[AXIS_Y];
+            newData->getData()->boundData.halfExtent[msh::AXIS_Z] = CUBE_HALF_EXTENT[AXIS_Z];
 
             newData->getData()->boundData.radius = 1.0f;
 
@@ -145,7 +145,7 @@ namespace msh
         {
             mesh* newData = new mesh(MESH_SPHERE);
             
-            buf::loadFiletoMesh("data/asset/model/sphere.obj", newData->getData(), MESH_SPHERE);
+            buf::loadFiletoMesh(std::string(DATA_ROOT) + MODEL_OBJ_PATH[MESH_SPHERE], newData->getData(), MESH_SPHERE);
             
             meshes[MESH_SPHERE] = newData;
         }
@@ -153,7 +153,7 @@ namespace msh
 		{
 			mesh* newData = new mesh(MESH_BUNNY);
             
-			buf::loadFiletoMesh("data/asset/model/bunny.obj", newData->getData(), MESH_BUNNY);
+			buf::loadFiletoMesh(std::string(DATA_ROOT) + MODEL_OBJ_PATH[MESH_BUNNY], newData->getData(), MESH_BUNNY);
 
 			meshes[MESH_BUNNY] = newData;
 		}
@@ -177,9 +177,9 @@ namespace msh
             newMeshData->lodData[0].indexSize.push_back(192);
         }
 
-        newMeshData->boundData.halfExtent[msh::AXIS_X] = 256.0f;
-        newMeshData->boundData.halfExtent[msh::AXIS_Y] = 128.0f;
-        newMeshData->boundData.halfExtent[msh::AXIS_Z] = 256.0f;
+        newMeshData->boundData.halfExtent[msh::AXIS_X] = TERRAIN_HALF_EXTENT[AXIS_X];
+        newMeshData->boundData.halfExtent[msh::AXIS_Y] = TERRAIN_HALF_EXTENT[AXIS_Y];
+        newMeshData->boundData.halfExtent[msh::AXIS_Z] = TERRAIN_HALF_EXTENT[AXIS_Z];
 
         newMeshData->boundData.radius = 256.0f;
 

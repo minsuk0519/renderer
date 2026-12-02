@@ -80,10 +80,10 @@
     <ClInclude Include="include\world\world_load.hpp">
       <Filter>world</Filter>
     </ClInclude>
-    <ClInclude Include="include\world\spatial_hierarchy.hpp">
+    <ClInclude Include="include\world\scene_bounds.hpp">
       <Filter>world</Filter>
     </ClInclude>
-    <ClInclude Include="include\world\sgh_bake.hpp">
+    <ClInclude Include="include\world\spatial_hierarchy.hpp">
       <Filter>world</Filter>
     </ClInclude>
     <ClInclude Include="include\world\sgh_format.hpp">
@@ -209,7 +209,7 @@
     <ClCompile Include="src\world\world_load.cpp">
       <Filter>world</Filter>
     </ClCompile>
-    <ClCompile Include="src\world\sgh_bake.cpp">
+    <ClCompile Include="src\world\scene_bounds.cpp">
       <Filter>world</Filter>
     </ClCompile>
     <ClCompile Include="src\world\sgh_format.cpp">

@@ -1,4 +1,4 @@
-#include <world/sgh_bake.hpp>
+#include <sgh_bake.hpp>
 #include "sgh_internal.hpp"
 #include <system/logger.hpp>
 

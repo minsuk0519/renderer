@@ -7,6 +7,7 @@
 #include <system/jsonhelper.hpp>
 #include <system/logger.hpp>
 #include <system/config.hpp>
+#include <algorithm>
 #include <format>
 
 bool worldload::parseMapFile(const std::string& filePath, worldMapJson& outMap)
@@ -41,6 +42,44 @@ bool worldload::writeMapFile(const std::string& filePath, const worldMapJson& ma
 	return writeJsonFileOpts<glz::opts{.prettify = true}>(map, filePath);
 }
 
+std::string worldload::entityRejectReason(const mapEntityJson& entity)
+{
+	if (entity.mesh >= msh::MESH_END)
+	{
+		return std::format("Entity '{}': mesh index {} out of range", entity.name, entity.mesh);
+	}
+
+	if (entity.pso >= render::PSO_END)
+	{
+		return std::format("Entity '{}': PSO index {} out of range", entity.name, entity.pso);
+	}
+
+	return {};
+}
+
+std::vector<size_t> worldload::loadableEntityIndices(const worldMapJson& map)
+{
+	const size_t limit = (std::min)(map.entities.size(), static_cast<size_t>(MAX_OBJECTS));
+	std::vector<size_t> indices;
+	indices.reserve(limit);
+	for (size_t i = 0; i < limit; ++i)
+	{
+		if (entityRejectReason(map.entities[i]).empty())
+		{
+			indices.push_back(i);
+		}
+	}
+	TC_ASSERT(indices.size() <= limit);
+	return indices;
+}
+
+void worldload::applyEntityTransform(const mapTransformJson& source, transform& target)
+{
+	target.setPosition(DirectX::XMVECTOR{ source.position[0], source.position[1], source.position[2] });
+	target.setScale(DirectX::XMVECTOR{ source.scale[0], source.scale[1], source.scale[2] });
+	target.setRotation(DirectX::XMVECTOR{ source.rotation[0], source.rotation[1], source.rotation[2] });
+}
+
 bool worldload::loadMap(const std::string& filePath, world& target)
 {
 	worldMapJson mapData;
@@ -59,20 +98,16 @@ bool worldload::loadMap(const std::string& filePath, world& target)
 
 	for (size_t i = 0; i < mapData.entities.size() && i < MAX_OBJECTS; ++i)
 	{
+		const std::string reason = entityRejectReason(mapData.entities[i]);
+		if (!reason.empty())
+		{
+			TC_LOG_ERROR(reason.c_str());
+		}
+	}
+
+	for (const size_t i : loadableEntityIndices(mapData))
+	{
 		const mapEntityJson& entity = mapData.entities[i];
-
-		// Validate indices before use
-		if (entity.mesh >= msh::MESH_END)
-		{
-			TC_LOG_ERROR(std::format("Entity '{}': mesh index {} out of range", entity.name, entity.mesh).c_str());
-			continue;
-		}
-
-		if (entity.pso >= render::PSO_END)
-		{
-			TC_LOG_ERROR(std::format("Entity '{}': PSO index {} out of range", entity.name, entity.pso).c_str());
-			continue;
-		}
 
 		object* obj = target.objects + target.objectNum;
 
@@ -82,10 +117,7 @@ bool worldload::loadMap(const std::string& filePath, world& target)
 		obj->setMaterial(entity.material.metal, entity.material.roughness);
 		obj->setAlbedo(entity.material.albedo[0], entity.material.albedo[1], entity.material.albedo[2]);
 
-		// Set transform
-		obj->getTransform()->setPosition(DirectX::XMVECTOR{ entity.transform.position[0], entity.transform.position[1], entity.transform.position[2] });
-		obj->getTransform()->setScale(DirectX::XMVECTOR{ entity.transform.scale[0], entity.transform.scale[1], entity.transform.scale[2] });
-		obj->getTransform()->setRotation(DirectX::XMVECTOR{ entity.transform.rotation[0], entity.transform.rotation[1], entity.transform.rotation[2] });
+		applyEntityTransform(entity.transform, *obj->getTransform());
 
 		++target.objectNum;
 	}

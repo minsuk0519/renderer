@@ -6,6 +6,7 @@
 #include <system/defines.hpp>
 
 class world;
+struct transform;
 
 struct mapTransformJson
 {
@@ -50,4 +51,8 @@ namespace worldload
 
 	bool loadMap(const std::string& filePath, world& target);
 	bool saveMap(const std::string& filePath, const world& source);
+
+	std::string entityRejectReason(const mapEntityJson& entity);
+	std::vector<size_t> loadableEntityIndices(const worldMapJson& map);
+	void applyEntityTransform(const mapTransformJson& source, transform& target);
 }

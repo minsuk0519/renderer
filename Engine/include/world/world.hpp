@@ -53,7 +53,6 @@ public:
 	void guiLevelEditor();
 	bool loadCurrentMap(const std::string& filePath);
 	bool saveCurrentMap(const std::string& filePath);
-	bool buildSpatialHierarchy(const std::string& filePath);
 	void clearMap();
 
 	uint envIndex = 0;
