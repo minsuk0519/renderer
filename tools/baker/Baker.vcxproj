@@ -116,6 +116,7 @@
     <ClInclude Include="include\mesh_recon.hpp" />
     <ClInclude Include="include\lod_builder.hpp" />
     <ClInclude Include="include\mesh_recon_cli.hpp" />
+    <ClInclude Include="external\meshoptimizer\clusterlod.h" />
     <ClInclude Include="external\meshoptimizer\meshoptimizer.h" />
   </ItemGroup>
   <ItemGroup>
@@ -136,6 +137,10 @@
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
+    <ClCompile Include="external\meshoptimizer\indexanalyzer.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
     <ClCompile Include="external\meshoptimizer\indexcodec.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
@@ -144,7 +149,15 @@
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
-    <ClCompile Include="external\meshoptimizer\overdrawanalyzer.cpp">
+    <ClCompile Include="external\meshoptimizer\meshletcodec.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="external\meshoptimizer\meshletutils.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="external\meshoptimizer\opacitymap.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
@@ -152,7 +165,19 @@
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
+    <ClCompile Include="external\meshoptimizer\partition.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
     <ClCompile Include="external\meshoptimizer\quantization.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="external\meshoptimizer\rasterizer.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
+    <ClCompile Include="external\meshoptimizer\remesher.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
@@ -168,7 +193,7 @@
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
-    <ClCompile Include="external\meshoptimizer\vcacheanalyzer.cpp">
+    <ClCompile Include="external\meshoptimizer\tangentspace.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
@@ -181,10 +206,6 @@
       <SDLCheck>false</SDLCheck>
     </ClCompile>
     <ClCompile Include="external\meshoptimizer\vertexfilter.cpp">
-      <WarningLevel>TurnOffAllWarnings</WarningLevel>
-      <SDLCheck>false</SDLCheck>
-    </ClCompile>
-    <ClCompile Include="external\meshoptimizer\vfetchanalyzer.cpp">
       <WarningLevel>TurnOffAllWarnings</WarningLevel>
       <SDLCheck>false</SDLCheck>
     </ClCompile>
