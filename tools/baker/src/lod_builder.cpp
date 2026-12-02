@@ -78,6 +78,31 @@ namespace meshrecon
 			maxs[2] = greaterOf(maxs[2], greaterOf(greaterOf(a.pz, b.pz), c.pz));
 		}
 
+		BoxBounds triangleBox(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices)
+		{
+			const bool inRange = indicesInRange(indices, vertices.size());
+			TC_CONDITION(inRange, "[Baker] triangleBox received an index out of range");
+			if (!inRange || indices.size() < INDICES_PER_TRIANGLE)
+			{
+				return BoxBounds{};
+			}
+
+			float mins[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+			float maxs[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			for (size_t i = 0; i + INDICES_PER_TRIANGLE <= indices.size(); i += INDICES_PER_TRIANGLE)
+			{
+				accumulateTriangleBox(vertices[indices[i]], vertices[indices[i + 1]], vertices[indices[i + 2]], mins, maxs);
+			}
+
+			BoxBounds box;
+			for (size_t axis = 0; axis < 3; ++axis)
+			{
+				box.center[axis] = (mins[axis] + maxs[axis]) * 0.5f;
+				box.halfExtent[axis] = (maxs[axis] - mins[axis]) * 0.5f;
+			}
+			return box;
+		}
+
 		SphereBounds clusterBounds(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const float error)
 		{
 			const meshopt_Bounds bounds = meshopt_computeClusterBounds(indices.data(), indices.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex));
@@ -589,27 +614,770 @@ namespace meshrecon
 	{
 		for (Cluster& cluster : chain.clusters)
 		{
-			const bool inRange = indicesInRange(cluster.indices, vertices.size());
-			TC_CONDITION(inRange, "[Baker] computeClusterBoxes received a cluster index out of range");
-			if (!inRange || cluster.indices.size() < INDICES_PER_TRIANGLE)
+			cluster.box = triangleBox(vertices, cluster.indices);
+		}
+	}
+
+	namespace
+	{
+		static_assert(sizeof(DagSphere) == 4 * sizeof(float));
+
+		constexpr unsigned int DAG_SIMPLIFY_OPTIONS = static_cast<unsigned int>(meshopt_SimplifySparse) | static_cast<unsigned int>(meshopt_SimplifyErrorAbsolute) | static_cast<unsigned int>(meshopt_SimplifyErrorClamped);
+		constexpr uint32_t NO_PARTITION_OWNER = UINT32_MAX;
+		constexpr uint32_t SHARED_PARTITION_OWNER = UINT32_MAX - 1;
+
+		struct DagWork
+		{
+			std::vector<uint32_t> indices;
+			DagSphere sphere;
+			float error = 0.f;
+			int64_t lod0Cluster = -1;
+			uint32_t childGroup = 0;
+		};
+
+		using PartitionBuckets = std::vector<std::vector<size_t>>;
+
+		DagSphere toDagSphere(const meshopt_Bounds& bounds)
+		{
+			DagSphere result;
+			result.center[0] = bounds.center[0];
+			result.center[1] = bounds.center[1];
+			result.center[2] = bounds.center[2];
+			result.radius = bounds.radius;
+			return result;
+		}
+
+		DagSphere ownBounds(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices)
+		{
+			return toDagSphere(meshopt_computeClusterBounds(indices.data(), indices.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex)));
+		}
+
+		DagSphere memberBounds(const std::vector<DagWork>& members)
+		{
+			TC_ASSERT(!members.empty());
+
+			std::vector<DagSphere> spheres;
+			spheres.reserve(members.size());
+			for (const DagWork& member : members)
 			{
-				cluster.box = BoxBounds{};
-				continue;
+				spheres.push_back(member.sphere);
+			}
+			return toDagSphere(meshopt_computeSphereBounds(spheres.front().center, spheres.size(), sizeof(DagSphere), &spheres.front().radius, sizeof(DagSphere)));
+		}
+
+		std::string checkDagSeed(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params)
+		{
+			std::string paramError;
+			if (!validateLodBuildParams(params, paramError))
+			{
+				return paramError;
+			}
+			if (vertices.empty())
+			{
+				return "mesh has no vertices";
+			}
+			if (chain.levels.empty())
+			{
+				return "LOD chain has no levels";
 			}
 
-			float mins[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
-			float maxs[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-			for (size_t i = 0; i + INDICES_PER_TRIANGLE <= cluster.indices.size(); i += INDICES_PER_TRIANGLE)
+			const LodLevel& lodZero = chain.levels.front();
+			if (lodZero.clusterOffset != 0)
 			{
-				accumulateTriangleBox(vertices[cluster.indices[i]], vertices[cluster.indices[i + 1]], vertices[cluster.indices[i + 2]], mins, maxs);
+				return std::format("LOD 0 offset {} is not 0", lodZero.clusterOffset);
+			}
+			if (lodZero.clusterCount == 0)
+			{
+				return "LOD 0 has no clusters";
+			}
+			if (lodZero.clusterCount > chain.clusters.size())
+			{
+				return std::format("LOD 0 cluster count {} exceeds the cluster array ({})", lodZero.clusterCount, chain.clusters.size());
 			}
 
-			for (size_t axis = 0; axis < 3; ++axis)
+			for (size_t i = 0; i < lodZero.clusterCount; ++i)
 			{
-				cluster.box.center[axis] = (mins[axis] + maxs[axis]) * 0.5f;
-				cluster.box.halfExtent[axis] = (maxs[axis] - mins[axis]) * 0.5f;
+				const std::vector<uint32_t>& indices = chain.clusters[i].indices;
+				if (indices.empty() || indices.size() % INDICES_PER_TRIANGLE != 0 || !indicesInRange(indices, vertices.size()))
+				{
+					return std::format("LOD 0 cluster {} has invalid indices", i);
+				}
+			}
+			return std::string();
+		}
+
+		std::vector<DagWork> seedWork(const std::vector<ClusterVertex>& vertices, const LodChain& chain)
+		{
+			const size_t leafCount = chain.levels.front().clusterCount;
+			std::vector<DagWork> work(leafCount);
+			for (size_t i = 0; i < leafCount; ++i)
+			{
+				work[i].indices = chain.clusters[i].indices;
+				work[i].sphere = ownBounds(vertices, work[i].indices);
+				work[i].error = 0.f;
+				work[i].lod0Cluster = static_cast<int64_t>(i);
+			}
+			return work;
+		}
+
+		size_t emitGroup(ClusterDag& dag, const std::vector<ClusterVertex>& vertices, const uint32_t level, const DagSphere& bounds, const float error, const std::vector<DagWork>& members)
+		{
+			const size_t groupId = dag.groups.size();
+
+			DagGroup group;
+			group.level = level;
+			group.bounds = bounds;
+			group.error = error;
+			group.clusterCount = static_cast<uint32_t>(members.size());
+
+			if (level == 0)
+			{
+				group.clusterOffset = static_cast<uint32_t>(dag.leaves.size());
+				for (const DagWork& member : members)
+				{
+					TC_ASSERT(member.lod0Cluster >= 0);
+					dag.leaves.push_back(DagLeaf{ static_cast<uint32_t>(groupId), static_cast<uint32_t>(member.lod0Cluster) });
+				}
+			}
+			else
+			{
+				group.clusterOffset = static_cast<uint32_t>(dag.clusters.size());
+				for (const DagWork& member : members)
+				{
+					DagCluster cluster;
+					cluster.indices = member.indices;
+					cluster.group = static_cast<uint32_t>(groupId);
+					cluster.childGroup = member.childGroup;
+					cluster.bounds = ownBounds(vertices, cluster.indices);
+					cluster.box = triangleBox(vertices, cluster.indices);
+					dag.clusters.push_back(std::move(cluster));
+				}
+			}
+
+			dag.groups.push_back(group);
+			return groupId;
+		}
+
+		bool partitionPending(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& remap, const std::vector<DagWork>& pending, PartitionBuckets& buckets, std::string& error)
+		{
+			if (pending.size() <= DAG_PARTITION_SIZE)
+			{
+				buckets.assign(1, std::vector<size_t>(pending.size()));
+				std::iota(buckets.front().begin(), buckets.front().end(), static_cast<size_t>(0));
+				return true;
+			}
+
+			std::vector<uint32_t> remappedIndices;
+			std::vector<unsigned int> counts;
+			counts.reserve(pending.size());
+			for (const DagWork& item : pending)
+			{
+				counts.push_back(static_cast<unsigned int>(item.indices.size()));
+				for (const uint32_t index : item.indices)
+				{
+					remappedIndices.push_back(remap[index]);
+				}
+			}
+
+			std::vector<unsigned int> partitionOf(pending.size());
+			const size_t partitionCount = meshopt_partitionClusters(partitionOf.data(), remappedIndices.data(), remappedIndices.size(), counts.data(), counts.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex), DAG_PARTITION_SIZE);
+
+			buckets.assign(partitionCount, std::vector<size_t>());
+			for (size_t i = 0; i < partitionOf.size(); ++i)
+			{
+				if (partitionOf[i] >= partitionCount)
+				{
+					error = std::format("cluster partition id {} is out of range (partition count {})", partitionOf[i], partitionCount);
+					return false;
+				}
+				buckets[partitionOf[i]].push_back(i);
+			}
+			return true;
+		}
+
+		void lockSharedBorders(std::vector<unsigned char>& locks, const std::vector<uint32_t>& remap, const PartitionBuckets& buckets, const std::vector<DagWork>& pending)
+		{
+			std::vector<uint32_t> owner(locks.size(), NO_PARTITION_OWNER);
+			for (size_t partitionId = 0; partitionId < buckets.size(); ++partitionId)
+			{
+				for (const size_t member : buckets[partitionId])
+				{
+					for (const uint32_t index : pending[member].indices)
+					{
+						const uint32_t position = remap[index];
+						TC_ASSERT(position < owner.size());
+						if (owner[position] == NO_PARTITION_OWNER)
+						{
+							owner[position] = static_cast<uint32_t>(partitionId);
+						}
+						else if (owner[position] != static_cast<uint32_t>(partitionId))
+						{
+							owner[position] = SHARED_PARTITION_OWNER;
+						}
+					}
+				}
+			}
+
+			for (size_t i = 0; i < locks.size(); ++i)
+			{
+				locks[i] = static_cast<unsigned char>(owner[remap[i]] == SHARED_PARTITION_OWNER ? 1 : 0);
 			}
 		}
+
+		bool buildNextLevel(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& remap, const std::vector<DagWork>& pending, const uint32_t level, const uint32_t clusterTriangles, ClusterDag& dag, std::vector<unsigned char>& locks, std::vector<DagWork>& next, std::string& error)
+		{
+			PartitionBuckets buckets;
+			if (!partitionPending(vertices, remap, pending, buckets, error))
+			{
+				return false;
+			}
+			lockSharedBorders(locks, remap, buckets, pending);
+
+			for (const std::vector<size_t>& bucket : buckets)
+			{
+				if (bucket.empty())
+				{
+					continue;
+				}
+				if (dag.groups.size() >= UINT32_MAX)
+				{
+					error = "cluster DAG group count overflows 32 bits";
+					return false;
+				}
+
+				std::vector<DagWork> members;
+				std::vector<uint32_t> merged;
+				float groupError = 0.f;
+				for (const size_t id : bucket)
+				{
+					members.push_back(pending[id]);
+					merged.insert(merged.end(), pending[id].indices.begin(), pending[id].indices.end());
+					groupError = greaterOf(groupError, pending[id].error);
+				}
+
+				const DagSphere groupBounds = memberBounds(members);
+				const size_t mergedTriangles = merged.size() / INDICES_PER_TRIANGLE;
+				const size_t targetCount = static_cast<size_t>(static_cast<float>(mergedTriangles) * DAG_SIMPLIFY_RATIO) * INDICES_PER_TRIANGLE;
+
+				std::vector<uint32_t> lod(merged.size());
+				float simplifyError = 0.f;
+				const float normalWeights[3] = { 0.5f, 0.5f, 0.5f };
+				const size_t lodCount = meshopt_simplifyWithAttributes(lod.data(), merged.data(), merged.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex), normalsOf(vertices), sizeof(ClusterVertex), normalWeights, 3, locks.data(), targetCount, FLT_MAX, DAG_SIMPLIFY_OPTIONS, &simplifyError);
+				lod.resize(lodCount);
+
+				const bool stuck = lod.empty() || static_cast<float>(lod.size()) > static_cast<float>(merged.size()) * SIMPLIFY_STUCK_RATIO;
+				if (stuck)
+				{
+					emitGroup(dag, vertices, level, groupBounds, FLT_MAX, members);
+					continue;
+				}
+
+				groupError = greaterOf(groupError, simplifyError);
+				std::vector<Cluster> pieces = clusterize(vertices, lod, clusterTriangles);
+				if (pieces.empty())
+				{
+					error = "re-splitting a simplified cluster group produced no clusters";
+					return false;
+				}
+
+				const size_t groupId = emitGroup(dag, vertices, level, groupBounds, groupError, members);
+				for (Cluster& piece : pieces)
+				{
+					DagWork work;
+					work.indices = std::move(piece.indices);
+					work.sphere = groupBounds;
+					work.error = groupError;
+					work.lod0Cluster = -1;
+					work.childGroup = static_cast<uint32_t>(groupId);
+					next.push_back(std::move(work));
+				}
+			}
+			return true;
+		}
+
+		bool insideSphere(const ClusterVertex& vertex, const DagSphere& sphere)
+		{
+			const double dx = static_cast<double>(vertex.px) - static_cast<double>(sphere.center[0]);
+			const double dy = static_cast<double>(vertex.py) - static_cast<double>(sphere.center[1]);
+			const double dz = static_cast<double>(vertex.pz) - static_cast<double>(sphere.center[2]);
+			const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+			return distance <= static_cast<double>(sphere.radius) * SPHERE_RELATIVE_TOLERANCE + SPHERE_ABSOLUTE_TOLERANCE;
+		}
+
+		bool isTerminalError(const float error)
+		{
+			return error == FLT_MAX;
+		}
+
+		std::vector<const std::vector<uint32_t>*> memberIndexLists(const ClusterDag& dag, const LodChain& chain, const DagGroup& group)
+		{
+			std::vector<const std::vector<uint32_t>*> lists;
+			lists.reserve(group.clusterCount);
+			for (size_t k = 0; k < group.clusterCount; ++k)
+			{
+				const size_t record = static_cast<size_t>(group.clusterOffset) + k;
+				if (group.level == 0)
+				{
+					lists.push_back(&chain.clusters[dag.leaves[record].lod0Cluster].indices);
+				}
+				else
+				{
+					lists.push_back(&dag.clusters[record].indices);
+				}
+			}
+			return lists;
+		}
+
+		std::string checkDagLeaves(const LodChain& chain, const ClusterDag& dag)
+		{
+			const size_t lodZeroCount = chain.levels.front().clusterCount;
+			if (lodZeroCount > chain.clusters.size())
+			{
+				return std::format("LOD 0 cluster count {} exceeds the cluster array", lodZeroCount);
+			}
+			if (dag.leaves.size() != lodZeroCount)
+			{
+				return std::format("leaf count {} does not match LOD 0 cluster count {}", dag.leaves.size(), lodZeroCount);
+			}
+
+			std::vector<uint8_t> seen(lodZeroCount, 0);
+			for (size_t i = 0; i < dag.leaves.size(); ++i)
+			{
+				const DagLeaf& leaf = dag.leaves[i];
+				if (leaf.lod0Cluster >= lodZeroCount)
+				{
+					return std::format("leaf {} references LOD 0 cluster {} out of range", i, leaf.lod0Cluster);
+				}
+				if (seen[leaf.lod0Cluster] != 0)
+				{
+					return std::format("LOD 0 cluster {} is referenced by more than one leaf", leaf.lod0Cluster);
+				}
+				seen[leaf.lod0Cluster] = 1;
+				if (leaf.group >= dag.groups.size())
+				{
+					return std::format("leaf {} group {} is out of range", i, leaf.group);
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkDagStructure(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params, const ClusterDag& dag)
+		{
+			if (dag.groups.empty())
+			{
+				return "no groups";
+			}
+			if (chain.levels.empty())
+			{
+				return "LOD chain has no levels";
+			}
+
+			std::string violation = checkDagLeaves(chain, dag);
+			if (!violation.empty())
+			{
+				return violation;
+			}
+
+			for (size_t i = 0; i < chain.levels.front().clusterCount; ++i)
+			{
+				const std::vector<uint32_t>& lodZeroIndices = chain.clusters[i].indices;
+				if (lodZeroIndices.empty() || lodZeroIndices.size() % INDICES_PER_TRIANGLE != 0 || !indicesInRange(lodZeroIndices, vertices.size()))
+				{
+					return std::format("LOD 0 cluster {} has invalid indices", i);
+				}
+			}
+
+			const size_t maxClusterIndices = static_cast<size_t>(params.clusterTriangles) * INDICES_PER_TRIANGLE;
+			for (size_t i = 0; i < dag.clusters.size(); ++i)
+			{
+				const DagCluster& cluster = dag.clusters[i];
+				const std::vector<uint32_t>& indices = cluster.indices;
+				if (indices.empty() || indices.size() % INDICES_PER_TRIANGLE != 0 || indices.size() > maxClusterIndices)
+				{
+					return std::format("cluster {} has an invalid index count {}", i, indices.size());
+				}
+				if (!indicesInRange(indices, vertices.size()))
+				{
+					return std::format("cluster {} references a vertex out of range", i);
+				}
+
+				std::vector<uint32_t> unique = indices;
+				std::ranges::sort(unique);
+				const size_t uniqueCount = static_cast<size_t>(std::ranges::unique(unique).begin() - unique.begin());
+				if (uniqueCount > meshletVertexLimit(params.clusterTriangles))
+				{
+					return std::format("cluster {} uses {} vertices (limit {})", i, uniqueCount, meshletVertexLimit(params.clusterTriangles));
+				}
+				if (cluster.group >= dag.groups.size() || cluster.childGroup >= dag.groups.size())
+				{
+					return std::format("cluster {} group {} or childGroup {} is out of range", i, cluster.group, cluster.childGroup);
+				}
+			}
+			return std::string();
+		}
+
+		template <typename Record>
+		std::string checkGroupRange(const std::vector<Record>& records, const DagGroup& group, const size_t groupId, size_t& cursor)
+		{
+			if (group.clusterCount < 1)
+			{
+				return std::format("group {} is empty", groupId);
+			}
+			if (group.clusterOffset != cursor)
+			{
+				return std::format("group {} offset {} is not contiguous (expected {})", groupId, group.clusterOffset, cursor);
+			}
+			if (static_cast<size_t>(group.clusterOffset) + group.clusterCount > records.size())
+			{
+				return std::format("group {} range runs past its record list", groupId);
+			}
+			for (size_t i = cursor; i < cursor + group.clusterCount; ++i)
+			{
+				if (records[i].group != groupId)
+				{
+					return std::format("record {} of group {} belongs to group {}", i, groupId, records[i].group);
+				}
+			}
+			cursor += group.clusterCount;
+			return std::string();
+		}
+
+		std::string checkDagRanges(const ClusterDag& dag)
+		{
+			size_t leafCursor = 0;
+			size_t clusterCursor = 0;
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				const DagGroup& group = dag.groups[g];
+				const std::string violation = group.level == 0 ? checkGroupRange(dag.leaves, group, g, leafCursor) : checkGroupRange(dag.clusters, group, g, clusterCursor);
+				if (!violation.empty())
+				{
+					return violation;
+				}
+			}
+			if (leafCursor != dag.leaves.size() || clusterCursor != dag.clusters.size())
+			{
+				return "group ranges do not tile the leaf and cluster lists";
+			}
+			return std::string();
+		}
+
+		std::string checkDagLevels(const ClusterDag& dag)
+		{
+			if (dag.groups.front().level != 0)
+			{
+				return "first group is not at level 0";
+			}
+			for (size_t g = 1; g < dag.groups.size(); ++g)
+			{
+				const uint32_t previous = dag.groups[g - 1].level;
+				const uint32_t current = dag.groups[g].level;
+				if (current < previous || current > previous + 1)
+				{
+					return std::format("group {} level {} does not follow level {}", g, current, previous);
+				}
+			}
+			for (size_t i = 0; i < dag.clusters.size(); ++i)
+			{
+				const DagCluster& cluster = dag.clusters[i];
+				if (cluster.childGroup >= cluster.group)
+				{
+					return std::format("cluster {} childGroup {} is not before group {}", i, cluster.childGroup, cluster.group);
+				}
+				if (dag.groups[cluster.group].level != dag.groups[cluster.childGroup].level + 1)
+				{
+					return std::format("cluster {} group level {} is not childGroup level {} + 1", i, dag.groups[cluster.group].level, dag.groups[cluster.childGroup].level);
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkDagErrors(const ClusterDag& dag)
+		{
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				const float error = dag.groups[g].error;
+				if (!(error >= 0.f) || error > FLT_MAX)
+				{
+					return std::format("group {} has an invalid error {}", g, error);
+				}
+			}
+
+			std::vector<uint8_t> hasChildren(dag.groups.size(), 0);
+			for (size_t i = 0; i < dag.clusters.size(); ++i)
+			{
+				const DagCluster& cluster = dag.clusters[i];
+				const float childError = dag.groups[cluster.childGroup].error;
+				const float parentError = dag.groups[cluster.group].error;
+				if (isTerminalError(childError))
+				{
+					return std::format("cluster {} childGroup {} is terminal", i, cluster.childGroup);
+				}
+				if (childError > parentError)
+				{
+					return std::format("cluster {} error(childGroup {})={} > error(group {})={}", i, cluster.childGroup, childError, cluster.group, parentError);
+				}
+				hasChildren[cluster.childGroup] = 1;
+			}
+
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				if (!isTerminalError(dag.groups[g].error) && hasChildren[g] == 0)
+				{
+					return std::format("group {} has a finite error but produced no clusters", g);
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkDagBounds(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const ClusterDag& dag)
+		{
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				const DagGroup& group = dag.groups[g];
+				for (const std::vector<uint32_t>* indices : memberIndexLists(dag, chain, group))
+				{
+					for (const uint32_t index : *indices)
+					{
+						if (!insideSphere(vertices[index], group.bounds))
+						{
+							return std::format("group {} member vertex {} lies outside the group sphere", g, index);
+						}
+					}
+				}
+			}
+
+			for (size_t i = 0; i < dag.clusters.size(); ++i)
+			{
+				const DagCluster& cluster = dag.clusters[i];
+				for (const uint32_t index : cluster.indices)
+				{
+					if (!insideSphere(vertices[index], cluster.bounds))
+					{
+						return std::format("cluster {} vertex {} lies outside its bounding sphere", i, index);
+					}
+				}
+
+				const BoxBounds expected = triangleBox(vertices, cluster.indices);
+				for (size_t axis = 0; axis < 3; ++axis)
+				{
+					if (cluster.box.center[axis] != expected.center[axis] || cluster.box.halfExtent[axis] != expected.halfExtent[axis])
+					{
+						return std::format("cluster {} box does not match its vertices on axis {}", i, axis);
+					}
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkDagLevelBorders(const std::vector<uint32_t>& remap, const LodChain& chain, const ClusterDag& dag, const std::vector<std::vector<uint32_t>>& childPositions, const std::vector<size_t>& levelGroups)
+		{
+			constexpr int64_t NO_GROUP = -1;
+			std::vector<int64_t> owner(remap.size(), NO_GROUP);
+			std::vector<uint8_t> shared(remap.size(), 0);
+
+			for (const size_t g : levelGroups)
+			{
+				for (const std::vector<uint32_t>* indices : memberIndexLists(dag, chain, dag.groups[g]))
+				{
+					for (const uint32_t index : *indices)
+					{
+						const uint32_t position = remap[index];
+						if (owner[position] == NO_GROUP)
+						{
+							owner[position] = static_cast<int64_t>(g);
+						}
+						else if (owner[position] != static_cast<int64_t>(g))
+						{
+							shared[position] = 1;
+						}
+					}
+				}
+			}
+
+			for (const size_t g : levelGroups)
+			{
+				if (isTerminalError(dag.groups[g].error))
+				{
+					continue;
+				}
+				for (const std::vector<uint32_t>* indices : memberIndexLists(dag, chain, dag.groups[g]))
+				{
+					for (const uint32_t index : *indices)
+					{
+						const uint32_t position = remap[index];
+						if (shared[position] != 0 && !std::ranges::binary_search(childPositions[g], position))
+						{
+							return std::format("group {} drops locked border position {}", g, position);
+						}
+					}
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkDagCracks(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const ClusterDag& dag)
+		{
+			std::vector<uint32_t> remap(vertices.size());
+			meshopt_generatePositionRemap(remap.data(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex));
+
+			std::vector<std::vector<uint32_t>> childPositions(dag.groups.size());
+			for (const DagCluster& cluster : dag.clusters)
+			{
+				for (const uint32_t index : cluster.indices)
+				{
+					childPositions[cluster.childGroup].push_back(remap[index]);
+				}
+			}
+			for (std::vector<uint32_t>& positions : childPositions)
+			{
+				std::ranges::sort(positions);
+				positions.erase(std::ranges::unique(positions).begin(), positions.end());
+			}
+
+			std::vector<std::vector<size_t>> groupsByLevel(dagLevelCount(dag));
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				groupsByLevel[dag.groups[g].level].push_back(g);
+			}
+
+			for (const std::vector<size_t>& levelGroups : groupsByLevel)
+			{
+				const std::string violation = checkDagLevelBorders(remap, chain, dag, childPositions, levelGroups);
+				if (!violation.empty())
+				{
+					return violation;
+				}
+			}
+			return std::string();
+		}
+
+		std::string formatDagSection(const ClusterDag& dag)
+		{
+			size_t totalIndices = 0;
+			for (const DagCluster& cluster : dag.clusters)
+			{
+				totalIndices += cluster.indices.size();
+			}
+
+			std::string text;
+			text += std::format("\nCluster DAG version : {}\n", DAG_FORMAT_VERSION);
+			text += std::format("DAG Infos : {}, {}, {}, {}, {}\n", dagLevelCount(dag), dag.groups.size(), dag.leaves.size(), dag.clusters.size(), totalIndices);
+
+			text += "groups : \n";
+			for (const DagGroup& group : dag.groups)
+			{
+				text += std::format("{}, {}, {}, ({}, {}, {}), {}, {}\n", group.level, group.clusterOffset, group.clusterCount, group.bounds.center[0], group.bounds.center[1], group.bounds.center[2], group.bounds.radius, group.error);
+			}
+
+			text += "leaf clusters : \n";
+			for (const DagLeaf& leaf : dag.leaves)
+			{
+				text += std::format("{}, {}\n", leaf.group, leaf.lod0Cluster);
+			}
+
+			text += "clusters : \n";
+			for (const DagCluster& cluster : dag.clusters)
+			{
+				text += std::format("{}, {}, {}, ({}, {}, {}), {}, ({}, {}, {}), ({}, {}, {})\n", cluster.group, cluster.childGroup, cluster.indices.size(), cluster.bounds.center[0], cluster.bounds.center[1], cluster.bounds.center[2], cluster.bounds.radius, cluster.box.center[0], cluster.box.center[1], cluster.box.center[2], cluster.box.halfExtent[0], cluster.box.halfExtent[1], cluster.box.halfExtent[2]);
+			}
+
+			text += "indices : \n";
+			for (const DagCluster& cluster : dag.clusters)
+			{
+				for (size_t i = 0; i < cluster.indices.size(); ++i)
+				{
+					if (i > 0)
+					{
+						text += ", ";
+					}
+					text += std::to_string(cluster.indices[i]);
+				}
+				text += "\n";
+			}
+			return text;
+		}
+	}
+
+	uint32_t dagLevelCount(const ClusterDag& dag)
+	{
+		return dag.groups.empty() ? 0 : dag.groups.back().level + 1;
+	}
+
+	bool buildClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params, ClusterDag& out, std::string& error)
+	{
+		out = ClusterDag{};
+		error.clear();
+
+		error = checkDagSeed(vertices, chain, params);
+		if (!error.empty())
+		{
+			return false;
+		}
+
+		ClusterDag dag;
+		std::vector<DagWork> pending = seedWork(vertices, chain);
+
+		std::vector<uint32_t> remap(vertices.size());
+		meshopt_generatePositionRemap(remap.data(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex));
+		std::vector<unsigned char> locks(vertices.size(), 0);
+
+		uint32_t level = 0;
+		while (pending.size() > 1)
+		{
+			std::vector<DagWork> next;
+			if (!buildNextLevel(vertices, remap, pending, level, params.clusterTriangles, dag, locks, next, error))
+			{
+				return false;
+			}
+			pending = std::move(next);
+			++level;
+		}
+
+		if (pending.size() == 1)
+		{
+			emitGroup(dag, vertices, level, pending.front().sphere, FLT_MAX, pending);
+		}
+
+		out = std::move(dag);
+		return true;
+	}
+
+	std::string validateClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params)
+	{
+		const ClusterDag& dag = chain.dag;
+
+		std::string violation = checkDagStructure(vertices, chain, params, dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		violation = checkDagRanges(dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		violation = checkDagLevels(dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		violation = checkDagErrors(dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		violation = checkDagBounds(vertices, chain, dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		return checkDagCracks(vertices, chain, dag);
 	}
 
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, const size_t triangleCount, const LodBuildParams& params, const LodChain& chain)
@@ -632,6 +1400,15 @@ namespace meshrecon
 			if (!violation.empty())
 			{
 				return violation;
+			}
+		}
+
+		if (!chain.dag.groups.empty())
+		{
+			violation = validateClusterDag(vertices, chain, params);
+			if (!violation.empty())
+			{
+				return "DAG: " + violation;
 			}
 		}
 		return std::string();
@@ -703,6 +1480,11 @@ namespace meshrecon
 		for (const Cluster& cluster : chain.clusters)
 		{
 			text += std::to_string(cluster.indices.size()) + ", " + float3Text(cluster.self.center) + ", " + std::to_string(cluster.self.radius) + ", " + float3Text(cluster.box.center) + ", " + float3Text(cluster.box.halfExtent) + "\n";
+		}
+
+		if (!chain.dag.groups.empty())
+		{
+			text += formatDagSection(chain.dag);
 		}
 		return text;
 	}

@@ -16,6 +16,9 @@ namespace meshrecon
 	constexpr uint32_t MAX_CLUSTER_TRIANGLES = 64;
 	constexpr uint32_t CLUSTER_TRIANGLE_MULTIPLE = 4;
 	constexpr uint32_t MESHLET_VERTEX_LIMIT = 255;
+	constexpr uint32_t DAG_FORMAT_VERSION = 1;
+	constexpr uint32_t DAG_PARTITION_SIZE = 16;
+	constexpr float DAG_SIMPLIFY_RATIO = 0.5f;
 
 	struct ClusterVertex
 	{
@@ -55,10 +58,48 @@ namespace meshrecon
 		uint32_t clusterOffset = 0;
 	};
 
+	struct DagSphere
+	{
+		float center[3] = {};
+		float radius = 0.f;
+	};
+
+	struct DagGroup
+	{
+		uint32_t level = 0;
+		uint32_t clusterOffset = 0;
+		uint32_t clusterCount = 0;
+		DagSphere bounds;
+		float error = 0.f;
+	};
+
+	struct DagLeaf
+	{
+		uint32_t group = 0;
+		uint32_t lod0Cluster = 0;
+	};
+
+	struct DagCluster
+	{
+		std::vector<uint32_t> indices;
+		uint32_t group = 0;
+		uint32_t childGroup = 0;
+		DagSphere bounds;
+		BoxBounds box;
+	};
+
+	struct ClusterDag
+	{
+		std::vector<DagGroup> groups;
+		std::vector<DagLeaf> leaves;
+		std::vector<DagCluster> clusters;
+	};
+
 	struct LodChain
 	{
 		std::vector<Cluster> clusters;
 		std::vector<LodLevel> levels;
+		ClusterDag dag;
 	};
 
 	struct LodBuildParams
@@ -72,6 +113,9 @@ namespace meshrecon
 	std::vector<ClusterVertex> toClusterVertices(const PreparedMesh& mesh);
 	std::vector<uint32_t> flattenTriangles(const std::vector<Triangle>& triangles);
 	bool buildLodChain(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const LodBuildParams& params, LodChain& out, std::string& error);
+	bool buildClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params, ClusterDag& out, std::string& error);
+	std::string validateClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params);
+	uint32_t dagLevelCount(const ClusterDag& dag);
 	void computeClusterBoxes(const std::vector<ClusterVertex>& vertices, LodChain& chain);
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, size_t triangleCount, const LodBuildParams& params, const LodChain& chain);
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain);

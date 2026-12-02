@@ -543,6 +543,8 @@ int baker::runMesh(const meshrecon::Options& options, std::ostream& out, std::os
 	{
 		out << std::format("[Baker] mesh: lod {}: {} clusters, {} indices", i, result.chain.levels[i].clusterCount, result.chain.levels[i].indexCount) << '\n';
 	}
+	const meshrecon::ClusterDag& dag = result.chain.dag;
+	out << std::format("[Baker] mesh: DAG: {} groups, {} leaf clusters, {} simplified clusters, {} levels", dag.groups.size(), dag.leaves.size(), dag.clusters.size(), meshrecon::dagLevelCount(dag)) << '\n';
 	return exitCodeValue(ExitCode::Ok);
 }
 

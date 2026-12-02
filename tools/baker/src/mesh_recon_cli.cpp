@@ -56,6 +56,13 @@ namespace meshrecon
 				return false;
 			}
 
+			ClusterDag dag;
+			if (!buildClusterDag(vertices, result.chain, params, dag, error))
+			{
+				return false;
+			}
+			result.chain.dag = std::move(dag);
+
 			computeClusterBoxes(vertices, result.chain);
 			const std::string violation = validateLodChain(vertices, result.mesh.triangles.size(), params, result.chain);
 			if (!violation.empty())
