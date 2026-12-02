@@ -68,7 +68,7 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(SolutionDir)$(Configuration)-Validator\;$(SolutionDir)external\libs\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>SghBake.lib;Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -90,7 +90,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(SolutionDir)$(Configuration)-Validator\;$(SolutionDir)external\libs;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>SghBake.lib;Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Engine.lib;d3d12.lib;dxgi.lib;dxguid.lib;dxcompiler.lib;imgui\imgui.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -98,6 +98,23 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\*.test.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\tools\baker\src\baker_cli.cpp;..\tools\baker\src\mesh_recon.cpp;..\tools\baker\src\lod_builder.cpp;..\tools\baker\src\mesh_recon_cli.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)tools\baker\external\meshoptimizer;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <ObjectFileName>$(IntDir)baker\</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\tools\baker\src\sgh_bake.cpp">
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
+      <AdditionalIncludeDirectories>$(SolutionDir)Engine\src\world;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <ObjectFileName>$(IntDir)baker\</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\tools\baker\external\meshoptimizer\*.cpp">
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <ObjectFileName>$(IntDir)baker\meshoptimizer\</ObjectFileName>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)external\rapidcheck\src\**\*.cpp">
@@ -110,11 +127,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Engine\Engine.vcxproj">
       <Project>{69610f1e-f30e-4255-a949-8969dbbf416e}</Project>
-      <AdditionalProperties>EngineValidator=true</AdditionalProperties>
-      <LinkLibraryDependencies>false</LinkLibraryDependencies>
-    </ProjectReference>
-    <ProjectReference Include="..\tools\baker\SghBake.vcxproj">
-      <Project>{0e8c7917-c81b-4428-b1ca-1a7392673e1b}</Project>
       <AdditionalProperties>EngineValidator=true</AdditionalProperties>
       <LinkLibraryDependencies>false</LinkLibraryDependencies>
     </ProjectReference>
@@ -144,11 +156,5 @@
   </Target>
   <Target Name="CleanValidatorEngine" BeforeTargets="Clean" Condition="'$(BuildingInsideVisualStudio)'=='true'">
     <MSBuild Projects="$(MSBuildThisFileDirectory)..\Engine\Engine.vcxproj" Targets="Clean" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
-  </Target>
-  <Target Name="BuildValidatorSghBake" BeforeTargets="ResolveProjectReferences" AfterTargets="BuildValidatorEngine" Condition="'$(BuildingInsideVisualStudio)'=='true'">
-    <MSBuild Projects="$(MSBuildThisFileDirectory)..\tools\baker\SghBake.vcxproj" Targets="Build" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
-  </Target>
-  <Target Name="CleanValidatorSghBake" BeforeTargets="Clean" Condition="'$(BuildingInsideVisualStudio)'=='true'">
-    <MSBuild Projects="$(MSBuildThisFileDirectory)..\tools\baker\SghBake.vcxproj" Targets="Clean" Properties="Configuration=$(Configuration);Platform=$(Platform);SolutionDir=$(SolutionDir);EngineValidator=true" />
   </Target>
 </Project>

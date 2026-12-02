@@ -364,27 +364,64 @@ TEST(sghModuleRules_invariant_bake_lives_under_tools_baker_and_is_strict_fp)
             SGH_RULE_FAIL(std::format("../{} is missing (run Tests.exe from Game)", node));
         }
     }
-    std::string project;
-    if (!readText(repoRoot() / "tools/baker/SghBake.vcxproj", project))
+    for (const char* retired : { "tools/baker/SghBake.vcxproj", "tools/meshReconstructor/MeshRecon.vcxproj", "tools/meshReconstructor/meshReconstructor.vcxproj" })
     {
-        SGH_RULE_FAIL("cannot read ../tools/baker/SghBake.vcxproj");
+        if (repoFileExists(retired))
+        {
+            SGH_RULE_FAIL(std::format("../{} still exists; Baker.vcxproj is the only bake project", retired));
+        }
+    }
+    std::string project;
+    if (!readText(repoRoot() / "tools/baker/Baker.vcxproj", project))
+    {
+        SGH_RULE_FAIL("cannot read ../tools/baker/Baker.vcxproj");
         return;
     }
     if (project.find("<ClInclude Include=\"include\\sgh_bake.hpp\"") == std::string::npos)
     {
-        SGH_RULE_FAIL("SghBake.vcxproj does not list include\\sgh_bake.hpp");
+        SGH_RULE_FAIL("Baker.vcxproj does not list include\\sgh_bake.hpp");
     }
     const std::string block = clCompileBlock(project, "src\\sgh_bake.cpp");
     if (block.empty())
     {
-        SGH_RULE_FAIL("SghBake.vcxproj has no ClCompile entry for src\\sgh_bake.cpp");
+        SGH_RULE_FAIL("Baker.vcxproj has no ClCompile entry for src\\sgh_bake.cpp");
         return;
     }
-    expectStrictInBothConfigurations(block, "sgh_bake.cpp", "SghBake.vcxproj");
+    expectStrictInBothConfigurations(block, "sgh_bake.cpp", "Baker.vcxproj");
     if (project.find("ENGINE_VALIDATOR_ON=1") == std::string::npos || project.find("'$(EngineValidator)'=='true'") == std::string::npos)
     {
-        SGH_RULE_FAIL("SghBake.vcxproj has no EngineValidator flavor defining ENGINE_VALIDATOR_ON=1");
+        SGH_RULE_FAIL("Baker.vcxproj has no EngineValidator flavor defining ENGINE_VALIDATOR_ON=1");
     }
+    if (project.find("SghBake") != std::string::npos)
+    {
+        SGH_RULE_FAIL("Baker.vcxproj still references SghBake");
+    }
+    for (const char* meshSource : { "src\\mesh_recon.cpp", "src\\lod_builder.cpp", "src\\mesh_recon_cli.cpp" })
+    {
+        const std::string meshBlock = clCompileBlock(project, meshSource);
+        if (meshBlock.empty())
+        {
+            SGH_RULE_FAIL(std::format("Baker.vcxproj has no ClCompile entry for {}", meshSource));
+        }
+        else if (meshBlock.find("FloatingPointModel") != std::string::npos)
+        {
+            SGH_RULE_FAIL(std::format("{} must stay at the default /fp:precise in Baker.vcxproj", meshSource));
+        }
+    }
+
+    std::string tests;
+    if (!readText(repoRoot() / "Tests/Tests.vcxproj", tests))
+    {
+        SGH_RULE_FAIL("cannot read ../Tests/Tests.vcxproj");
+        return;
+    }
+    const std::string testsBlock = clCompileBlock(tests, "..\\tools\\baker\\src\\sgh_bake.cpp");
+    if (testsBlock.empty())
+    {
+        SGH_RULE_FAIL("Tests.vcxproj has no ClCompile entry for ..\\tools\\baker\\src\\sgh_bake.cpp");
+        return;
+    }
+    expectStrictInBothConfigurations(testsBlock, "sgh_bake.cpp", "Tests.vcxproj");
 }
 
 TEST(sghModuleRules_invariant_bake_format_runtime_include_direction)
