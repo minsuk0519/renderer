@@ -446,6 +446,14 @@ namespace sgh
 				{
 					return "key table slot is out of range";
 				}
+				if (file.keyToSlot[i].zero != 0)
+				{
+					return "key table padding is not zero";
+				}
+				if (file.slotKey[file.keyToSlot[i].slot] != file.keyToSlot[i].key)
+				{
+					return "key table disagrees with the slot key table";
+				}
 			}
 			if (!sameBoxBits(file.rootBox, rootContentBox(file)))
 			{

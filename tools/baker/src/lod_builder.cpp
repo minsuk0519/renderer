@@ -394,7 +394,7 @@ namespace meshrecon
 	std::vector<ClusterVertex> toClusterVertices(const PreparedMesh& mesh)
 	{
 		const bool sizesMatch = mesh.positions.size() == mesh.normals.size();
-		TC_CONDITION(sizesMatch, "[MeshRecon] toClusterVertices received mismatched position and normal counts");
+		TC_CONDITION(sizesMatch, "[Baker] toClusterVertices received mismatched position and normal counts");
 		if (!sizesMatch)
 		{
 			return std::vector<ClusterVertex>();
@@ -590,7 +590,7 @@ namespace meshrecon
 		for (Cluster& cluster : chain.clusters)
 		{
 			const bool inRange = indicesInRange(cluster.indices, vertices.size());
-			TC_CONDITION(inRange, "[MeshRecon] computeClusterBoxes received a cluster index out of range");
+			TC_CONDITION(inRange, "[Baker] computeClusterBoxes received a cluster index out of range");
 			if (!inRange || cluster.indices.size() < INDICES_PER_TRIANGLE)
 			{
 				cluster.box = BoxBounds{};

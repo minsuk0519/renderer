@@ -4508,6 +4508,17 @@ TEST(spatialHierarchy_fuzz_structural_mutations_rejected)
         m.keyToSlot[1].key = m.keyToSlot[0].key;
         mutations.push_back({ "key table has a duplicate key", m, "key table is not strictly increasing" });
     }
+    if (N >= 2)
+    {
+        sgh::File m = base;
+        m.keyToSlot[0].slot = m.keyToSlot[1].slot;
+        mutations.push_back({ "key table entry points at another key's slot", m, "key table disagrees with the slot key table" });
+    }
+    {
+        sgh::File m = base;
+        m.keyToSlot[0].zero = 1;
+        mutations.push_back({ "key table padding is non-zero", m, "key table padding is not zero" });
+    }
     {
         sgh::File m = base;
         m.groupSlotBegin[0] = 1;

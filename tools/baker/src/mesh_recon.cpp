@@ -607,7 +607,7 @@ namespace meshrecon
 			referenced[triangle.i2] = 1;
 		}
 		const bool allReferenced = std::ranges::all_of(referenced, [](const uint8_t flag) { return flag != 0; });
-		TC_CONDITION(allReferenced, "[MeshRecon] compactUnusedVertices left an unreferenced vertex");
+		TC_CONDITION(allReferenced, "[Baker] compactUnusedVertices left an unreferenced vertex");
 		return true;
 	}
 
@@ -658,7 +658,7 @@ namespace meshrecon
 		for (const Triangle& triangle : triangles)
 		{
 			const bool inRange = triangle.i0 < positions.size() && triangle.i1 < positions.size() && triangle.i2 < positions.size();
-			TC_CONDITION(inRange, "[MeshRecon] computeVertexNormals received an out-of-range triangle index");
+			TC_CONDITION(inRange, "[Baker] computeVertexNormals received an out-of-range triangle index");
 			if (!inRange)
 			{
 				continue;

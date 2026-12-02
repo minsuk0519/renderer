@@ -1,24 +1,114 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include "test_harness.hpp"
 
 #include <system/jsonhelper.hpp>
 
+#include <Windows.h>
+
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace
 {
     char* const sentinelPointer = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x1));
 
+    constexpr int LOCK_RETRY_ATTEMPTS = 200;
+    constexpr std::chrono::milliseconds LOCK_RETRY_DELAY{ 10 };
+
+    std::atomic<uint32_t> tempFileSequence{ 0 };
+
+    std::string uniqueTempFileName(const std::string& tag)
+    {
+        const uint32_t sequence = tempFileSequence.fetch_add(1);
+        return "rawfileread_test_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(sequence) + "_" + tag + ".bin";
+    }
+
+    bool isLockError(DWORD error)
+    {
+        return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+    }
+
+    bool isLockError(const std::error_code& ec)
+    {
+        return ec.category() == std::system_category() && isLockError(static_cast<DWORD>(ec.value()));
+    }
+
+    void waitForLockRelease()
+    {
+        std::this_thread::sleep_for(LOCK_RETRY_DELAY);
+    }
+
+    enum class probeOutcome
+    {
+        locked,
+        openable,
+        unopenable,
+    };
+
+    probeOutcome probeExclusiveOpen(const std::string& name)
+    {
+        const std::wstring widePath = std::filesystem::path(name).wstring();
+        const HANDLE probe = CreateFileW(widePath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (probe == INVALID_HANDLE_VALUE)
+        {
+            return isLockError(GetLastError()) ? probeOutcome::locked : probeOutcome::unopenable;
+        }
+        CloseHandle(probe);
+        return probeOutcome::openable;
+    }
+
+    int rawFileReadRetryingLocks(const std::string& name, char** data, uint bufferSize)
+    {
+        int size = -1;
+        bool failedWhileOpenable = false;
+        for (int attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; ++attempt)
+        {
+            size = rawFileRead(name, data, bufferSize);
+            if (size >= 0)
+            {
+                return size;
+            }
+            const probeOutcome outcome = probeExclusiveOpen(name);
+            if (outcome == probeOutcome::unopenable)
+            {
+                return size;
+            }
+            if (outcome == probeOutcome::openable)
+            {
+                if (failedWhileOpenable)
+                {
+                    return size;
+                }
+                failedWhileOpenable = true;
+                continue;
+            }
+            failedWhileOpenable = false;
+            waitForLockRelease();
+        }
+        return size;
+    }
+
     struct tempFile
     {
         std::filesystem::path path;
 
         explicit tempFile(const std::string& tag)
-            : path(std::filesystem::temp_directory_path() / ("rawfileread_test_" + tag + ".bin"))
+            : path(std::filesystem::temp_directory_path() / uniqueTempFileName(tag))
         {
             std::error_code ec;
             std::filesystem::remove(path, ec);
@@ -39,6 +129,11 @@ namespace
             if (!bytes.empty())
             {
                 out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            }
+            out.close();
+            if (!out.good())
+            {
+                throw std::runtime_error("tempFile write failed for " + path.string());
             }
         }
 
@@ -62,7 +157,7 @@ namespace
     readResult readFile(const std::string& name, uint bufferSize = 0)
     {
         readResult result;
-        result.size = rawFileRead(name, &result.data, bufferSize);
+        result.size = rawFileReadRetryingLocks(name, &result.data, bufferSize);
         return result;
     }
 }
@@ -273,7 +368,7 @@ TEST(rawFileRead_p3_idempotent_data_pointer_overwritten_even_when_previously_non
     good.writeFilled(4, 'p');
 
     char* data = nullptr;
-    const int firstSize = rawFileRead(good.str(), &data);
+    const int firstSize = rawFileReadRetryingLocks(good.str(), &data, 0);
     EXPECT_EQ(firstSize, 4);
     delete[] data;
 
@@ -297,7 +392,16 @@ TEST(rawFileRead_p1_invariant_default_cap_boundary_at_64_mebibytes)
     EXPECT_TRUE(over.data == nullptr);
 
     std::error_code ec;
-    std::filesystem::resize_file(file.path, cap, ec);
+    for (int attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; ++attempt)
+    {
+        ec.clear();
+        std::filesystem::resize_file(file.path, cap, ec);
+        if (!isLockError(ec))
+        {
+            break;
+        }
+        waitForLockRelease();
+    }
     EXPECT_FALSE(static_cast<bool>(ec));
 
     const readResult exact = readFile(file.str());
