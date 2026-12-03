@@ -220,6 +220,126 @@ bool dagSelected(clusterLodSelect sel, viewInfo view)
     return parentRefines && selfAcceptable;
 }
 
+struct dagBvhNode
+{
+    float3 center;
+    float radius;
+    float error;
+    uint a;
+    uint b;
+    float minOwnError;
+    bool leaf;
+    uint count;
+};
+
+dagBvhNode loadDagBvhNode(uint nodeIndex)
+{
+    uint byteOffset = DAG_BVH_HEADER_BYTES + nodeIndex * DAG_BVH_NODE_BYTES;
+    float4 data1 = asfloat(dagBvh.Load4(byteOffset));
+    uint4 data2 = dagBvh.Load4(byteOffset + 16);
+
+    dagBvhNode node;
+    node.center = data1.xyz;
+    node.radius = data1.w;
+    node.error = asfloat(data2.x);
+    node.a = data2.y;
+    node.b = data2.z;
+    node.minOwnError = asfloat(data2.w);
+    node.leaf = (data2.z & DAG_BVH_LEAF_BIT) != 0;
+    node.count = data2.z & ~DAG_BVH_LEAF_BIT;
+    return node;
+}
+
+bool sphereInFrustum(float3 center, float radius)
+{
+    float4x4 vp = proj.viewProj;
+    float4 planes[6] = { vp[3] + vp[0], vp[3] - vp[0], vp[3] + vp[1], vp[3] - vp[1], vp[2], vp[3] - vp[2] };
+
+    bool inside = true;
+    [unroll]
+    for(uint planeIdx = 0; planeIdx < 6; ++planeIdx)
+    {
+        float3 n = planes[planeIdx].xyz;
+        if(dot(n, center) + planes[planeIdx].w < -radius * length(n))
+        {
+            inside = false;
+        }
+    }
+
+    return inside;
+}
+
+bool dagBvhNodeVisible(dagBvhNode node, viewInfo view)
+{
+    float maxScale = max(view.scale.x, max(view.scale.y, view.scale.z));
+    float3 worldCenter = transformToWorld(view.scale, view.rotation, view.translate, node.center);
+    bool refines = node.error >= 3.0e38f || dagProjectedError(node.center, node.radius, node.error, view) > dagErrorThreshold * DAG_BVH_PRUNE_SLACK;
+    float frustumRadius = (node.radius * DAG_SPHERE_RELATIVE_TOLERANCE + DAG_SPHERE_ABSOLUTE_TOLERANCE) * maxScale;
+    float farDistance = max(length(worldCenter - proj.camPos) + frustumRadius, 1e-4f);
+    bool ownTooCoarse = node.minOwnError * maxScale / farDistance > dagErrorThreshold * DAG_BVH_OWN_SKIP_SLACK;
+    return refines && sphereInFrustum(worldCenter, frustumRadius) && !ownTooCoarse;
+}
+
+uint traverseDagBvh(uint nodeOffset, uint rootCount, uint lodIndex, uint packedEntry, uint objID, bool isPost)
+{
+    viewInfo view;
+    getViewInfo(objID, view);
+
+    uint emitted = 0;
+    uint stack[DAG_BVH_STACK_SIZE];
+    for(uint root = 0; root < rootCount; ++root)
+    {
+        uint top = 0;
+        stack[top] = nodeOffset + root;
+        ++top;
+
+        while(top > 0)
+        {
+            --top;
+            dagBvhNode node = loadDagBvhNode(stack[top]);
+            if(!dagBvhNodeVisible(node, view))
+            {
+                continue;
+            }
+
+            if(node.leaf)
+            {
+                uint base;
+                localClusterSize.InterlockedAdd(isPost ? (12 * 4) : 0, node.count, base);
+                emitted += node.count;
+                for(uint k = 0; k < node.count; ++k)
+                {
+                    if(base + k >= clusterMax)
+                    {
+                        break;
+                    }
+
+                    if(isPost)
+                    {
+                        outOccludedClusters.Store3((base + k) * 4 * 3, uint3(lodIndex, packedEntry, node.a + k));
+                    }
+                    else
+                    {
+                        localClusterOffsets.Store3((base + k) * 4 * 3, uint3(lodIndex, packedEntry, node.a + k));
+                    }
+                }
+            }
+            else
+            {
+                for(uint c = 0; c < node.count; ++c)
+                {
+                    if(top < DAG_BVH_STACK_SIZE)
+                    {
+                        stack[top] = node.a + c;
+                        ++top;
+                    }
+                }
+            }
+        }
+    }
+    return emitted;
+}
+
 [numthreads(1, 1, 1)]
 void initCluster_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint threadID : SV_GroupIndex )
 {
@@ -268,25 +388,50 @@ void uploadLocalObj_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPo
     uint clusterOffset = lod.clusterOffset;
     uint totalIndexSize = lod.indexSize;
 
-    uint waveTotal;
-    uint offset = waveCompactToBuffer(localClusterSize, isPost ? (12 * 4) : 0, clusterCount, waveTotal);
-
-    for(uint i = 0; i < clusterCount; ++i)
+    uint2 bvhHeader = uint2(0, 0);
+    if(meshIndex < MAX_MESHES)
     {
-        if(offset + i >= clusterMax)
-        {
-            break;
-        }
+        bvhHeader = dagBvh.Load2(meshIndex * 8);
+    }
+    bool useBvh = (packedID & 0x7) == mesh.lodNum && bvhHeader.y > 0;
 
-        if(isPost)
+    uint waveTotal;
+    uint offset = waveCompactToBuffer(localClusterSize, isPost ? (12 * 4) : 0, useBvh ? 0 : clusterCount, waveTotal);
+
+    uint emitted = 0;
+    if(useBvh)
+    {
+        emitted = traverseDagBvh(bvhHeader.x, bvhHeader.y, lodIndex, packedEntry, objID, isPost);
+    }
+    else
+    {
+        for(uint i = 0; i < clusterCount; ++i)
         {
-            outOccludedClusters.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
-        }
-        else
-        {
-            localClusterOffsets.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
+            if(offset + i >= clusterMax)
+            {
+                break;
+            }
+
+            if(isPost)
+            {
+                outOccludedClusters.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
+            }
+            else
+            {
+                localClusterOffsets.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
+            }
         }
     }
+
+#if CULL_STATS
+    uint skipped = (useBvh && clusterCount > emitted) ? clusterCount - emitted : 0;
+    uint skippedTotal = WaveActiveSum(skipped);
+    if(WaveIsFirstLane() && skippedTotal > 0)
+    {
+        uint prevSkipped;
+        debugStats.InterlockedAdd(6 * 4, skippedTotal, prevSkipped);
+    }
+#endif
 }
 
 [numthreads(CLUSTER_THREAD_NUM, 1, 1)]

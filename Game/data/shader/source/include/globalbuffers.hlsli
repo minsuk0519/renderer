@@ -17,6 +17,7 @@ ByteAddressBuffer clusterBounds : register(t58);
 ByteAddressBuffer viewInfos : register(t57);
 ByteAddressBuffer materialInfos : register(t56);
 ByteAddressBuffer clusterLodSelects : register(t55);
+ByteAddressBuffer dagBvh : register(t54);
 
 cbuffer cb_cmdBuf : register(b63)
 {

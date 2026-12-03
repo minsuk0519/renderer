@@ -1171,6 +1171,14 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_DAG_BVH_BUFFER, ubManager->dagBvhBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
+			uint uploadDagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &uploadDagThresholdBits);
+#if ENGINE_DEBUG_BUFFER
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
 
 			if (uploadObjDispatchCount > 0)
 			{
@@ -1398,6 +1406,14 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_DAG_BVH_BUFFER, ubManager->dagBvhBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
+			uint uploadPostDagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &uploadPostDagThresholdBits);
+#if ENGINE_DEBUG_BUFFER
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
 
 			if (uploadObjDispatchCount > 0)
 			{
@@ -1580,6 +1596,7 @@ void renderer::draw([[maybe_unused]] float dt)
 					cullStatsData.pass1.clusterSurvivors = slots[11];
 					cullStatsData.pass1.triCandidates = slots[12];
 					cullStatsData.pass1.triSurvivors = slots[13];
+					cullStatsData.pass1.clusterWalkSkipped = slots[14];
 
 					cullStatsData.pass2.clusterCandidates = slots[0];
 					cullStatsData.pass2.clusterFrustumCulled = slots[1];
@@ -1587,6 +1604,7 @@ void renderer::draw([[maybe_unused]] float dt)
 					cullStatsData.pass2.clusterSurvivors = slots[3];
 					cullStatsData.pass2.triCandidates = slots[4];
 					cullStatsData.pass2.triSurvivors = slots[5];
+					cullStatsData.pass2.clusterWalkSkipped = slots[6];
 
 					cullStatsData.instancesTotal = e_globWorld.objectNum;
 					cullStatsData.instancesPass1 = instCounts[0];
@@ -1605,11 +1623,11 @@ void renderer::draw([[maybe_unused]] float dt)
 
 					if ((clusterStatsFrameCounter % 60) == 0)
 					{
-						char statsLog[640];
+						char statsLog[768];
 						snprintf(statsLog, sizeof(statsLog),
-							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u groups=%u leaves=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
-							cullStatsData.pass1.clusterCandidates, cullStatsData.pass1.clusterFrustumCulled, cullStatsData.pass1.clusterOccluded, cullStatsData.pass1.clusterSurvivors, cullStatsData.pass1.triCandidates, cullStatsData.pass1.triSurvivors,
-							cullStatsData.pass2.clusterCandidates, cullStatsData.pass2.clusterFrustumCulled, cullStatsData.pass2.clusterOccluded, cullStatsData.pass2.clusterSurvivors, cullStatsData.pass2.triCandidates, cullStatsData.pass2.triSurvivors,
+							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u walkSkipped=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u walkSkipped=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u groups=%u leaves=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
+							cullStatsData.pass1.clusterCandidates, cullStatsData.pass1.clusterFrustumCulled, cullStatsData.pass1.clusterOccluded, cullStatsData.pass1.clusterSurvivors, cullStatsData.pass1.triCandidates, cullStatsData.pass1.triSurvivors, cullStatsData.pass1.clusterWalkSkipped,
+							cullStatsData.pass2.clusterCandidates, cullStatsData.pass2.clusterFrustumCulled, cullStatsData.pass2.clusterOccluded, cullStatsData.pass2.clusterSurvivors, cullStatsData.pass2.triCandidates, cullStatsData.pass2.triSurvivors, cullStatsData.pass2.clusterWalkSkipped,
 							cullStatsData.instancesTotal, cullStatsData.instancesPass1, cullStatsData.instancesPass2, cullStatsData.hzbActive ? 1u : 0u,
 							cullStatsData.groupsVisible, cullStatsData.leavesVisible,
 							cullStatsData.sghMembersPass1, cullStatsData.sghPass2Candidates, cullStatsData.sghGroupsDeferred);

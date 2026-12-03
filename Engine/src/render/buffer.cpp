@@ -256,6 +256,8 @@ namespace buf
         constexpr uint DAG_FORMAT_VERSION_SUPPORTED = 1;
         constexpr uint INDICES_PER_TRIANGLE_DAG = 3;
         constexpr size_t DAG_INFO_COUNT = 5;
+        constexpr uint DAG_BVH_FORMAT_VERSION_SUPPORTED = 1;
+        constexpr uint DAG_BVH_NO_GROUP_ID = 0xFFFFFFFFu;
 
         struct dagCursor
         {
@@ -298,6 +300,12 @@ namespace buf
                 }
                 position += static_cast<size_t>(ptr - first);
                 return position == text.size() || isSeparator(text[position]);
+            }
+
+            bool startsWithLabel(const std::string_view label)
+            {
+                skipSeparators();
+                return text.substr(position, label.size()) == label;
             }
 
             bool readFloat(float& out)
@@ -501,6 +509,11 @@ namespace buf
             return true;
         }
 
+        bool reachWithinSphereTolerance(const double reach, const float outerRadius)
+        {
+            return reach <= static_cast<double>(outerRadius) * static_cast<double>(DAG_SPHERE_RELATIVE_TOLERANCE) + static_cast<double>(DAG_SPHERE_ABSOLUTE_TOLERANCE);
+        }
+
         bool dagClustersValid(const meshDag& dag)
         {
             constexpr float terminalError = (std::numeric_limits<float>::max)();
@@ -522,6 +535,211 @@ namespace buf
                 }
             }
             return true;
+        }
+
+        bool dagGroupSpheresNested(const meshDag& dag)
+        {
+            for (const meshDagCluster& cluster : dag.clusters)
+            {
+                if (cluster.group >= dag.groups.size() || cluster.childGroup >= dag.groups.size())
+                {
+                    return false;
+                }
+                const meshDagGroup& group = dag.groups[cluster.group];
+                const meshDagGroup& child = dag.groups[cluster.childGroup];
+                const double dx = static_cast<double>(child.sphereCenter[0]) - static_cast<double>(group.sphereCenter[0]);
+                const double dy = static_cast<double>(child.sphereCenter[1]) - static_cast<double>(group.sphereCenter[1]);
+                const double dz = static_cast<double>(child.sphereCenter[2]) - static_cast<double>(group.sphereCenter[2]);
+                const double reach = std::sqrt(dx * dx + dy * dy + dz * dz) + static_cast<double>(child.sphereRadius);
+                if (!reachWithinSphereTolerance(reach, group.sphereRadius))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool readDagBvh(dagCursor& cursor, std::vector<meshDagBvhNode>& nodes, uint& width, uint& rootCount)
+        {
+            uint version = 0;
+            uint nodeCount = 0;
+            if (!cursor.expectLabel("Cluster BVH version :") || !cursor.readUint(version) || version != DAG_BVH_FORMAT_VERSION_SUPPORTED)
+            {
+                return false;
+            }
+            if (!cursor.expectLabel("BVH Infos :") || !cursor.readUint(width) || !cursor.readUint(rootCount) || !cursor.readUint(nodeCount) || !cursor.expectLabel("nodes :"))
+            {
+                return false;
+            }
+            if (width < 1 || width > DAG_BVH_MAX_WIDTH)
+            {
+                return false;
+            }
+
+            for (uint i = 0; i < nodeCount; ++i)
+            {
+                uint kind = 0;
+                uint a = 0;
+                uint b = 0;
+                float values[5] = {};
+                if (!cursor.readUint(kind) || !cursor.readUint(a) || !cursor.readUint(b) || !cursor.readFloats(5, values) || kind > 1)
+                {
+                    return false;
+                }
+
+                meshDagBvhNode node{};
+                if (kind == 1)
+                {
+                    if (b != 0)
+                    {
+                        return false;
+                    }
+                    node.group = a;
+                }
+                else
+                {
+                    node.childOffset = a;
+                    node.childCount = b;
+                }
+                node.sphereCenter[0] = values[0];
+                node.sphereCenter[1] = values[1];
+                node.sphereCenter[2] = values[2];
+                node.sphereRadius = values[3];
+                node.error = values[4];
+                nodes.push_back(node);
+            }
+            return true;
+        }
+
+        bool bvhNodeShapeValid(const meshDag& dag, const size_t index, const uint width)
+        {
+            const meshDagBvhNode& node = dag.bvhNodes[index];
+            if (!(node.error >= 0.0f) || !(node.sphereRadius >= 0.0f))
+            {
+                return false;
+            }
+
+            if (node.group != DAG_BVH_NO_GROUP_ID)
+            {
+                if (node.group >= dag.groups.size())
+                {
+                    return false;
+                }
+                const meshDagGroup& group = dag.groups[node.group];
+                const bool sameBounds = node.sphereCenter[0] == group.sphereCenter[0] && node.sphereCenter[1] == group.sphereCenter[1] && node.sphereCenter[2] == group.sphereCenter[2] && node.sphereRadius == group.sphereRadius;
+                return sameBounds && node.error == group.error;
+            }
+
+            if (node.childCount < 1 || node.childCount > width || node.childOffset < dag.levelCount)
+            {
+                return false;
+            }
+            return static_cast<uint64_t>(node.childOffset) + node.childCount <= dag.bvhNodes.size();
+        }
+
+        bool bvhChildBoundsValid(const meshDag& dag, const size_t index)
+        {
+            const meshDagBvhNode& node = dag.bvhNodes[index];
+            for (uint k = 0; k < node.childCount; ++k)
+            {
+                const meshDagBvhNode& child = dag.bvhNodes[static_cast<size_t>(node.childOffset) + k];
+                if (node.error < child.error)
+                {
+                    return false;
+                }
+                const double dx = static_cast<double>(child.sphereCenter[0]) - static_cast<double>(node.sphereCenter[0]);
+                const double dy = static_cast<double>(child.sphereCenter[1]) - static_cast<double>(node.sphereCenter[1]);
+                const double dz = static_cast<double>(child.sphereCenter[2]) - static_cast<double>(node.sphereCenter[2]);
+                const double reach = std::sqrt(dx * dx + dy * dy + dz * dz) + static_cast<double>(child.sphereRadius);
+                if (!reachWithinSphereTolerance(reach, node.sphereRadius))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool bvhTraversalValid(const meshDag& dag)
+        {
+            const size_t rootCount = dag.levelCount;
+            std::vector<uint> parentCount(dag.bvhNodes.size(), 0);
+            for (const meshDagBvhNode& node : dag.bvhNodes)
+            {
+                if (node.group == DAG_BVH_NO_GROUP_ID)
+                {
+                    for (uint k = 0; k < node.childCount; ++k)
+                    {
+                        ++parentCount[static_cast<size_t>(node.childOffset) + k];
+                    }
+                }
+            }
+            for (size_t i = 0; i < parentCount.size(); ++i)
+            {
+                if (parentCount[i] != (i < rootCount ? 0u : 1u))
+                {
+                    return false;
+                }
+            }
+
+            std::vector<uint8_t> visited(dag.bvhNodes.size(), 0);
+            std::vector<uint8_t> groupSeen(dag.groups.size(), 0);
+            size_t visitedCount = 0;
+            for (size_t root = 0; root < rootCount; ++root)
+            {
+                std::vector<std::pair<size_t, size_t>> stack;
+                stack.emplace_back(root, 0);
+                while (!stack.empty())
+                {
+                    const auto [index, depth] = stack.back();
+                    stack.pop_back();
+                    if (visited[index] != 0 || depth > DAG_BVH_MAX_DEPTH)
+                    {
+                        return false;
+                    }
+                    visited[index] = 1;
+                    ++visitedCount;
+
+                    const meshDagBvhNode& node = dag.bvhNodes[index];
+                    if (node.group != DAG_BVH_NO_GROUP_ID)
+                    {
+                        if (groupSeen[node.group] != 0 || dag.groups[node.group].level != root)
+                        {
+                            return false;
+                        }
+                        groupSeen[node.group] = 1;
+                        continue;
+                    }
+                    for (uint k = 0; k < node.childCount; ++k)
+                    {
+                        stack.emplace_back(static_cast<size_t>(node.childOffset) + k, depth + 1);
+                    }
+                }
+            }
+
+            return visitedCount == dag.bvhNodes.size() && std::ranges::all_of(groupSeen, [](const uint8_t seen) { return seen != 0; });
+        }
+
+        bool dagBvhValid(const meshDag& dag, const uint width, const uint rootCount)
+        {
+            if (rootCount != dag.levelCount || dag.bvhNodes.size() < rootCount || dag.bvhNodes.empty())
+            {
+                return false;
+            }
+            for (size_t i = 0; i < dag.bvhNodes.size(); ++i)
+            {
+                if (!bvhNodeShapeValid(dag, i, width))
+                {
+                    return false;
+                }
+            }
+            for (size_t i = 0; i < dag.bvhNodes.size(); ++i)
+            {
+                if (dag.bvhNodes[i].group == DAG_BVH_NO_GROUP_ID && !bvhChildBoundsValid(dag, i))
+                {
+                    return false;
+                }
+            }
+            return bvhTraversalValid(dag);
         }
 
         bool parseMeshDag(const std::string_view section, const meshInfoRecord& base, meshDag& out)
@@ -546,7 +764,16 @@ namespace buf
             parsed = parsed && readDagGroups(cursor, infos[1], dag.groups) && readDagLeaves(cursor, infos[2], dag.leaves) && readDagClusters(cursor, infos[3], dag.clusters) && readDagIndices(cursor, dag.clusters, dag.indices);
             dag.levelCount = infos[0];
 
-            parsed = parsed && dag.indices.size() == infos[4] && dagGroupsValid(dag) && dagLeavesValid(dag, base.lods.front().clusterCount) && dagClustersValid(dag);
+            uint bvhWidth = 0;
+            uint bvhRootCount = 0;
+            const bool hasBvh = parsed && cursor.startsWithLabel("Cluster BVH version :");
+            if (hasBvh)
+            {
+                parsed = readDagBvh(cursor, dag.bvhNodes, bvhWidth, bvhRootCount);
+            }
+
+            parsed = parsed && dag.indices.size() == infos[4] && dagGroupsValid(dag) && dagLeavesValid(dag, base.lods.front().clusterCount) && dagClustersValid(dag) && dagGroupSpheresNested(dag);
+            parsed = parsed && (!hasBvh || dagBvhValid(dag, bvhWidth, bvhRootCount));
             if (!parsed)
             {
                 return false;
@@ -555,6 +782,52 @@ namespace buf
             out = std::move(dag);
             return true;
         }
+    }
+
+    std::vector<float> dagBvhMinOwnErrors(const meshDag& dag)
+    {
+        constexpr float unsetError = (std::numeric_limits<float>::max)();
+        std::vector<float> groupMinOwn(dag.groups.size(), unsetError);
+        for (const meshDagCluster& cluster : dag.clusters)
+        {
+            if (cluster.group < dag.groups.size() && cluster.childGroup < dag.groups.size())
+            {
+                groupMinOwn[cluster.group] = (std::min)(groupMinOwn[cluster.group], dag.groups[cluster.childGroup].error);
+            }
+        }
+        for (size_t g = 0; g < groupMinOwn.size(); ++g)
+        {
+            if (dag.groups[g].level == 0 || groupMinOwn[g] == unsetError)
+            {
+                groupMinOwn[g] = 0.0f;
+            }
+        }
+
+        std::vector<float> nodeMinOwn(dag.bvhNodes.size(), 0.0f);
+        for (size_t i = dag.bvhNodes.size(); i-- > 0;)
+        {
+            const meshDagBvhNode& node = dag.bvhNodes[i];
+            if (node.group != DAG_BVH_NO_GROUP_ID)
+            {
+                nodeMinOwn[i] = node.group < groupMinOwn.size() ? groupMinOwn[node.group] : 0.0f;
+                continue;
+            }
+
+            TC_ASSERT(node.childOffset > i);
+            const bool childrenInRange = node.childOffset > i && static_cast<uint64_t>(node.childOffset) + node.childCount <= dag.bvhNodes.size();
+            if (!childrenInRange || node.childCount == 0)
+            {
+                nodeMinOwn[i] = 0.0f;
+                continue;
+            }
+            float minOwn = unsetError;
+            for (uint k = 0; k < node.childCount; ++k)
+            {
+                minOwn = (std::min)(minOwn, nodeMinOwn[static_cast<size_t>(node.childOffset) + k]);
+            }
+            nodeMinOwn[i] = minOwn;
+        }
+        return nodeMinOwn;
     }
 
     bool parseMeshInfoText(const std::string& text, meshInfoRecord& out)

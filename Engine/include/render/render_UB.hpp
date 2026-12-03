@@ -22,10 +22,12 @@ namespace render
 		buffer* clusterInfoBuffer = nullptr;
 		buffer* clusterBoundBuffer = nullptr;
 		buffer* clusterLodSelectBuffer = nullptr;
+		buffer* dagBvhBuffer = nullptr;
 
 		uint curVertexOffset = 0;
 		uint curLodOffset = 0;
 		uint curClusterOffset = 0;
+		uint curBvhNodeOffset = 0;
 		uint curIndexOffset = 0;
 
 		bool init();

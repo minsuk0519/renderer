@@ -2,6 +2,7 @@
 #include <system/logger.hpp>
 #include <system/jsonhelper.hpp>
 #include <system/gui.hpp>
+#include <system/config.hpp>
 #include <render/shader_defines.hpp>
 
 #include <d3d12shader.h>
@@ -12,7 +13,10 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <stack>
+#include <string>
+#include <vector>
 
 namespace shaders
 {
@@ -43,18 +47,31 @@ namespace shaders
 	bool compileShader(const std::wstring& filePath, LPCWSTR entry, LPCWSTR target, DxcBuffer source, Microsoft::WRL::ComPtr<IDxcResult>& pResults)
 	{
 		std::wstring path = filePath + L".cso";
-		LPCWSTR pszArgs[] =
+		const std::array<std::wstring, 5> defineStorage =
+		{
+			std::format(L"MAX_MESHES={}", MAX_MESHES),
+			std::format(L"DAG_BVH_HEADER_BYTES={}", DAG_BVH_HEADER_BYTES),
+			std::format(L"DAG_SPHERE_RELATIVE_TOLERANCE={}f", DAG_SPHERE_RELATIVE_TOLERANCE),
+			std::format(L"DAG_SPHERE_ABSOLUTE_TOLERANCE={}f", DAG_SPHERE_ABSOLUTE_TOLERANCE),
+			std::format(L"CULL_STATS={}", ENGINE_DEBUG_BUFFER ? 1 : 0),
+		};
+		std::vector<LPCWSTR> pszArgs =
 		{
 			path.c_str(),
 			L"-E", entry,
 			L"-T", target,
 			L"-Zs",                      // Enable debug information (slim format)
 		};
+		for (const std::wstring& define : defineStorage)
+		{
+			pszArgs.push_back(L"-D");
+			pszArgs.push_back(define.c_str());
+		}
 
 		HRESULT compileStatus = pCompiler->Compile(
 			&source,                // Source buffer.
-			pszArgs,                // Array of pointers to arguments.
-			_countof(pszArgs),      // Number of arguments.
+			pszArgs.data(),         // Array of pointers to arguments.
+			static_cast<UINT32>(pszArgs.size()), // Number of arguments.
 			pIncludeHandler.Get(),  // User-provided interface to handle #include directives (optional).
 			IID_PPV_ARGS(&pResults) // Compiler output status, buffer, and errors.
 		);

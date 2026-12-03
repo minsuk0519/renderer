@@ -79,6 +79,16 @@ namespace buf
 		float aabbHalfExtent[3] = {};
 	};
 
+	struct meshDagBvhNode
+	{
+		uint group = 0xFFFFFFFFu;
+		uint childOffset = 0;
+		uint childCount = 0;
+		float sphereCenter[3] = {};
+		float sphereRadius = 0.0f;
+		float error = 0.0f;
+	};
+
 	struct meshDag
 	{
 		uint levelCount = 0;
@@ -86,6 +96,7 @@ namespace buf
 		std::vector<meshDagLeaf> leaves;
 		std::vector<meshDagCluster> clusters;
 		std::vector<uint> indices;
+		std::vector<meshDagBvhNode> bvhNodes;
 	};
 
 	struct meshInfoRecord
@@ -98,6 +109,7 @@ namespace buf
 	};
 
 	bool parseMeshInfoText(const std::string& text, meshInfoRecord& out);
+	std::vector<float> dagBvhMinOwnErrors(const meshDag& dag);
 	bool meshDagIndicesInRange(const meshDag& dag, uint vertexCount);
 	bool uploadRangeValid(UINT64 capacity, uint offset, uint size);
 	bool alignArenaSize(UINT64 rawSize, uint& alignedSize);

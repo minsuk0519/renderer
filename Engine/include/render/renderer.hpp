@@ -153,6 +153,7 @@ private:
 		uint clusterSurvivors = 0;
 		uint triCandidates = 0;
 		uint triSurvivors = 0;
+		uint clusterWalkSkipped = 0;
 	};
 
 	struct cullStats

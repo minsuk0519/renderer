@@ -47,6 +47,19 @@ struct clusterLodSelect
 };
 static_assert(sizeof(clusterLodSelect) == 40);
 
+struct dagBvhGpuNode
+{
+	float center[3];
+	float radius;
+	float error;
+	uint a;
+	uint b;
+	float minOwnError;
+};
+static_assert(sizeof(dagBvhGpuNode) == 32);
+
+constexpr uint DAG_BVH_LEAF_BIT = 0x80000000u;
+
 namespace
 {
 	clusterLodSelect alwaysSelected()
@@ -72,6 +85,61 @@ namespace
 		select.parentCenter[2] = group.sphereCenter[2];
 		select.parentRadius = group.sphereRadius;
 		select.parentError = group.error;
+	}
+
+	std::string dagBvhSkipReason(const buf::meshDag& dag, const uint curBvhNodeOffset)
+	{
+		if (dag.bvhNodes.empty())
+		{
+			return "mesh has no BVH section";
+		}
+		if (dag.bvhNodes.size() < dag.levelCount || dag.levelCount == 0)
+		{
+			return "BVH has fewer nodes than DAG levels";
+		}
+		if (static_cast<uint64_t>(curBvhNodeOffset) + dag.bvhNodes.size() > MAX_DAG_BVH_NODES)
+		{
+			return "BVH node buffer has no room";
+		}
+		for (const buf::meshDagBvhNode& node : dag.bvhNodes)
+		{
+			if (node.group != 0xFFFFFFFFu && node.group < dag.groups.size() && dag.groups[node.group].clusterCount >= DAG_BVH_LEAF_BIT)
+			{
+				return "a BVH leaf group has too many clusters for the leaf bit";
+			}
+		}
+		return std::string();
+	}
+
+	std::vector<dagBvhGpuNode> makeDagBvhGpuNodes(const buf::meshDag& dag, const uint nodeOffset)
+	{
+		std::vector<dagBvhGpuNode> nodes(dag.bvhNodes.size());
+		const std::vector<float> minOwn = buf::dagBvhMinOwnErrors(dag);
+		TC_ASSERT(minOwn.size() == nodes.size());
+		for (size_t i = 0; i < nodes.size(); ++i)
+		{
+			const buf::meshDagBvhNode& source = dag.bvhNodes[i];
+			dagBvhGpuNode& node = nodes[i];
+			node.center[0] = source.sphereCenter[0];
+			node.center[1] = source.sphereCenter[1];
+			node.center[2] = source.sphereCenter[2];
+			node.radius = source.sphereRadius;
+			node.error = source.error;
+
+			if (source.group != 0xFFFFFFFFu)
+			{
+				const buf::meshDagGroup& group = dag.groups[source.group];
+				node.a = group.level == 0 ? group.clusterOffset : static_cast<uint>(dag.leaves.size()) + group.clusterOffset;
+				node.b = group.clusterCount | DAG_BVH_LEAF_BIT;
+			}
+			else
+			{
+				node.a = nodeOffset + source.childOffset;
+				node.b = source.childCount;
+			}
+			node.minOwnError = minOwn[i];
+		}
+		return nodes;
 	}
 
 	std::string dagUploadFailure(const meshData& mesh, const uint lodNum, const uint curLodOffset, const uint curClusterOffset, const uint curIndexOffset, const uint totalClusterCount, const uint objIndexCount, const uint objIndexBytes)
@@ -142,6 +210,7 @@ bool UBManager::init()
 	curVertexOffset = 0;
 	curLodOffset = 0;
 	curClusterOffset = 0;
+	curBvhNodeOffset = 0;
 
 	unifiedVertexBuffer = e_globBufAllocator.alloc(nullptr, UVB_MAX_SIZE, 3, buf::GBF_SRV);
 	unifiedIndexBuffer = e_globBufAllocator.alloc(nullptr, UIB_MAX_SIZE, 1, buf::GBF_SRV);
@@ -154,6 +223,7 @@ bool UBManager::init()
 	clusterInfoBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterInfo), 1, buf::GBF_SRV);
 	clusterBoundBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterbounddata), 1, buf::GBF_SRV);
 	clusterLodSelectBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterLodSelect), 1, buf::GBF_SRV);
+	dagBvhBuffer = e_globBufAllocator.alloc(nullptr, DAG_BVH_HEADER_BYTES + MAX_DAG_BVH_NODES * sizeof(dagBvhGpuNode), 1, buf::GBF_SRV);
 
 	if (!unifiedVertexBuffer) return false;
 	if (!unifiedIndexBuffer) return false;
@@ -163,6 +233,7 @@ bool UBManager::init()
 	if (!clusterInfoBuffer) return false;
 	if (!clusterBoundBuffer) return false;
 	if (!clusterLodSelectBuffer) return false;
+	if (!dagBvhBuffer) return false;
 
 	return true;
 }
@@ -206,6 +277,8 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		}
 
 		const bool hasDag = !meshdata->dag.groups.empty();
+		uint bvhHeader[2] = { 0, 0 };
+		std::vector<dagBvhGpuNode> bvhGpuNodes;
 		const uint dagClusterCount = hasDag ? static_cast<uint>(meshdata->dag.leaves.size() + meshdata->dag.clusters.size()) : 0;
 		const uint lodSlotCount = lodNum + (hasDag ? 1 : 0);
 		const uint uploadClusterCount = totalClusterCount + dagClusterCount;
@@ -312,6 +385,19 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 			++lodIndex;
 
 			TC_LOG(std::format("mesh {}: DAG slot {} uploaded: {} groups, {} leaves, {} clusters, {} indices", meshID, lodNum, dag.groups.size(), dag.leaves.size(), dag.clusters.size(), dag.indices.size()).c_str());
+
+			const std::string bvhSkipReason = dagBvhSkipReason(dag, curBvhNodeOffset);
+			if (bvhSkipReason.empty())
+			{
+				bvhGpuNodes = makeDagBvhGpuNodes(dag, curBvhNodeOffset);
+				bvhHeader[0] = curBvhNodeOffset;
+				bvhHeader[1] = dag.levelCount;
+				TC_LOG(std::format("mesh {}: DAG BVH uploaded: {} nodes, {} roots", meshID, bvhGpuNodes.size(), dag.levelCount).c_str());
+			}
+			else
+			{
+				TC_LOG_WARNING(std::format("mesh {}: DAG BVH skipped: {}", meshID, bvhSkipReason).c_str());
+			}
 		}
 
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList = getCmdQueue(QUEUE_COPY)->getCmdList();
@@ -364,6 +450,30 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
 		resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
 		TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
+
+		{
+			GPU_EVENT(cmdList.Get(), "Upload DAG BVH Header");
+
+			e_globRenderer.uploadGPUBuffer(cmdList, dagBvhBuffer, meshID * sizeof(bvhHeader), bvhHeader, sizeof(bvhHeader));
+		}
+		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
+		render::getCmdQueue(render::QUEUE_COPY)->flush();
+		resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
+		TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
+
+		if (!bvhGpuNodes.empty())
+		{
+			{
+				GPU_EVENT(cmdList.Get(), "Upload DAG BVH Nodes");
+
+				e_globRenderer.uploadGPUBuffer(cmdList, dagBvhBuffer, DAG_BVH_HEADER_BYTES + curBvhNodeOffset * sizeof(dagBvhGpuNode), bvhGpuNodes.data(), static_cast<uint>(bvhGpuNodes.size() * sizeof(dagBvhGpuNode)));
+			}
+			render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
+			render::getCmdQueue(render::QUEUE_COPY)->flush();
+			resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
+			TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
+			curBvhNodeOffset += static_cast<uint>(bvhGpuNodes.size());
+		}
 
 		delete[] clusterBounds;
 		delete[] lodInfos;
