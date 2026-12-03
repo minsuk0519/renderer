@@ -78,6 +78,7 @@ public:
 	bool hasPrevViewProj() const;
 	DirectX::XMMATRIX getViewProj() const;
 	DirectX::XMVECTOR getEyePosition() const;
+	float getFovYRadians() const;
 
 #if ENGINE_DEBUG_DEBUGCAM
 	void toggleDebugMode();

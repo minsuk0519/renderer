@@ -22,6 +22,7 @@
 #include <DirectXMath.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 
@@ -68,6 +69,21 @@ namespace renderGuiSetting
 	bool hzbCullEnabled = true;
 	bool clusterCullEnabled = true;
 	bool triCullEnabled = true;
+	float dagPixelError = DAG_DEFAULT_PIXEL_ERROR;
+}
+
+namespace
+{
+	float dagErrorThreshold()
+	{
+		const uint height = e_globWindow.height();
+		const camera* mainCam = e_globWorld.getMainCam();
+		if (mainCam == nullptr || height == 0 || !(renderGuiSetting::dagPixelError >= 0.0f))
+		{
+			return 0.0f;
+		}
+		return renderGuiSetting::dagPixelError * 2.0f * std::tan(mainCam->getFovYRadians() * 0.5f) / static_cast<float>(height);
+	}
 }
 
 void bindglobalBuffers()
@@ -142,7 +158,7 @@ bool renderer::init(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Micro
 
 	commandBuffer = e_globBufAllocator.alloc(nullptr, (MAX_OBJECTS * 2 + 1) * sizeof(uint) * 5, 1, buf::GBF_UAV | buf::GBF_CBV, 0);
 	objectConstBuffer = e_globBufAllocator.alloc(nullptr, consts::CONST_OBJ_SIZE * 256, 1, buf::GBF_CBV, 0);
-	localClusterOffsetBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint) * 2, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
+	localClusterOffsetBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint) * 3, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
 	localClusterSizeBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * 24, 1, buf::GBF_UAV, 0);
 	clusterIndirectionBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint), 1, buf::GBF_UAV | buf::GBF_SRV, 0);
 	occludedClusterBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint) * 3, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
@@ -556,6 +572,7 @@ void renderer::guiCullingToggles()
 	ImGui::Checkbox("HZB Cluster Occlusion", &renderGuiSetting::hzbCullEnabled);
 	ImGui::Checkbox("Cluster Culling", &renderGuiSetting::clusterCullEnabled);
 	ImGui::Checkbox("Triangle Culling", &renderGuiSetting::triCullEnabled);
+	gui::editfloat("DAG Error (px)", 1, &renderGuiSetting::dagPixelError, 0.0f, 64.0f);
 }
 
 void renderer::guiSetting()
@@ -1206,6 +1223,10 @@ void renderer::draw([[maybe_unused]] float dt)
 			uint clusterCullFlag = renderGuiSetting::clusterCullEnabled ? 1u : 0u;
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DEBUG, 1, &clusterCullFlag);
 
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
+			uint dagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &dagThresholdBits);
+
 #if ENGINE_DEBUG_BUFFER
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
 #endif // #if ENGINE_DEBUG_BUFFER
@@ -1435,6 +1456,10 @@ void renderer::draw([[maybe_unused]] float dt)
 
 			uint clusterCullPostFlag = renderGuiSetting::clusterCullEnabled ? 1u : 0u;
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DEBUG, 1, &clusterCullPostFlag);
+
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
+			uint dagThresholdPostBits = std::bit_cast<uint>(dagErrorThreshold());
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &dagThresholdPostBits);
 
 #if ENGINE_DEBUG_BUFFER
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);

@@ -32,6 +32,7 @@
 #define SRV_VIEWINFO_BUFFER			GET_HLSL_LOC_SRV(57)
 //t56 material
 #define SRV_MATERIAL_BUFFER			GET_HLSL_LOC_SRV(56)
+#define SRV_CLUSTER_LODSELECT_BUFFER	GET_HLSL_LOC_SRV(55)
 
 //b63 cmdBuf constants
 #define CBV_CMDBUFCONSTS			GET_HLSL_LOC_CBV(63)
@@ -147,6 +148,7 @@
 #define UAV_CULLING_DEBUG_STATS				GET_HLSL_LOC_UAV(7)
 //b1 cluster-cull debug toggle
 #define CBV_CULLING_DEBUG					GET_HLSL_LOC_CBV(1)
+#define CBV_CULLING_DAGLOD					GET_HLSL_LOC_CBV(4)
 //b2 triangle-cull debug toggle
 #define CBV_RASTER_DEBUG					GET_HLSL_LOC_CBV(2)
 //t2 GPU instance list (uploadLocalObj / uploadPostObj)

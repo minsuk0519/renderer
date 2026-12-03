@@ -134,6 +134,11 @@ transform* camera::getTransform() const
 	return transformPtr;
 }
 
+float camera::getFovYRadians() const
+{
+	return DirectX::XMConvertToRadians(FOV);
+}
+
 bool camera::hasPrevViewProj() const
 {
 	return prevViewProjValid;

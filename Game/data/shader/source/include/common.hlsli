@@ -103,6 +103,20 @@ void getClusterBoundFromBuffer(ByteAddressBuffer buffer, uint index, out cluster
     result.aabbhExtent = data3;
 }
 
+void getClusterLodSelect(uint index, out clusterLodSelect result)
+{
+    float4 data1 = asfloat(clusterLodSelects.Load4((CLUSTERLODSELECT_STRUCT_ELEMENT_SIZE * index + 0) * BUFFER_ELEMENT_SIZE));
+    float4 data2 = asfloat(clusterLodSelects.Load4((CLUSTERLODSELECT_STRUCT_ELEMENT_SIZE * index + 4) * BUFFER_ELEMENT_SIZE));
+    float2 data3 = asfloat(clusterLodSelects.Load2((CLUSTERLODSELECT_STRUCT_ELEMENT_SIZE * index + 8) * BUFFER_ELEMENT_SIZE));
+
+    result.selfCenter = data1.xyz;
+    result.selfRadius = data1.w;
+    result.parentCenter = data2.xyz;
+    result.parentRadius = data2.w;
+    result.selfError = data3.x;
+    result.parentError = data3.y;
+}
+
 void getClusterBound(uint index, out clusterBound result)
 {
     float4 data1 = asfloat(clusterBounds.Load4((CLUSTERBOUND_STRUCT_ELEMENT_SIZE * index + 0) * BUFFER_ELEMENT_SIZE));

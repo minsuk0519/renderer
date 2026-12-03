@@ -4,6 +4,9 @@
 #include <render/camera.hpp>
 #include <render/descriptorheap.hpp>
 #include <system/gui.hpp>
+#include <system/config.hpp>
+
+#include <algorithm>
 
 namespace obj
 {
@@ -33,6 +36,7 @@ bool object::reset(const msh::MESH_INDEX meshIdx, const uint psoIndex)
 	roughness = 0.5f;
 	albedo = DirectX::XMFLOAT4{ 1, 1, 1, 1 };
 	lod = 0;
+	useDag = true;
 	name.clear();
 
 	trans->setPosition({ 0, 0, 0 });
@@ -61,7 +65,22 @@ void object::submit(void* cbvLoc, uint localID)
 {
 	uint data = 0;
 
-	data = (localID << 16) | (getMeshIdx() << 3) | lod;
+	uint lodBits = 0;
+	if (meshPtr != nullptr && meshPtr->getData() != nullptr)
+	{
+		const meshData* lodSource = meshPtr->getData();
+		const uint lodNum = lodSource->lodNum;
+		if (useDag && !lodSource->dag.groups.empty())
+		{
+			lodBits = lodNum;
+		}
+		else if (lodNum > 0)
+		{
+			lodBits = (std::min)((std::min)(lod, lodNum - 1), MAX_LODS - 1);
+		}
+	}
+
+	data = (localID << 16) | (getMeshIdx() << 3) | lodBits;
 
 	memcpy(cbvLoc, &data, 4);
 }
@@ -133,6 +152,10 @@ void object::guiSetting()
     }
 
     const int maxLOD = meshPtr->getData()->lodNum;
+	if (!meshPtr->getData()->dag.groups.empty())
+	{
+		ImGui::Checkbox(("Use DAG##" + std::to_string(id)).c_str(), &useDag);
+	}
 	gui::editintwithrange("ForceLOD##" + std::to_string(id), reinterpret_cast<int *>(&lod), 0, maxLOD - 1);
 
 	meshEnumIndex = meshPtr->getId();

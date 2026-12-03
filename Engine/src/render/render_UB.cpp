@@ -4,6 +4,13 @@
 #include <render/mesh.hpp>
 
 #include <system/config.hpp>
+#include <system/logger.hpp>
+
+#include <algorithm>
+#include <cfloat>
+#include <cstdint>
+#include <format>
+#include <string>
 
 namespace render
 {
@@ -29,6 +36,107 @@ struct clusterInfo
 	uint indexOffset;
 };
 
+struct clusterLodSelect
+{
+	float selfCenter[3];
+	float selfRadius;
+	float parentCenter[3];
+	float parentRadius;
+	float selfError;
+	float parentError;
+};
+static_assert(sizeof(clusterLodSelect) == 40);
+
+namespace
+{
+	clusterLodSelect alwaysSelected()
+	{
+		clusterLodSelect select{};
+		select.parentError = FLT_MAX;
+		return select;
+	}
+
+	void assignSelfGroup(clusterLodSelect& select, const buf::meshDagGroup& group)
+	{
+		select.selfCenter[0] = group.sphereCenter[0];
+		select.selfCenter[1] = group.sphereCenter[1];
+		select.selfCenter[2] = group.sphereCenter[2];
+		select.selfRadius = group.sphereRadius;
+		select.selfError = group.error;
+	}
+
+	void assignParentGroup(clusterLodSelect& select, const buf::meshDagGroup& group)
+	{
+		select.parentCenter[0] = group.sphereCenter[0];
+		select.parentCenter[1] = group.sphereCenter[1];
+		select.parentCenter[2] = group.sphereCenter[2];
+		select.parentRadius = group.sphereRadius;
+		select.parentError = group.error;
+	}
+
+	std::string dagUploadFailure(const meshData& mesh, const uint lodNum, const uint curLodOffset, const uint curClusterOffset, const uint curIndexOffset, const uint totalClusterCount, const uint objIndexCount, const uint objIndexBytes)
+	{
+		const buf::meshDag& dag = mesh.dag;
+
+		if (static_cast<uint64_t>(objIndexBytes) != static_cast<uint64_t>(objIndexCount) * sizeof(uint))
+		{
+			return std::format("obj index count {} does not match the .info index total {}", objIndexBytes / sizeof(uint), objIndexCount);
+		}
+
+		if (lodNum + 1 > MAX_LODS)
+		{
+			return "lod count leaves no slot for the DAG in the 3-bit lod field";
+		}
+		if (curLodOffset + lodNum + 1 > MAX_MESHES_LOD)
+		{
+			return "lod info buffer has no room for the DAG slot";
+		}
+		if (mesh.lodData.empty() || lodNum == 0)
+		{
+			return "mesh has no LOD 0";
+		}
+
+		const uint lodZeroClusterCount = mesh.lodData[0].clusterNum;
+		const uint64_t dagClusterCount = static_cast<uint64_t>(dag.leaves.size()) + dag.clusters.size();
+		if (static_cast<uint64_t>(curClusterOffset) + totalClusterCount + dagClusterCount > static_cast<uint64_t>(MAX_OBJECTS) * MAX_MESHES_CLUSTERS)
+		{
+			return "cluster buffers have no room for the DAG clusters";
+		}
+		if ((static_cast<uint64_t>(curIndexOffset) + objIndexCount + dag.indices.size()) * sizeof(uint) > static_cast<uint64_t>(UIB_MAX_SIZE))
+		{
+			return "unified index buffer has no room for the DAG indices";
+		}
+		if (mesh.clusterBounds.size() < lodZeroClusterCount)
+		{
+			return "mesh has fewer cluster bounds than LOD 0 clusters";
+		}
+
+		for (const buf::meshDagLeaf& leaf : dag.leaves)
+		{
+			if (leaf.lod0Cluster >= lodZeroClusterCount || leaf.group >= dag.groups.size())
+			{
+				return "a DAG leaf references a LOD 0 cluster or group out of range";
+			}
+		}
+		for (const buf::meshDagCluster& cluster : dag.clusters)
+		{
+			if (cluster.indexCount > THREADS_NUM_CLUSTERS * 3)
+			{
+				return "a DAG cluster exceeds the rasterizer per-cluster triangle cap";
+			}
+			if (cluster.group >= dag.groups.size() || cluster.childGroup >= dag.groups.size())
+			{
+				return "a DAG cluster references a group out of range";
+			}
+			if (static_cast<uint64_t>(cluster.indexOffset) + cluster.indexCount > dag.indices.size())
+			{
+				return "a DAG cluster index range runs past the DAG index array";
+			}
+		}
+		return std::string();
+	}
+}
+
 bool UBManager::init()
 {
 	curVertexOffset = 0;
@@ -45,6 +153,7 @@ bool UBManager::init()
 	lodInfoBuffer = e_globBufAllocator.alloc(nullptr, MAX_MESHES_LOD * sizeof(lodInfo), 1, buf::GBF_SRV);
 	clusterInfoBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterInfo), 1, buf::GBF_SRV);
 	clusterBoundBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterbounddata), 1, buf::GBF_SRV);
+	clusterLodSelectBuffer = e_globBufAllocator.alloc(nullptr, MAX_OBJECTS * MAX_MESHES_CLUSTERS * sizeof(clusterLodSelect), 1, buf::GBF_SRV);
 
 	if (!unifiedVertexBuffer) return false;
 	if (!unifiedIndexBuffer) return false;
@@ -53,6 +162,7 @@ bool UBManager::init()
 	if (!lodInfoBuffer) return false;
 	if (!clusterInfoBuffer) return false;
 	if (!clusterBoundBuffer) return false;
+	if (!clusterLodSelectBuffer) return false;
 
 	return true;
 }
@@ -79,13 +189,37 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		const uint vertexSize = vertex->getElemSize();
 		curVertexOffset += vertexSize;
 
-		lodInfo* lodInfos = new lodInfo[lodNum];
-		clusterbounddata* clusterBounds = new clusterbounddata[totalClusterCount];
-		clusterInfo* clusterInfos = new clusterInfo[totalClusterCount];
+		uint objIndexCount = 0;
+		for (uint j = 0; j < lodNum; ++j)
+		{
+			objIndexCount += meshdata->lodData[j].totalIndicesCount;
+		}
+
+		if (!meshdata->dag.groups.empty())
+		{
+			const std::string failure = dagUploadFailure(*meshdata, lodNum, curLodOffset, curClusterOffset, curIndexOffset, totalClusterCount, objIndexCount, index->getHeader()->dataSize);
+			if (!failure.empty())
+			{
+				TC_LOG_WARNING(std::format("mesh {}: DAG rejected: {}", meshID, failure).c_str());
+				meshdata->dag = buf::meshDag{};
+			}
+		}
+
+		const bool hasDag = !meshdata->dag.groups.empty();
+		const uint dagClusterCount = hasDag ? static_cast<uint>(meshdata->dag.leaves.size() + meshdata->dag.clusters.size()) : 0;
+		const uint lodSlotCount = lodNum + (hasDag ? 1 : 0);
+		const uint uploadClusterCount = totalClusterCount + dagClusterCount;
+
+		lodInfo* lodInfos = new lodInfo[lodSlotCount];
+		clusterbounddata* clusterBounds = new clusterbounddata[uploadClusterCount];
+		clusterInfo* clusterInfos = new clusterInfo[uploadClusterCount];
+		clusterLodSelect* clusterSelects = new clusterLodSelect[uploadClusterCount];
+		std::fill(clusterSelects, clusterSelects + uploadClusterCount, alwaysSelected());
 		uint lodIndex = 0;
 		uint clusterIndex = 0;
 		const uint clusterInfoOffset =curClusterOffset * sizeof(clusterInfo);
 		const uint clusterBoundOffset =curClusterOffset * sizeof(clusterbounddata);
+		const uint clusterSelectOffset = curClusterOffset * sizeof(clusterLodSelect);
 		uint indexOffset = curIndexOffset;
 		uint totalIndexSize = 0;
 
@@ -132,6 +266,54 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 
 		curIndexOffset += totalIndexSize;
 
+		if (hasDag)
+		{
+			const buf::meshDag& dag = meshdata->dag;
+			const uint dagIndexBase = curIndexOffset;
+			uint dagClusterIndex = totalClusterCount;
+			uint dagIndexSize = 0;
+
+			for (const buf::meshDagLeaf& leaf : dag.leaves)
+			{
+				clusterInfos[dagClusterIndex] = clusterInfos[leaf.lod0Cluster];
+				clusterBounds[dagClusterIndex] = clusterBounds[leaf.lod0Cluster];
+				assignParentGroup(clusterSelects[dagClusterIndex], dag.groups[leaf.group]);
+				dagIndexSize += clusterInfos[dagClusterIndex].indexCount;
+				++dagClusterIndex;
+			}
+
+			for (const buf::meshDagCluster& cluster : dag.clusters)
+			{
+				clusterInfos[dagClusterIndex].indexCount = cluster.indexCount;
+				clusterInfos[dagClusterIndex].indexOffset = dagIndexBase + cluster.indexOffset;
+
+				clusterBounds[dagClusterIndex].sphere.center[0] = cluster.sphereCenter[0];
+				clusterBounds[dagClusterIndex].sphere.center[1] = cluster.sphereCenter[1];
+				clusterBounds[dagClusterIndex].sphere.center[2] = cluster.sphereCenter[2];
+				clusterBounds[dagClusterIndex].sphere.radius = cluster.sphereRadius;
+				clusterBounds[dagClusterIndex].aabb.center[0] = cluster.aabbCenter[0];
+				clusterBounds[dagClusterIndex].aabb.center[1] = cluster.aabbCenter[1];
+				clusterBounds[dagClusterIndex].aabb.center[2] = cluster.aabbCenter[2];
+				clusterBounds[dagClusterIndex].aabb.hExtent[0] = cluster.aabbHalfExtent[0];
+				clusterBounds[dagClusterIndex].aabb.hExtent[1] = cluster.aabbHalfExtent[1];
+				clusterBounds[dagClusterIndex].aabb.hExtent[2] = cluster.aabbHalfExtent[2];
+
+				assignSelfGroup(clusterSelects[dagClusterIndex], dag.groups[cluster.childGroup]);
+				assignParentGroup(clusterSelects[dagClusterIndex], dag.groups[cluster.group]);
+				dagIndexSize += cluster.indexCount;
+				++dagClusterIndex;
+			}
+
+			lodInfos[lodIndex].clusterCount = dagClusterCount;
+			lodInfos[lodIndex].clusterOffset = curClusterOffset;
+			lodInfos[lodIndex].indexSize = dagIndexSize;
+			curClusterOffset += dagClusterCount;
+			curIndexOffset += static_cast<uint>(dag.indices.size());
+			++lodIndex;
+
+			TC_LOG(std::format("mesh {}: DAG slot {} uploaded: {} groups, {} leaves, {} clusters, {} indices", meshID, lodNum, dag.groups.size(), dag.leaves.size(), dag.clusters.size(), dag.indices.size()).c_str());
+		}
+
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList = getCmdQueue(QUEUE_COPY)->getCmdList();
 		HRESULT resetHr = S_OK;
 		resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
@@ -148,17 +330,17 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		{
 			GPU_EVENT(cmdList.Get(), "Upload LodInfo");
 
-			e_globRenderer.uploadGPUBuffer(cmdList, lodInfoBuffer, curLodOffset * sizeof(lodInfo), lodInfos, lodNum * sizeof(lodInfo));
+			e_globRenderer.uploadGPUBuffer(cmdList, lodInfoBuffer, curLodOffset * sizeof(lodInfo), lodInfos, lodSlotCount * sizeof(lodInfo));
 		}
 		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
 		resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
 		TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
-		curLodOffset += lodNum;
+		curLodOffset += lodSlotCount;
 		{
 			GPU_EVENT(cmdList.Get(), "Upload ClusterInfo");
 
-			e_globRenderer.uploadGPUBuffer(cmdList, clusterInfoBuffer, clusterInfoOffset, clusterInfos, totalClusterCount * sizeof(clusterInfo));
+			e_globRenderer.uploadGPUBuffer(cmdList, clusterInfoBuffer, clusterInfoOffset, clusterInfos, uploadClusterCount * sizeof(clusterInfo));
 		}
 		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
@@ -167,7 +349,16 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		{
 			GPU_EVENT(cmdList.Get(), "Upload ClusterBounds");
 
-			e_globRenderer.uploadGPUBuffer(cmdList, clusterBoundBuffer, clusterBoundOffset, clusterBounds, totalClusterCount * sizeof(clusterbounddata));
+			e_globRenderer.uploadGPUBuffer(cmdList, clusterBoundBuffer, clusterBoundOffset, clusterBounds, uploadClusterCount * sizeof(clusterbounddata));
+		}
+		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
+		render::getCmdQueue(render::QUEUE_COPY)->flush();
+		resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
+		TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
+		{
+			GPU_EVENT(cmdList.Get(), "Upload ClusterLodSelect");
+
+			e_globRenderer.uploadGPUBuffer(cmdList, clusterLodSelectBuffer, clusterSelectOffset, clusterSelects, uploadClusterCount * sizeof(clusterLodSelect));
 		}
 		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
@@ -177,6 +368,7 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		delete[] clusterBounds;
 		delete[] lodInfos;
 		delete[] clusterInfos;
+		delete[] clusterSelects;
 
 		{
 			GPU_EVENT(cmdList.Get(), "Copy Vertex to UVB");
@@ -203,6 +395,19 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, mesh
 		}
 		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
+
+		if (hasDag)
+		{
+			resetHr = cmdList->Reset(getCmdQueue(QUEUE_COPY)->getAllocator().Get(), nullptr);
+			TC_CONDITION(SUCCEEDED(resetHr), "Failed to reset copy command list");
+			{
+				GPU_EVENT(cmdList.Get(), "Upload DAG Indices");
+
+				e_globRenderer.uploadGPUBuffer(cmdList, unifiedIndexBuffer, (meshIndexOffset + totalIndexSize) * sizeof(uint), meshdata->dag.indices.data(), static_cast<uint>(meshdata->dag.indices.size() * sizeof(uint)));
+			}
+			render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
+			render::getCmdQueue(render::QUEUE_COPY)->flush();
+		}
 	}
 }
 

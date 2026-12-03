@@ -58,6 +58,11 @@ cbuffer cb_rasterDebug : register(b2)
     uint triCullEnable;
 };
 
+cbuffer cb_dagLod : register(b4)
+{
+    float dagErrorThreshold;
+};
+
 cbuffer cb_sghCull : register(b3)
 {
     uint sghIsPost;
@@ -200,6 +205,21 @@ void loadBox(uint byteOffset, out float3 mn, out float3 mx)
     mx = asfloat(sghStatic.Load3(byteOffset + 12));
 }
 
+float dagProjectedError(float3 center, float radius, float error, viewInfo view)
+{
+    float s = max(view.scale.x, max(view.scale.y, view.scale.z));
+    float3 worldCenter = transformToWorld(view.scale, view.rotation, view.translate, center);
+    float distanceToSurface = max(length(worldCenter - proj.camPos) - radius * s, 1e-4f);
+    return error * s / distanceToSurface;
+}
+
+bool dagSelected(clusterLodSelect sel, viewInfo view)
+{
+    bool parentRefines = sel.parentError >= 3.0e38f || dagProjectedError(sel.parentCenter, sel.parentRadius, sel.parentError, view) > dagErrorThreshold;
+    bool selfAcceptable = dagProjectedError(sel.selfCenter, sel.selfRadius, sel.selfError, view) <= dagErrorThreshold;
+    return parentRefines && selfAcceptable;
+}
+
 [numthreads(1, 1, 1)]
 void initCluster_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint threadID : SV_GroupIndex )
 {
@@ -253,6 +273,11 @@ void uploadLocalObj_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPo
 
     for(uint i = 0; i < clusterCount; ++i)
     {
+        if(offset + i >= clusterMax)
+        {
+            break;
+        }
+
         if(isPost)
         {
             outOccludedClusters.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
@@ -293,7 +318,7 @@ void cullCluster_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
 
     uint clusterArgsIndex = (groupID.x * CLUSTER_THREAD_NUM + gtid.x);
 
-    uint localClusterSizeValue = isPost ? localClusterSize.Load(12 * 4) : localClusterSize.Load(0);
+    uint localClusterSizeValue = min(isPost ? localClusterSize.Load(12 * 4) : localClusterSize.Load(0), clusterMax);
 
     if(localClusterSizeValue <= clusterArgsIndex)
     {
@@ -338,12 +363,22 @@ void cullCluster_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
 //aabb culling
     bool vis = true;
     bool occludedByHZB = false;
+    bool dagRejected = false;
 
     if(valid)
     {
         float3 aabbLeftBottom = aabbCenter - aabbhExtent;
         viewInfo view;
         getViewInfo(objID, view);
+
+        clusterLodSelect lodSelect;
+        getClusterLodSelect(clusterOffset + clusterIndex, lodSelect);
+        if(!dagSelected(lodSelect, view))
+        {
+            vis = false;
+            dagRejected = true;
+        }
+
         float3 translate = view.translate;
         float3 scale = view.scale;
         float4 rotation = view.rotation;
@@ -357,7 +392,7 @@ void cullCluster_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
         up *= aabbhExtent.y * scale.y * 2.0f;
         forward *= aabbhExtent.z * scale.z * 2.0f;
 
-        if(!isPost && clusterCullEnable != 0)
+        if(vis && !isPost && clusterCullEnable != 0)
         {
             float4 startPos = mul(proj.viewProj, float4(LB, 1.0f));
             float4 debug = startPos;
@@ -403,7 +438,7 @@ void cullCluster_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
 
         if (!isPost)
         {
-            bool frustumCulled = valid && !vis && !occludedByHZB;
+            bool frustumCulled = valid && !vis && !occludedByHZB && !dagRejected;
             uint frustumCulledCount = WaveActiveCountBits(frustumCulled);
             if (WaveIsFirstLane() && frustumCulledCount > 0)
             {
