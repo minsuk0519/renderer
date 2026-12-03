@@ -17,6 +17,10 @@ namespace meshrecon
 	constexpr uint32_t CLUSTER_TRIANGLE_MULTIPLE = 4;
 	constexpr uint32_t MESHLET_VERTEX_LIMIT = 255;
 	constexpr uint32_t DAG_FORMAT_VERSION = 1;
+	constexpr uint32_t DAG_BVH_FORMAT_VERSION = 1;
+	constexpr uint32_t DAG_BVH_NODE_WIDTH = 8;
+	constexpr uint32_t DAG_BVH_MAX_DEPTH = 8;
+	constexpr uint32_t DAG_BVH_NO_GROUP = UINT32_MAX;
 	constexpr uint32_t DAG_PARTITION_SIZE = 16;
 	constexpr float DAG_SIMPLIFY_RATIO = 0.5f;
 
@@ -88,11 +92,21 @@ namespace meshrecon
 		BoxBounds box;
 	};
 
+	struct DagBvhNode
+	{
+		DagSphere bounds;
+		float error = 0.f;
+		uint32_t group = DAG_BVH_NO_GROUP;
+		uint32_t childOffset = 0;
+		uint32_t childCount = 0;
+	};
+
 	struct ClusterDag
 	{
 		std::vector<DagGroup> groups;
 		std::vector<DagLeaf> leaves;
 		std::vector<DagCluster> clusters;
+		std::vector<DagBvhNode> bvh;
 	};
 
 	struct LodChain
@@ -116,6 +130,7 @@ namespace meshrecon
 	bool buildClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params, ClusterDag& out, std::string& error);
 	std::string validateClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params);
 	uint32_t dagLevelCount(const ClusterDag& dag);
+	bool buildDagBvh(const ClusterDag& dag, std::vector<DagBvhNode>& out, std::string& error);
 	void computeClusterBoxes(const std::vector<ClusterVertex>& vertices, LodChain& chain);
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, size_t triangleCount, const LodBuildParams& params, const LodChain& chain);
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain);

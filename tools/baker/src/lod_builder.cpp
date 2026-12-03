@@ -904,6 +904,15 @@ namespace meshrecon
 			return distance <= static_cast<double>(sphere.radius) * SPHERE_RELATIVE_TOLERANCE + SPHERE_ABSOLUTE_TOLERANCE;
 		}
 
+		bool sphereEncloses(const DagSphere& outer, const DagSphere& inner)
+		{
+			const double dx = static_cast<double>(inner.center[0]) - static_cast<double>(outer.center[0]);
+			const double dy = static_cast<double>(inner.center[1]) - static_cast<double>(outer.center[1]);
+			const double dz = static_cast<double>(inner.center[2]) - static_cast<double>(outer.center[2]);
+			const double reach = std::sqrt(dx * dx + dy * dy + dz * dz) + static_cast<double>(inner.radius);
+			return reach <= static_cast<double>(outer.radius) * SPHERE_RELATIVE_TOLERANCE + SPHERE_ABSOLUTE_TOLERANCE;
+		}
+
 		bool isTerminalError(const float error)
 		{
 			return error == FLT_MAX;
@@ -1147,6 +1156,14 @@ namespace meshrecon
 				}
 			}
 
+			for (const DagCluster& cluster : dag.clusters)
+			{
+				if (!sphereEncloses(dag.groups[cluster.group].bounds, dag.groups[cluster.childGroup].bounds))
+				{
+					return std::format("group {} sphere does not enclose childGroup {} sphere", cluster.group, cluster.childGroup);
+				}
+			}
+
 			for (size_t i = 0; i < dag.clusters.size(); ++i)
 			{
 				const DagCluster& cluster = dag.clusters[i];
@@ -1252,6 +1269,181 @@ namespace meshrecon
 			return std::string();
 		}
 
+		std::string checkBvhNodeShape(const ClusterDag& dag, const size_t index, const size_t levelCount)
+		{
+			const DagBvhNode& node = dag.bvh[index];
+			if (node.group != DAG_BVH_NO_GROUP)
+			{
+				if (node.group >= dag.groups.size())
+				{
+					return std::format("BVH: leaf {} group {} is out of range", index, node.group);
+				}
+				const DagGroup& group = dag.groups[node.group];
+				const bool sameBounds = node.bounds.center[0] == group.bounds.center[0] && node.bounds.center[1] == group.bounds.center[1] && node.bounds.center[2] == group.bounds.center[2] && node.bounds.radius == group.bounds.radius;
+				if (!sameBounds || node.error != group.error)
+				{
+					return std::format("BVH: leaf {} bounds or error differ from group {}", index, node.group);
+				}
+				return std::string();
+			}
+
+			if (node.childCount < 1 || node.childCount > DAG_BVH_NODE_WIDTH)
+			{
+				return std::format("BVH: node {} child count {} is outside 1..{}", index, node.childCount, DAG_BVH_NODE_WIDTH);
+			}
+			if (node.childOffset < levelCount || static_cast<uint64_t>(node.childOffset) + node.childCount > dag.bvh.size())
+			{
+				return std::format("BVH: node {} child range [{}, +{}) is invalid", index, node.childOffset, node.childCount);
+			}
+			return std::string();
+		}
+
+		std::string checkBvhChildBounds(const ClusterDag& dag, const size_t index)
+		{
+			const DagBvhNode& node = dag.bvh[index];
+			for (uint32_t k = 0; k < node.childCount; ++k)
+			{
+				const DagBvhNode& child = dag.bvh[static_cast<size_t>(node.childOffset) + k];
+				if (node.error < child.error)
+				{
+					return std::format("BVH: node {} error {} is below child {} error {}", index, node.error, node.childOffset + k, child.error);
+				}
+				if (!sphereEncloses(node.bounds, child.bounds))
+				{
+					return std::format("BVH: node {} sphere does not enclose child {}", index, node.childOffset + k);
+				}
+			}
+			return std::string();
+		}
+
+		std::string checkBvhTraversal(const ClusterDag& dag, const size_t levelCount)
+		{
+			std::vector<uint32_t> parentCount(dag.bvh.size(), 0);
+			for (const DagBvhNode& node : dag.bvh)
+			{
+				if (node.group == DAG_BVH_NO_GROUP)
+				{
+					for (uint32_t k = 0; k < node.childCount; ++k)
+					{
+						++parentCount[static_cast<size_t>(node.childOffset) + k];
+					}
+				}
+			}
+			for (size_t i = 0; i < dag.bvh.size(); ++i)
+			{
+				const uint32_t expected = i < levelCount ? 0 : 1;
+				if (parentCount[i] != expected)
+				{
+					return std::format("BVH: node {} has {} parents (expected {})", i, parentCount[i], expected);
+				}
+			}
+
+			std::vector<uint8_t> visited(dag.bvh.size(), 0);
+			std::vector<uint8_t> groupSeen(dag.groups.size(), 0);
+			size_t visitedCount = 0;
+			for (size_t root = 0; root < levelCount; ++root)
+			{
+				std::vector<std::pair<size_t, size_t>> stack;
+				stack.emplace_back(root, 0);
+				while (!stack.empty())
+				{
+					const auto [index, depth] = stack.back();
+					stack.pop_back();
+					if (visited[index] != 0 || depth > DAG_BVH_MAX_DEPTH)
+					{
+						return std::format("BVH: node {} is revisited or deeper than {}", index, DAG_BVH_MAX_DEPTH);
+					}
+					visited[index] = 1;
+					++visitedCount;
+
+					const DagBvhNode& node = dag.bvh[index];
+					if (node.group != DAG_BVH_NO_GROUP)
+					{
+						if (groupSeen[node.group] != 0 || dag.groups[node.group].level != root)
+						{
+							return std::format("BVH: group {} is duplicated or under the wrong level root {}", node.group, root);
+						}
+						groupSeen[node.group] = 1;
+						continue;
+					}
+					for (uint32_t k = 0; k < node.childCount; ++k)
+					{
+						stack.emplace_back(static_cast<size_t>(node.childOffset) + k, depth + 1);
+					}
+				}
+			}
+
+			if (visitedCount != dag.bvh.size())
+			{
+				return std::format("BVH: {} of {} nodes are reachable", visitedCount, dag.bvh.size());
+			}
+			if (!std::ranges::all_of(groupSeen, [](const uint8_t seen) { return seen != 0; }))
+			{
+				return "BVH: a group is not covered by any leaf";
+			}
+			return std::string();
+		}
+
+		std::string checkDagBvh(const ClusterDag& dag)
+		{
+			const size_t levelCount = dagLevelCount(dag);
+			if (dag.bvh.size() < levelCount || dag.bvh.empty())
+			{
+				return std::format("BVH: node count {} is below level count {}", dag.bvh.size(), levelCount);
+			}
+
+			for (size_t i = 0; i < dag.bvh.size(); ++i)
+			{
+				const std::string violation = checkBvhNodeShape(dag, i, levelCount);
+				if (!violation.empty())
+				{
+					return violation;
+				}
+			}
+			for (size_t i = 0; i < dag.bvh.size(); ++i)
+			{
+				if (dag.bvh[i].group == DAG_BVH_NO_GROUP)
+				{
+					const std::string violation = checkBvhChildBounds(dag, i);
+					if (!violation.empty())
+					{
+						return violation;
+					}
+				}
+			}
+			return checkBvhTraversal(dag, levelCount);
+		}
+
+		DagBvhNode mergeBvhChildren(const std::vector<DagBvhNode>& nodes, const size_t offset, const size_t count)
+		{
+			const DagBvhNode& first = nodes[offset];
+
+			DagBvhNode merged;
+			merged.bounds = toDagSphere(meshopt_computeSphereBounds(first.bounds.center, count, sizeof(DagBvhNode), &first.bounds.radius, sizeof(DagBvhNode)));
+			for (size_t i = 0; i < count; ++i)
+			{
+				merged.error = greaterOf(merged.error, nodes[offset + i].error);
+			}
+			merged.group = DAG_BVH_NO_GROUP;
+			merged.childOffset = static_cast<uint32_t>(offset);
+			merged.childCount = static_cast<uint32_t>(count);
+			return merged;
+		}
+
+		std::string formatBvhSection(const ClusterDag& dag)
+		{
+			std::string text;
+			text += std::format("\nCluster BVH version : {}\n", DAG_BVH_FORMAT_VERSION);
+			text += std::format("BVH Infos : {}, {}, {}\n", DAG_BVH_NODE_WIDTH, dagLevelCount(dag), dag.bvh.size());
+			text += "nodes : \n";
+			for (const DagBvhNode& node : dag.bvh)
+			{
+				const bool leaf = node.group != DAG_BVH_NO_GROUP;
+				text += std::format("{}, {}, {}, ({}, {}, {}), {}, {}\n", leaf ? 1 : 0, leaf ? node.group : node.childOffset, leaf ? 0u : node.childCount, node.bounds.center[0], node.bounds.center[1], node.bounds.center[2], node.bounds.radius, node.error);
+			}
+			return text;
+		}
+
 		std::string formatDagSection(const ClusterDag& dag)
 		{
 			size_t totalIndices = 0;
@@ -1295,6 +1487,10 @@ namespace meshrecon
 				}
 				text += "\n";
 			}
+			if (!dag.bvh.empty())
+			{
+				text += formatBvhSection(dag);
+			}
 			return text;
 		}
 	}
@@ -1302,6 +1498,81 @@ namespace meshrecon
 	uint32_t dagLevelCount(const ClusterDag& dag)
 	{
 		return dag.groups.empty() ? 0 : dag.groups.back().level + 1;
+	}
+
+	bool buildDagBvh(const ClusterDag& dag, std::vector<DagBvhNode>& out, std::string& error)
+	{
+		out.clear();
+		error.clear();
+
+		if (dag.groups.empty())
+		{
+			error = "DAG has no groups for the BVH";
+			return false;
+		}
+
+		const size_t levelCount = dagLevelCount(dag);
+		std::vector<DagBvhNode> nodes(levelCount);
+		std::vector<DagBvhNode> row;
+		std::vector<unsigned int> order;
+
+		for (size_t level = 0; level < levelCount; ++level)
+		{
+			row.clear();
+			for (size_t g = 0; g < dag.groups.size(); ++g)
+			{
+				if (dag.groups[g].level == level)
+				{
+					DagBvhNode leaf;
+					leaf.bounds = dag.groups[g].bounds;
+					leaf.error = dag.groups[g].error;
+					leaf.group = static_cast<uint32_t>(g);
+					row.push_back(leaf);
+				}
+			}
+			if (row.empty())
+			{
+				error = std::format("DAG level {} has no groups for the BVH", level);
+				return false;
+			}
+
+			size_t rounds = 0;
+			while (row.size() > 1)
+			{
+				++rounds;
+				if (rounds > DAG_BVH_MAX_DEPTH)
+				{
+					error = std::format("BVH of level {} is deeper than {}", level, DAG_BVH_MAX_DEPTH);
+					return false;
+				}
+
+				const size_t count = row.size();
+				order.resize(count);
+				meshopt_spatialClusterPoints(order.data(), row.front().bounds.center, count, sizeof(DagBvhNode), DAG_BVH_NODE_WIDTH);
+
+				const size_t offset = nodes.size();
+				for (size_t i = 0; i < count; ++i)
+				{
+					nodes.push_back(row[order[i]]);
+				}
+				if (nodes.size() >= UINT32_MAX)
+				{
+					error = "BVH node count overflows 32 bits";
+					return false;
+				}
+
+				row.clear();
+				for (size_t i = 0; i < count; i += DAG_BVH_NODE_WIDTH)
+				{
+					row.push_back(mergeBvhChildren(nodes, offset + i, (std::min)(static_cast<size_t>(DAG_BVH_NODE_WIDTH), count - i)));
+				}
+			}
+
+			nodes[level] = row.front();
+		}
+
+		out = std::move(nodes);
+		return true;
 	}
 
 	bool buildClusterDag(const std::vector<ClusterVertex>& vertices, const LodChain& chain, const LodBuildParams& params, ClusterDag& out, std::string& error)
@@ -1338,6 +1609,13 @@ namespace meshrecon
 		{
 			emitGroup(dag, vertices, level, pending.front().sphere, FLT_MAX, pending);
 		}
+
+		std::vector<DagBvhNode> bvh;
+		if (!buildDagBvh(dag, bvh, error))
+		{
+			return false;
+		}
+		dag.bvh = std::move(bvh);
 
 		out = std::move(dag);
 		return true;
@@ -1377,7 +1655,13 @@ namespace meshrecon
 			return violation;
 		}
 
-		return checkDagCracks(vertices, chain, dag);
+		violation = checkDagCracks(vertices, chain, dag);
+		if (!violation.empty())
+		{
+			return violation;
+		}
+
+		return checkDagBvh(dag);
 	}
 
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, const size_t triangleCount, const LodBuildParams& params, const LodChain& chain)
