@@ -1068,7 +1068,7 @@ void renderer::draw([[maybe_unused]] float dt)
 	const uint sghGroupTotal = e_globWorld.getSghGroupTotal();
 	const uint sghSlotTotal = e_globWorld.getSghSlotTotal();
 	const uint instCullDispatchCount = (sghCounts.candidateBound + instlist::INST_CULL_THREADS - 1) / instlist::INST_CULL_THREADS;
-	const uint uploadObjDispatchCount = (sghCounts.candidateBound + THREADS_NUM_CLUSTERS - 1) / THREADS_NUM_CLUSTERS;
+	const uint uploadObjDispatchCount = (std::min)(sghCounts.candidateBound, MAX_CULL_INSTANCES);
 
 	cullStatsData.groupsVisible = sghCounts.visibleGroups;
 	cullStatsData.groupsTotal = sghGroupTotal;

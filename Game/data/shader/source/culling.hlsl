@@ -280,23 +280,84 @@ bool dagBvhNodeVisible(dagBvhNode node, viewInfo view)
     return refines && sphereInFrustum(worldCenter, frustumRadius) && !ownTooCoarse;
 }
 
-uint traverseDagBvh(uint nodeOffset, uint rootCount, uint lodIndex, uint packedEntry, uint objID, bool isPost)
+groupshared uint gsDagQueue[DAG_BVH_QUEUE_CAPACITY];
+groupshared uint gsDagQueueTail;
+groupshared uint gsUploadBase;
+groupshared uint gsDagEmitted;
+
+void storeClusterCandidate(uint slot, uint lodIndex, uint packedEntry, uint clusterIndex, bool isPost)
+{
+    if(isPost)
+    {
+        outOccludedClusters.Store3(slot * 4 * 3, uint3(lodIndex, packedEntry, clusterIndex));
+    }
+    else
+    {
+        localClusterOffsets.Store3(slot * 4 * 3, uint3(lodIndex, packedEntry, clusterIndex));
+    }
+}
+
+void emitDagLeafClusters(dagBvhNode node, uint lodIndex, uint packedEntry, bool isPost)
+{
+    uint base;
+    localClusterSize.InterlockedAdd(isPost ? (12 * 4) : 0, node.count, base);
+    for(uint k = 0; k < node.count; ++k)
+    {
+        if(base + k >= clusterMax)
+        {
+            break;
+        }
+
+        storeClusterCandidate(base + k, lodIndex, packedEntry, node.a + k, isPost);
+    }
+
+    uint prevEmitted;
+    InterlockedAdd(gsDagEmitted, node.count, prevEmitted);
+}
+
+void enqueueDagChildren(dagBvhNode node)
+{
+    uint slot;
+    InterlockedAdd(gsDagQueueTail, node.count, slot);
+    for(uint c = 0; c < node.count; ++c)
+    {
+        if(slot + c < DAG_BVH_QUEUE_CAPACITY)
+        {
+            gsDagQueue[slot + c] = node.a + c;
+        }
+    }
+}
+
+void walkDagBvh(uint lane, uint nodeOffset, uint rootCount, uint lodIndex, uint packedEntry, uint objID, bool isPost)
 {
     viewInfo view;
     getViewInfo(objID, view);
 
-    uint emitted = 0;
-    uint stack[DAG_BVH_STACK_SIZE];
-    for(uint root = 0; root < rootCount; ++root)
+    uint queuedRootCount = min(rootCount, DAG_BVH_QUEUE_CAPACITY);
+    if(lane == 0)
     {
-        uint top = 0;
-        stack[top] = nodeOffset + root;
-        ++top;
+        gsDagQueueTail = queuedRootCount;
+        gsDagEmitted = 0;
+    }
+    for(uint r = lane; r < queuedRootCount; r += CLUSTER_THREAD_NUM)
+    {
+        gsDagQueue[r] = nodeOffset + r;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        while(top > 0)
+    uint begin = 0;
+    while(true)
+    {
+        uint end = min(gsDagQueueTail, DAG_BVH_QUEUE_CAPACITY);
+        GroupMemoryBarrierWithGroupSync();
+        if(begin >= end)
         {
-            --top;
-            dagBvhNode node = loadDagBvhNode(stack[top]);
+            break;
+        }
+
+        for(uint i = begin + lane; i < end; i += CLUSTER_THREAD_NUM)
+        {
+            dagBvhNode node = loadDagBvhNode(gsDagQueue[i]);
             if(!dagBvhNodeVisible(node, view))
             {
                 continue;
@@ -304,40 +365,17 @@ uint traverseDagBvh(uint nodeOffset, uint rootCount, uint lodIndex, uint packedE
 
             if(node.leaf)
             {
-                uint base;
-                localClusterSize.InterlockedAdd(isPost ? (12 * 4) : 0, node.count, base);
-                emitted += node.count;
-                for(uint k = 0; k < node.count; ++k)
-                {
-                    if(base + k >= clusterMax)
-                    {
-                        break;
-                    }
-
-                    if(isPost)
-                    {
-                        outOccludedClusters.Store3((base + k) * 4 * 3, uint3(lodIndex, packedEntry, node.a + k));
-                    }
-                    else
-                    {
-                        localClusterOffsets.Store3((base + k) * 4 * 3, uint3(lodIndex, packedEntry, node.a + k));
-                    }
-                }
+                emitDagLeafClusters(node, lodIndex, packedEntry, isPost);
             }
             else
             {
-                for(uint c = 0; c < node.count; ++c)
-                {
-                    if(top < DAG_BVH_STACK_SIZE)
-                    {
-                        stack[top] = node.a + c;
-                        ++top;
-                    }
-                }
+                enqueueDagChildren(node);
             }
         }
+
+        begin = end;
+        GroupMemoryBarrierWithGroupSync();
     }
-    return emitted;
 }
 
 [numthreads(1, 1, 1)]
@@ -362,7 +400,8 @@ void initCluster_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, 
 
 void uploadLocalObj_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPost)
 {
-    uint localObjectIndex = gtid.x + groupID.x * CLUSTER_THREAD_NUM;
+    uint localObjectIndex = groupID.x;
+    uint lane = gtid.x;
 
     uint count = instanceList.Load(isPost ? 4 : 0);
 
@@ -395,41 +434,40 @@ void uploadLocalObj_internal(uint3 groupID, uint3 gtid, uint threadID, bool isPo
     }
     bool useBvh = (packedID & 0x7) == mesh.lodNum && bvhHeader.y > 0;
 
-    uint waveTotal;
-    uint offset = waveCompactToBuffer(localClusterSize, isPost ? (12 * 4) : 0, useBvh ? 0 : clusterCount, waveTotal);
-
     uint emitted = 0;
     if(useBvh)
     {
-        emitted = traverseDagBvh(bvhHeader.x, bvhHeader.y, lodIndex, packedEntry, objID, isPost);
+        walkDagBvh(lane, bvhHeader.x, bvhHeader.y, lodIndex, packedEntry, objID, isPost);
+        GroupMemoryBarrierWithGroupSync();
+        emitted = gsDagEmitted;
     }
     else
     {
-        for(uint i = 0; i < clusterCount; ++i)
+        if(lane == 0)
         {
-            if(offset + i >= clusterMax)
+            uint base;
+            localClusterSize.InterlockedAdd(isPost ? (12 * 4) : 0, clusterCount, base);
+            gsUploadBase = base;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        uint uploadBase = gsUploadBase;
+        for(uint i = lane; i < clusterCount; i += CLUSTER_THREAD_NUM)
+        {
+            if(uploadBase + i >= clusterMax)
             {
                 break;
             }
 
-            if(isPost)
-            {
-                outOccludedClusters.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
-            }
-            else
-            {
-                localClusterOffsets.Store3((offset + i) * 4 * 3, uint3(lodIndex, packedEntry, i));
-            }
+            storeClusterCandidate(uploadBase + i, lodIndex, packedEntry, i, isPost);
         }
     }
 
 #if CULL_STATS
-    uint skipped = (useBvh && clusterCount > emitted) ? clusterCount - emitted : 0;
-    uint skippedTotal = WaveActiveSum(skipped);
-    if(WaveIsFirstLane() && skippedTotal > 0)
+    if(useBvh && lane == 0 && clusterCount > emitted)
     {
         uint prevSkipped;
-        debugStats.InterlockedAdd(6 * 4, skippedTotal, prevSkipped);
+        debugStats.InterlockedAdd(6 * 4, clusterCount - emitted, prevSkipped);
     }
 #endif
 }

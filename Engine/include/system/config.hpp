@@ -44,6 +44,8 @@ constexpr float DAG_BVH_PRUNE_SLACK = 0.99f;
 constexpr uint MAX_DAG_BVH_NODES = MAX_MESHES * MAX_MESHES_CLUSTERS * 2;
 constexpr uint DAG_BVH_HEADER_BYTES = MAX_MESHES * 2 * sizeof(uint);
 static_assert(DAG_BVH_HEADER_BYTES == MAX_MESHES * 8, "dagBvh header holds one uint2 per mesh");
+constexpr uint DAG_BVH_QUEUE_CAPACITY = 2048;
+static_assert(DAG_BVH_QUEUE_CAPACITY * sizeof(uint) <= 16384, "DAG BVH queue must fit the groupshared budget");
 constexpr float DAG_SPHERE_RELATIVE_TOLERANCE = 1.0001f;
 constexpr float DAG_SPHERE_ABSOLUTE_TOLERANCE = 1e-5f;
 

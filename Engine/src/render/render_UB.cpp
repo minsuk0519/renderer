@@ -101,6 +101,10 @@ namespace
 		{
 			return "BVH node buffer has no room";
 		}
+		if (dag.bvhNodes.size() > DAG_BVH_QUEUE_CAPACITY)
+		{
+			return "BVH has more nodes than the GPU walk queue";
+		}
 		for (const buf::meshDagBvhNode& node : dag.bvhNodes)
 		{
 			if (node.group != 0xFFFFFFFFu && node.group < dag.groups.size() && dag.groups[node.group].clusterCount >= DAG_BVH_LEAF_BIT)

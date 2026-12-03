@@ -47,10 +47,11 @@ namespace shaders
 	bool compileShader(const std::wstring& filePath, LPCWSTR entry, LPCWSTR target, DxcBuffer source, Microsoft::WRL::ComPtr<IDxcResult>& pResults)
 	{
 		std::wstring path = filePath + L".cso";
-		const std::array<std::wstring, 5> defineStorage =
+		const std::array<std::wstring, 6> defineStorage =
 		{
 			std::format(L"MAX_MESHES={}", MAX_MESHES),
 			std::format(L"DAG_BVH_HEADER_BYTES={}", DAG_BVH_HEADER_BYTES),
+			std::format(L"DAG_BVH_QUEUE_CAPACITY={}", DAG_BVH_QUEUE_CAPACITY),
 			std::format(L"DAG_SPHERE_RELATIVE_TOLERANCE={}f", DAG_SPHERE_RELATIVE_TOLERANCE),
 			std::format(L"DAG_SPHERE_ABSOLUTE_TOLERANCE={}f", DAG_SPHERE_ABSOLUTE_TOLERANCE),
 			std::format(L"CULL_STATS={}", ENGINE_DEBUG_BUFFER ? 1 : 0),

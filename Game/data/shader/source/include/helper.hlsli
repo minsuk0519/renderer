@@ -6,7 +6,6 @@ static const uint clusterSize = 64;
 static const uint MAX_OBJ_NUM = 256;
 static const uint MAX_MATERIAL_NUM = 256;
 static const uint MAX_CULL_INSTANCES = 16384;
-static const uint DAG_BVH_STACK_SIZE = 64;
 static const float DAG_BVH_PRUNE_SLACK = 0.99f;
 static const float DAG_BVH_OWN_SKIP_SLACK = 1.01f;
 static const uint DAG_BVH_LEAF_BIT = 0x80000000u;
