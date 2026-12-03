@@ -19,7 +19,11 @@ typedef unsigned __int8 uint_8;
 #pragma detect_mismatch("ENGINE_VALIDATOR_ON", "0")
 #endif // ENGINE_VALIDATOR_ON
 
-#define ENGINE_DEBUG				(_DEBUG)
+#ifdef _DEBUG
+#define ENGINE_DEBUG				1
+#else
+#define ENGINE_DEBUG				0
+#endif // #ifdef _DEBUG
 #define ENGINE_DEBUG_MESH			(ENGINE_DEBUG && ENGINE_ENABLED)
 #define ENGINE_DEBUG_BUFFER			(ENGINE_DEBUG && ENGINE_ENABLED)
 #define ENGINE_DEBUG_DATATEST		(ENGINE_DEBUG && ENGINE_ENABLED)
