@@ -51,15 +51,54 @@ namespace buf
 		uint totalIndicesCount = 0;
 	};
 
+	struct meshDagGroup
+	{
+		uint level = 0;
+		uint clusterOffset = 0;
+		uint clusterCount = 0;
+		float sphereCenter[3] = {};
+		float sphereRadius = 0.0f;
+		float error = 0.0f;
+	};
+
+	struct meshDagLeaf
+	{
+		uint group = 0;
+		uint lod0Cluster = 0;
+	};
+
+	struct meshDagCluster
+	{
+		uint group = 0;
+		uint childGroup = 0;
+		uint indexOffset = 0;
+		uint indexCount = 0;
+		float sphereCenter[3] = {};
+		float sphereRadius = 0.0f;
+		float aabbCenter[3] = {};
+		float aabbHalfExtent[3] = {};
+	};
+
+	struct meshDag
+	{
+		uint levelCount = 0;
+		std::vector<meshDagGroup> groups;
+		std::vector<meshDagLeaf> leaves;
+		std::vector<meshDagCluster> clusters;
+		std::vector<uint> indices;
+	};
+
 	struct meshInfoRecord
 	{
 		uint lodNum = 0;
 		float halfExtent[3] = {};
 		std::vector<meshInfoLod> lods;
 		std::vector<meshInfoCluster> clusters;
+		meshDag dag;
 	};
 
 	bool parseMeshInfoText(const std::string& text, meshInfoRecord& out);
+	bool meshDagIndicesInRange(const meshDag& dag, uint vertexCount);
 	bool uploadRangeValid(UINT64 capacity, uint offset, uint size);
 	bool alignArenaSize(UINT64 rawSize, uint& alignedSize);
 	bool commitMeshInfo(const meshInfoRecord& info, meshData& out);

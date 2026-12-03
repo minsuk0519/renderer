@@ -15,6 +15,9 @@
 #include <format>
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <utility>
 #include <cstddef>
 #include <limits>
 #include <string_view>
@@ -248,6 +251,312 @@ namespace buf
         }
     }
 
+    namespace
+    {
+        constexpr uint DAG_FORMAT_VERSION_SUPPORTED = 1;
+        constexpr uint INDICES_PER_TRIANGLE_DAG = 3;
+        constexpr size_t DAG_INFO_COUNT = 5;
+
+        struct dagCursor
+        {
+            std::string_view text;
+            size_t position = 0;
+
+            static bool isSeparator(const char c)
+            {
+                return c == ' ' || c == '\t' || c == ',' || c == ')' || c == '(' || c == '\n' || c == '\r';
+            }
+
+            void skipSeparators()
+            {
+                while (position < text.size() && isSeparator(text[position]))
+                {
+                    ++position;
+                }
+            }
+
+            bool expectLabel(const std::string_view label)
+            {
+                skipSeparators();
+                if (text.substr(position, label.size()) != label)
+                {
+                    return false;
+                }
+                position += label.size();
+                return true;
+            }
+
+            bool readUint(uint& out)
+            {
+                skipSeparators();
+                const char* first = text.data() + position;
+                const char* last = text.data() + text.size();
+                const auto [ptr, ec] = std::from_chars(first, last, out);
+                if (ec != std::errc() || ptr == first)
+                {
+                    return false;
+                }
+                position += static_cast<size_t>(ptr - first);
+                return position == text.size() || isSeparator(text[position]);
+            }
+
+            bool readFloat(float& out)
+            {
+                skipSeparators();
+                const char* first = text.data() + position;
+                const char* last = text.data() + text.size();
+                const auto [ptr, ec] = fast_float::from_chars(first, last, out);
+                if (ec != std::errc() || ptr == first || !std::isfinite(out))
+                {
+                    return false;
+                }
+                position += static_cast<size_t>(ptr - first);
+                return true;
+            }
+
+            bool readFloats(const uint count, float* out)
+            {
+                for (uint i = 0; i < count; ++i)
+                {
+                    if (!readFloat(out[i]))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+
+        bool readDagGroups(dagCursor& cursor, const uint count, std::vector<meshDagGroup>& groups)
+        {
+            if (!cursor.expectLabel("groups :"))
+            {
+                return false;
+            }
+            for (uint i = 0; i < count; ++i)
+            {
+                meshDagGroup group{};
+                float values[5] = {};
+                if (!cursor.readUint(group.level) || !cursor.readUint(group.clusterOffset) || !cursor.readUint(group.clusterCount) || !cursor.readFloats(5, values))
+                {
+                    return false;
+                }
+                group.sphereCenter[0] = values[0];
+                group.sphereCenter[1] = values[1];
+                group.sphereCenter[2] = values[2];
+                group.sphereRadius = values[3];
+                group.error = values[4];
+                groups.push_back(group);
+            }
+            return true;
+        }
+
+        bool readDagLeaves(dagCursor& cursor, const uint count, std::vector<meshDagLeaf>& leaves)
+        {
+            if (!cursor.expectLabel("leaf clusters :"))
+            {
+                return false;
+            }
+            for (uint i = 0; i < count; ++i)
+            {
+                meshDagLeaf leaf{};
+                if (!cursor.readUint(leaf.group) || !cursor.readUint(leaf.lod0Cluster))
+                {
+                    return false;
+                }
+                leaves.push_back(leaf);
+            }
+            return true;
+        }
+
+        bool readDagClusters(dagCursor& cursor, const uint count, std::vector<meshDagCluster>& clusters)
+        {
+            if (!cursor.expectLabel("clusters :"))
+            {
+                return false;
+            }
+
+            uint64_t runningOffset = 0;
+            for (uint i = 0; i < count; ++i)
+            {
+                meshDagCluster cluster{};
+                float values[10] = {};
+                if (!cursor.readUint(cluster.group) || !cursor.readUint(cluster.childGroup) || !cursor.readUint(cluster.indexCount) || !cursor.readFloats(10, values))
+                {
+                    return false;
+                }
+                if (runningOffset > (std::numeric_limits<uint>::max)())
+                {
+                    return false;
+                }
+                cluster.indexOffset = static_cast<uint>(runningOffset);
+                runningOffset += cluster.indexCount;
+
+                cluster.sphereCenter[0] = values[0];
+                cluster.sphereCenter[1] = values[1];
+                cluster.sphereCenter[2] = values[2];
+                cluster.sphereRadius = values[3];
+                cluster.aabbCenter[0] = values[4];
+                cluster.aabbCenter[1] = values[5];
+                cluster.aabbCenter[2] = values[6];
+                cluster.aabbHalfExtent[0] = values[7];
+                cluster.aabbHalfExtent[1] = values[8];
+                cluster.aabbHalfExtent[2] = values[9];
+                clusters.push_back(cluster);
+            }
+            return runningOffset <= (std::numeric_limits<uint>::max)();
+        }
+
+        bool readDagIndices(dagCursor& cursor, const std::vector<meshDagCluster>& clusters, std::vector<uint>& indices)
+        {
+            if (!cursor.expectLabel("indices :"))
+            {
+                return false;
+            }
+            for (const meshDagCluster& cluster : clusters)
+            {
+                for (uint i = 0; i < cluster.indexCount; ++i)
+                {
+                    uint index = 0;
+                    if (!cursor.readUint(index))
+                    {
+                        return false;
+                    }
+                    indices.push_back(index);
+                }
+            }
+            return true;
+        }
+
+        template <typename Record>
+        bool dagRangeValid(const std::vector<Record>& records, const meshDagGroup& group, const size_t groupId, size_t& cursor)
+        {
+            if (group.clusterCount < 1 || group.clusterOffset != cursor)
+            {
+                return false;
+            }
+            if (static_cast<uint64_t>(group.clusterOffset) + group.clusterCount > records.size())
+            {
+                return false;
+            }
+            for (size_t i = cursor; i < cursor + group.clusterCount; ++i)
+            {
+                if (records[i].group != groupId)
+                {
+                    return false;
+                }
+            }
+            cursor += group.clusterCount;
+            return true;
+        }
+
+        bool dagGroupsValid(const meshDag& dag)
+        {
+            if (dag.groups.empty() || dag.groups.front().level != 0 || dag.levelCount != dag.groups.back().level + 1)
+            {
+                return false;
+            }
+
+            size_t leafCursor = 0;
+            size_t clusterCursor = 0;
+            for (size_t g = 0; g < dag.groups.size(); ++g)
+            {
+                const meshDagGroup& group = dag.groups[g];
+                if (!(group.error >= 0.0f) || !(group.sphereRadius >= 0.0f))
+                {
+                    return false;
+                }
+                if (g > 0)
+                {
+                    const uint previous = dag.groups[g - 1].level;
+                    if (group.level < previous || group.level > previous + 1)
+                    {
+                        return false;
+                    }
+                }
+                const bool rangeValid = group.level == 0 ? dagRangeValid(dag.leaves, group, g, leafCursor) : dagRangeValid(dag.clusters, group, g, clusterCursor);
+                if (!rangeValid)
+                {
+                    return false;
+                }
+            }
+            return leafCursor == dag.leaves.size() && clusterCursor == dag.clusters.size();
+        }
+
+        bool dagLeavesValid(const meshDag& dag, const uint lodZeroClusterCount)
+        {
+            if (dag.leaves.size() != lodZeroClusterCount)
+            {
+                return false;
+            }
+            std::vector<uint8_t> used(lodZeroClusterCount, 0);
+            for (const meshDagLeaf& leaf : dag.leaves)
+            {
+                if (leaf.lod0Cluster >= lodZeroClusterCount || used[leaf.lod0Cluster] != 0)
+                {
+                    return false;
+                }
+                used[leaf.lod0Cluster] = 1;
+            }
+            return true;
+        }
+
+        bool dagClustersValid(const meshDag& dag)
+        {
+            constexpr float terminalError = (std::numeric_limits<float>::max)();
+            for (const meshDagCluster& cluster : dag.clusters)
+            {
+                if (cluster.group >= dag.groups.size() || cluster.childGroup >= cluster.group)
+                {
+                    return false;
+                }
+                const meshDagGroup& group = dag.groups[cluster.group];
+                const meshDagGroup& child = dag.groups[cluster.childGroup];
+                if (group.level != child.level + 1 || child.error == terminalError || child.error > group.error)
+                {
+                    return false;
+                }
+                if (cluster.indexCount == 0 || cluster.indexCount % INDICES_PER_TRIANGLE_DAG != 0 || !(cluster.sphereRadius >= 0.0f))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool parseMeshDag(const std::string_view section, const meshInfoRecord& base, meshDag& out)
+        {
+            out = meshDag{};
+
+            if (base.lods.empty())
+            {
+                return false;
+            }
+
+            dagCursor cursor{ section };
+            uint version = 0;
+            uint infos[DAG_INFO_COUNT] = {};
+            bool parsed = cursor.expectLabel("Cluster DAG version :") && cursor.readUint(version) && version == DAG_FORMAT_VERSION_SUPPORTED && cursor.expectLabel("DAG Infos :");
+            for (size_t i = 0; parsed && i < DAG_INFO_COUNT; ++i)
+            {
+                parsed = cursor.readUint(infos[i]);
+            }
+
+            meshDag dag;
+            parsed = parsed && readDagGroups(cursor, infos[1], dag.groups) && readDagLeaves(cursor, infos[2], dag.leaves) && readDagClusters(cursor, infos[3], dag.clusters) && readDagIndices(cursor, dag.clusters, dag.indices);
+            dag.levelCount = infos[0];
+
+            parsed = parsed && dag.indices.size() == infos[4] && dagGroupsValid(dag) && dagLeavesValid(dag, base.lods.front().clusterCount) && dagClustersValid(dag);
+            if (!parsed)
+            {
+                return false;
+            }
+
+            out = std::move(dag);
+            return true;
+        }
+    }
+
     bool parseMeshInfoText(const std::string& text, meshInfoRecord& out)
     {
         out = meshInfoRecord{};
@@ -323,7 +632,11 @@ namespace buf
         {
             return false;
         }
-        std::string numbers(rest.substr(dataStart + 1));
+        const std::string_view tail = rest.substr(dataStart + 1);
+        constexpr std::string_view dagKey = "\nCluster DAG version : ";
+        const size_t dagPos = tail.find(dagKey);
+        const bool hasDag = dagPos != std::string_view::npos;
+        std::string numbers(hasDag ? tail.substr(0, dagPos) : tail);
 
         float halfExtentRaw[3] = {};
         if (!ParseReals(numbers, 3, halfExtentRaw))
@@ -370,7 +683,17 @@ namespace buf
             }
         }
 
+        if (hasDag && !parseMeshDag(tail.substr(dagPos), out, out.dag))
+        {
+            return false;
+        }
+
         return true;
+    }
+
+    bool meshDagIndicesInRange(const meshDag& dag, const uint vertexCount)
+    {
+        return std::ranges::all_of(dag.indices, [vertexCount](const uint index) { return index < vertexCount; });
     }
 
     bool alignArenaSize(UINT64 rawSize, uint& alignedSize)
@@ -454,10 +777,12 @@ namespace buf
             out.clusterBounds.push_back({ sphere, aabb });
         }
 
+        out.dag = info.dag;
+
         return true;
     }
 
-    bool loadMeshInfo(std::string fileName, meshData* meshData)
+    bool loadMeshInfo(std::string fileName, meshData* meshData, uint vertexCount)
     {
         auto pos = fileName.find(".obj");
 
@@ -479,6 +804,12 @@ namespace buf
         if (!parseMeshInfoText(stringData, info))
         {
             TC_LOG_ERROR(std::format("loadMeshInfo: malformed '{}'", fileName).c_str());
+            return false;
+        }
+
+        if (!meshDagIndicesInRange(info.dag, vertexCount))
+        {
+            TC_LOG_ERROR(std::format("loadMeshInfo: DAG index out of range in '{}'", fileName).c_str());
             return false;
         }
 
@@ -583,7 +914,7 @@ namespace buf
         //TODO : not support now
         //meshdata->idxLine = createIndexBuffer(result.shapes[0].lines.indices.data(), static_cast<uint>(sizeof(uint) * result.shapes[0].lines.indices.size()));
 
-        if (!loadMeshInfo(fileName, meshdata))
+        if (!loadMeshInfo(fileName, meshdata, static_cast<uint>(result.attributes.positions.size() / 3)))
         {
             return;
         }

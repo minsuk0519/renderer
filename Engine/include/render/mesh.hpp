@@ -99,6 +99,8 @@ struct meshData
 	bound boundData{};
 
 	std::vector<clusterbounddata> clusterBounds;
+
+	buf::meshDag dag;
 };
 
 class mesh
