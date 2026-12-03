@@ -1291,7 +1291,7 @@ namespace meshrecon
 			{
 				return std::format("BVH: node {} child count {} is outside 1..{}", index, node.childCount, DAG_BVH_NODE_WIDTH);
 			}
-			if (node.childOffset < levelCount || static_cast<uint64_t>(node.childOffset) + node.childCount > dag.bvh.size())
+			if (node.childOffset < levelCount || node.childOffset <= index || static_cast<uint64_t>(node.childOffset) + node.childCount > dag.bvh.size())
 			{
 				return std::format("BVH: node {} child range [{}, +{}) is invalid", index, node.childOffset, node.childCount);
 			}
@@ -1428,6 +1428,43 @@ namespace meshrecon
 			merged.childOffset = static_cast<uint32_t>(offset);
 			merged.childCount = static_cast<uint32_t>(count);
 			return merged;
+		}
+
+		std::vector<DagBvhNode> orderBvhParentsFirst(const std::vector<DagBvhNode>& built, const size_t levelCount)
+		{
+			if (levelCount > built.size())
+			{
+				return {};
+			}
+
+			std::vector<DagBvhNode> ordered;
+			ordered.reserve(built.size());
+			for (size_t root = 0; root < levelCount; ++root)
+			{
+				ordered.push_back(built[root]);
+			}
+
+			for (size_t cursor = 0; cursor < ordered.size(); ++cursor)
+			{
+				if (ordered[cursor].group != DAG_BVH_NO_GROUP)
+				{
+					continue;
+				}
+
+				const size_t oldOffset = ordered[cursor].childOffset;
+				const size_t childCount = ordered[cursor].childCount;
+				if (oldOffset + childCount > built.size() || ordered.size() + childCount > built.size())
+				{
+					return {};
+				}
+
+				ordered[cursor].childOffset = static_cast<uint32_t>(ordered.size());
+				for (size_t k = 0; k < childCount; ++k)
+				{
+					ordered.push_back(built[oldOffset + k]);
+				}
+			}
+			return ordered;
 		}
 
 		std::string formatBvhSection(const ClusterDag& dag)
@@ -1571,7 +1608,14 @@ namespace meshrecon
 			nodes[level] = row.front();
 		}
 
-		out = std::move(nodes);
+		std::vector<DagBvhNode> ordered = orderBvhParentsFirst(nodes, levelCount);
+		if (ordered.size() != nodes.size())
+		{
+			error = "BVH reorder lost nodes";
+			return false;
+		}
+
+		out = std::move(ordered);
 		return true;
 	}
 
