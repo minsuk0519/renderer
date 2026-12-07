@@ -2,6 +2,7 @@
 #include <render/commandqueue.hpp>
 #include <system/eventMarker.hpp>
 #include <render/mesh.hpp>
+#include <render/shader_defines.hpp>
 
 #include <system/config.hpp>
 #include <system/logger.hpp>

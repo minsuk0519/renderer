@@ -302,6 +302,12 @@ namespace buf
                 return position == text.size() || isSeparator(text[position]);
             }
 
+            bool atEnd()
+            {
+                skipSeparators();
+                return position >= text.size();
+            }
+
             bool startsWithLabel(const std::string_view label)
             {
                 skipSeparators();
@@ -742,13 +748,13 @@ namespace buf
             return bvhTraversalValid(dag);
         }
 
-        bool parseMeshDag(const std::string_view section, const meshInfoRecord& base, meshDag& out)
+        MESH_DAG_STATUS parseMeshDag(const std::string_view section, const meshInfoRecord& base, meshDag& out)
         {
             out = meshDag{};
 
             if (base.lods.empty())
             {
-                return false;
+                return MESH_DAG_DROPPED;
             }
 
             dagCursor cursor{ section };
@@ -764,23 +770,27 @@ namespace buf
             parsed = parsed && readDagGroups(cursor, infos[1], dag.groups) && readDagLeaves(cursor, infos[2], dag.leaves) && readDagClusters(cursor, infos[3], dag.clusters) && readDagIndices(cursor, dag.clusters, dag.indices);
             dag.levelCount = infos[0];
 
-            uint bvhWidth = 0;
-            uint bvhRootCount = 0;
-            const bool hasBvh = parsed && cursor.startsWithLabel("Cluster BVH version :");
-            if (hasBvh)
-            {
-                parsed = readDagBvh(cursor, dag.bvhNodes, bvhWidth, bvhRootCount);
-            }
-
             parsed = parsed && dag.indices.size() == infos[4] && dagGroupsValid(dag) && dagLeavesValid(dag, base.lods.front().clusterCount) && dagClustersValid(dag) && dagGroupSpheresNested(dag);
-            parsed = parsed && (!hasBvh || dagBvhValid(dag, bvhWidth, bvhRootCount));
             if (!parsed)
             {
-                return false;
+                return MESH_DAG_DROPPED;
+            }
+
+            if (!cursor.atEnd())
+            {
+                uint bvhWidth = 0;
+                uint bvhRootCount = 0;
+                const bool bvhParsed = cursor.startsWithLabel("Cluster BVH version :") && readDagBvh(cursor, dag.bvhNodes, bvhWidth, bvhRootCount) && dagBvhValid(dag, bvhWidth, bvhRootCount);
+                if (!bvhParsed)
+                {
+                    dag.bvhNodes.clear();
+                    out = std::move(dag);
+                    return MESH_DAG_BVH_DROPPED;
+                }
             }
 
             out = std::move(dag);
-            return true;
+            return MESH_DAG_LOADED;
         }
     }
 
@@ -956,10 +966,9 @@ namespace buf
             }
         }
 
-        if (hasDag && !parseMeshDag(tail.substr(dagPos), out, out.dag))
-        {
-            return false;
-        }
+        out.dagStatus = hasDag ? parseMeshDag(tail.substr(dagPos), out, out.dag) : MESH_DAG_NONE;
+        TC_ASSERT(out.dagStatus != MESH_DAG_DROPPED || out.dag.groups.empty());
+        TC_ASSERT(out.dagStatus != MESH_DAG_BVH_DROPPED || (!out.dag.groups.empty() && out.dag.bvhNodes.empty()));
 
         return true;
     }
@@ -1080,10 +1089,20 @@ namespace buf
             return false;
         }
 
+        if (info.dagStatus == MESH_DAG_BVH_DROPPED)
+        {
+            TC_LOG_WARNING(std::format("loadMeshInfo: DAG BVH invalid in '{}'; keeping the DAG with the flat scan", fileName).c_str());
+        }
+        else if (info.dagStatus == MESH_DAG_DROPPED)
+        {
+            TC_LOG_WARNING(std::format("loadMeshInfo: DAG invalid in '{}'; loading regular LODs only", fileName).c_str());
+        }
+
         if (!meshDagIndicesInRange(info.dag, vertexCount))
         {
-            TC_LOG_ERROR(std::format("loadMeshInfo: DAG index out of range in '{}'", fileName).c_str());
-            return false;
+            TC_LOG_WARNING(std::format("loadMeshInfo: DAG index out of range in '{}'; loading regular LODs only", fileName).c_str());
+            info.dag = buf::meshDag{};
+            info.dagStatus = buf::MESH_DAG_DROPPED;
         }
 
 #if ENGINE_DEBUG_DATATEST

@@ -99,6 +99,14 @@ namespace buf
 		std::vector<meshDagBvhNode> bvhNodes;
 	};
 
+	enum MESH_DAG_STATUS : uint_8
+	{
+		MESH_DAG_NONE,
+		MESH_DAG_LOADED,
+		MESH_DAG_BVH_DROPPED,
+		MESH_DAG_DROPPED,
+	};
+
 	struct meshInfoRecord
 	{
 		uint lodNum = 0;
@@ -106,6 +114,7 @@ namespace buf
 		std::vector<meshInfoLod> lods;
 		std::vector<meshInfoCluster> clusters;
 		meshDag dag;
+		MESH_DAG_STATUS dagStatus = MESH_DAG_NONE;
 	};
 
 	bool parseMeshInfoText(const std::string& text, meshInfoRecord& out);

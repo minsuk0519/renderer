@@ -9,6 +9,7 @@
 #include "world\world.hpp"
 #include "system\eventMarker.hpp"
 #include "system\eventProf.hpp"
+#include "render\cull_debug.hpp"
 
 #include <filesystem>
 #include <shlobj.h>
@@ -191,6 +192,10 @@ void engine::run()
 
         float dt = static_cast<float>(deltaTime.count() * 1e-5);
 
+#if ENGINE_DEBUG_CULLTEST
+        culldebug::beginFrame();
+#endif // #if ENGINE_DEBUG_CULLTEST
+
         {
             CPU_EVENT("World Update");
             e_globWorld.update(dt);
@@ -205,6 +210,10 @@ void engine::run()
             CPU_EVENT("Draw");
             e_globRenderer.draw(dt);
         }
+
+#if ENGINE_DEBUG_CULLTEST
+        culldebug::endFrame();
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 #if ENGINE_DEBUG_CPUPROF
         prof::endCPUProfFrame();

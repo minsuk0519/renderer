@@ -46,7 +46,7 @@ namespace render
 #endif // ENGINE_DEBUG_RESOURCEVIEW
 
 #if ENGINE_DEBUG_READBACK
-	constexpr uint DEBUG_READBACK_STATS_BYTES = sizeof(uint) * 32;
+	constexpr uint DEBUG_READBACK_STATS_BYTES = sizeof(uint) * 64;
 	constexpr uint DEBUG_READBACK_MEMVIEW_BYTES = 64u * 1024u * 1024u;
 	constexpr uint DEBUG_READBACK_INSTCULL_OFFSET = 4096;
 	constexpr uint DEBUG_READBACK_INSTCULL_BYTES = 2 * sizeof(uint);
