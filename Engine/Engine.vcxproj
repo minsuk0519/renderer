@@ -120,6 +120,7 @@
     <ClInclude Include="include\render\renderer.hpp" />
     <ClInclude Include="include\render\render_UB.hpp" />
     <ClInclude Include="include\render\render_debug.hpp" />
+    <ClInclude Include="include\render\cull_debug.hpp" />
     <ClInclude Include="include\render\render_eventResource.hpp" />
     <ClInclude Include="include\render\render_memview.hpp" />
     <ClInclude Include="include\render\render_memlayout.hpp" />
@@ -158,6 +159,7 @@
     <ClCompile Include="src\render\descriptorheap.cpp" />
     <ClCompile Include="src\render\framebuffer.cpp" />
     <ClCompile Include="src\render\render_debug.cpp" />
+    <ClCompile Include="src\render\cull_debug.cpp" />
     <ClCompile Include="src\render\render_eventResource.cpp" />
     <ClCompile Include="src\render\render_memview.cpp" />
     <ClCompile Include="src\render\render_memlayout.cpp" />

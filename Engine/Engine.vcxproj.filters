@@ -113,6 +113,9 @@
     <ClInclude Include="include\render\render_debug.hpp">
       <Filter>render</Filter>
     </ClInclude>
+    <ClInclude Include="include\render\cull_debug.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
     <ClInclude Include="include\render\render_memview.hpp">
       <Filter>render</Filter>
     </ClInclude>
@@ -192,6 +195,9 @@
       <Filter>render</Filter>
     </ClCompile>
     <ClCompile Include="src\render\render_debug.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\cull_debug.cpp">
       <Filter>render</Filter>
     </ClCompile>
     <ClCompile Include="src\render\render_memview.cpp">
