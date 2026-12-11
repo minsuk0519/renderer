@@ -10,13 +10,6 @@
 
 namespace culldebug
 {
-	enum class spillMode : uint_8
-	{
-		normal,
-		all,
-		none
-	};
-
 	enum class nodeDeferMode : uint_8
 	{
 		none,
@@ -29,13 +22,18 @@ namespace culldebug
 		bool forceFlatDag = false;
 		bool disableDagFrustum = false;
 		bool disableHzb = false;
-		bool limitCandidates = false;
-		int candidateLimitDelta = 0;
 		bool capture = false;
-		spillMode spill = spillMode::normal;
 		bool disableNodeHzb = false;
-		bool zeroPass2Reserve = false;
 		nodeDeferMode forceNodeDefer = nodeDeferMode::none;
+		uint nodeQueueCapacity = 0;
+		uint clusterQueueCapacity = 0;
+		uint deferredCapacity = 0;
+		uint visibleCapacity = 0;
+		bool overrideTraversal = false;
+		uint seedDepth = 0;
+		uint groups = 0;
+		uint nodeBatch = 0;
+		uint clusterBatch = 0;
 	};
 
 	struct frameCapture
@@ -44,13 +42,16 @@ namespace culldebug
 		std::array<uint, 64> stats{};
 		std::vector<uint> pass1Instances;
 		std::vector<uint> pass2Instances;
-		std::vector<std::array<uint, 3>> mainCandidates;
-		std::vector<std::array<uint, 3>> postBuffer;
 		std::vector<std::array<uint, 3>> mainDrawn;
 		std::vector<std::array<uint, 3>> postDrawn;
-		uint candidateFloor = 0;
-		uint candidateLimit = 0;
-		bool cpuOverBudget = false;
+		std::array<uint, 16> traversalHeader{};
+		std::vector<uint> pass1ClusterQueue;
+		std::vector<uint> pass2ClusterQueue;
+		std::vector<uint> deferredNodes;
+		uint nodeQueueCapacity = 0;
+		uint clusterQueueCapacity = 0;
+		uint deferredCapacity = 0;
+		uint visibleCapacity = 0;
 	};
 
 	struct frameHooks
@@ -66,7 +67,7 @@ namespace culldebug
 	const switches& getSwitches();
 	switches& editSwitches();
 	uint shaderFlags();
-	uint candidateLimitFor(uint candidateFloor);
+	uint capacityFor(uint overrideValue, uint realCapacity);
 
 	void beginFrame();
 	void submitCapture(const frameCapture& capture);

@@ -129,12 +129,8 @@
 #define UAV_CULLING_CMD_BUFFER				GET_HLSL_LOC_UAV(0)
 //u1 cluster args buffer output
 #define UAV_CLUSTERARGS_BUFFER				GET_HLSL_LOC_UAV(1)
-//u2 cluster offset buffer output
-#define UAV_CLUSTEROFFSET_BUFFER			GET_HLSL_LOC_UAV(2)
 //u3 cluster size buffer output
 #define UAV_CLUSTERSIZE_BUFFER				GET_HLSL_LOC_UAV(3)
-//t0 cluster args buffer input
-#define SRV_CLUSTER_ARGS_BUFFER				GET_HLSL_LOC_SRV(0)
 //u5 visible triangle buffer output
 #define UAV_VISIBLE_TRI_BUFFER				GET_HLSL_LOC_UAV(5)
 //u8 cluster indirection buffer output
@@ -143,22 +139,21 @@
 #define SRV_CULLING_HZB						GET_HLSL_LOC_SRV(1)
 //b0 hzb cull constants
 #define CBV_CULLING_HZBCONST				GET_HLSL_LOC_CBV(0)
-//u6 occluded cluster list output
-#define UAV_OCCLUDED_CLUSTERS				GET_HLSL_LOC_UAV(6)
 //u7 debug stats buffer output
 #define UAV_CULLING_DEBUG_STATS				GET_HLSL_LOC_UAV(7)
 //b1 cluster-cull debug toggle
 #define CBV_CULLING_DEBUG					GET_HLSL_LOC_CBV(1)
 #define CBV_CULLING_DAGLOD					GET_HLSL_LOC_CBV(4)
-#define CBV_CULLING_BUDGET					GET_HLSL_LOC_CBV(5)
-//u11 DAG walk state: work lists, per-object walk state and leaf slab
-#define UAV_DAGWALK_BUFFER					GET_HLSL_LOC_UAV(11)
+#define CBV_CULLING_TRAVERSE				GET_HLSL_LOC_CBV(5)
+#define CBV_CULLING_QUEUEFILL				GET_HLSL_LOC_CBV(7)
+//u11 traversal header, instance table, node/cluster queues and deferred node list
+#define UAV_TRAVERSAL_BUFFER				GET_HLSL_LOC_UAV(11)
 #if ENGINE_DEBUG_CULLTEST
 #define CBV_CULLING_TEST					GET_HLSL_LOC_CBV(6)
 #endif // #if ENGINE_DEBUG_CULLTEST
 //b2 triangle-cull debug toggle
 #define CBV_RASTER_DEBUG					GET_HLSL_LOC_CBV(2)
-//t2 GPU instance list (uploadLocalObj / uploadPostObj)
+//t2 GPU instance list (traverseSeed)
 #define SRV_INSTANCE_LIST_BUFFER			GET_HLSL_LOC_SRV(2)
 ////////////////////culling Buffer Ends
 
@@ -212,15 +207,12 @@ namespace instlist
 
 namespace cullslots
 {
-	constexpr uint CLUSTER_SIZE_MAIN_CANDIDATE_SLOT = 0;
-	constexpr uint CLUSTER_SIZE_MAIN_DISPATCH_ARGS_SLOT = 1;
-	constexpr uint CLUSTER_SIZE_HZB_OCCLUDED_SLOT = 4;
 	constexpr uint CLUSTER_SIZE_DRAW_ARGS_SLOT = 5;
 	constexpr uint CLUSTER_SIZE_SURVIVOR_SLOT = 9;
-	constexpr uint CLUSTER_SIZE_POST_CANDIDATE_SLOT = 12;
-	constexpr uint CLUSTER_SIZE_POST_DISPATCH_ARGS_SLOT = 13;
+	constexpr uint CLUSTER_SIZE_VISIBLE_RESERVED_SLOT = 10;
 	constexpr uint CLUSTER_SIZE_DRAW_COUNT_SLOT = 16;
 	constexpr uint CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT = 17;
+	constexpr uint CLUSTER_SIZE_SLOT_COUNT = 28;
 
 	constexpr uint STAT_CLUSTER_CANDIDATE_SLOT = 0;
 	constexpr uint STAT_FRUSTUM_CULLED_SLOT = 1;
@@ -228,107 +220,121 @@ namespace cullslots
 	constexpr uint STAT_SURVIVOR_SLOT = 3;
 	constexpr uint STAT_TRI_CANDIDATE_SLOT = 4;
 	constexpr uint STAT_TRI_SURVIVOR_SLOT = 5;
-	constexpr uint STAT_WALK_SKIPPED_SLOT = 6;
-	constexpr uint STAT_FALLBACK_SLOT = 7;
+	constexpr uint STAT_VISIBLE_DROPPED_SLOT = 6;
 	constexpr uint STAT_PASS_SLOT_COUNT = 8;
 	constexpr uint STAT_PASS1_SNAPSHOT_BASE_SLOT = 8;
-	constexpr uint STAT_OVERFLOW_SLOT = 16;
-	constexpr uint STAT_DROPPED_SLOT = 17;
-	constexpr uint STAT_RESERVE_NO_CAPACITY_SLOT = 18;
-	constexpr uint STAT_RESERVE_RETRY_EXHAUSTED_SLOT = 19;
-	constexpr uint STAT_DROPPED_AFTER_RETRY_SLOT = 20;
+	constexpr uint DEBUG_STATS_SLOT_COUNT = 64;
 }
-
-namespace candidatebudget
-{
-	constexpr uint USED_SLOT = 20;
-	constexpr uint LIMIT_SLOT = 21;
-	constexpr uint OVER_BUDGET_SLOT = 22;
-	constexpr uint DROPPED_SLOT = 23;
-	constexpr uint PASS1_LIMIT_SLOT = 24;
-	constexpr uint FALLBACK_STAT_SLOT = cullslots::STAT_FALLBACK_SLOT;
-	constexpr uint OVERFLOW_STAT_SLOT = cullslots::STAT_OVERFLOW_SLOT;
-	constexpr uint DROPPED_STAT_SLOT = cullslots::STAT_DROPPED_SLOT;
-	constexpr uint RESERVE_NO_CAPACITY_STAT_SLOT = cullslots::STAT_RESERVE_NO_CAPACITY_SLOT;
-	constexpr uint RESERVE_RETRY_EXHAUSTED_STAT_SLOT = cullslots::STAT_RESERVE_RETRY_EXHAUSTED_SLOT;
-	constexpr uint DROPPED_AFTER_RETRY_STAT_SLOT = cullslots::STAT_DROPPED_AFTER_RETRY_SLOT;
-	constexpr uint RESERVE_MAX_ATTEMPTS = 1024;
-	constexpr uint CONSTS_DWORDS = 4;
-	constexpr uint CLUSTER_SIZE_SLOTS = 28;
-	constexpr uint DEBUG_STATS_SLOTS = 64;
-}
-static_assert(candidatebudget::DROPPED_AFTER_RETRY_STAT_SLOT < candidatebudget::DEBUG_STATS_SLOTS, "stat slots must fit debugStatsBuffer");
+static_assert(cullslots::CLUSTER_SIZE_DRAW_ARGS_SLOT + 3 < cullslots::CLUSTER_SIZE_SLOT_COUNT, "draw args must fit localClusterSizeBuffer");
+static_assert(cullslots::CLUSTER_SIZE_SURVIVOR_SLOT < cullslots::CLUSTER_SIZE_SLOT_COUNT, "survivor slot must fit localClusterSizeBuffer");
+static_assert(cullslots::CLUSTER_SIZE_VISIBLE_RESERVED_SLOT < cullslots::CLUSTER_SIZE_SLOT_COUNT, "visible-reserved slot must fit localClusterSizeBuffer");
+static_assert(cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT < cullslots::CLUSTER_SIZE_SLOT_COUNT, "draw count slot must fit localClusterSizeBuffer");
+static_assert(cullslots::CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT + 1 < cullslots::CLUSTER_SIZE_SLOT_COUNT, "raster args must fit localClusterSizeBuffer");
+static_assert(cullslots::STAT_VISIBLE_DROPPED_SLOT < cullslots::STAT_PASS_SLOT_COUNT, "per-pass stats are snapshotted");
+static_assert(cullslots::STAT_PASS1_SNAPSHOT_BASE_SLOT + cullslots::STAT_PASS_SLOT_COUNT <= cullslots::DEBUG_STATS_SLOT_COUNT, "stat snapshot must fit debugStatsBuffer");
 
 namespace dagstats
 {
-	constexpr uint QUEUE_OVERFLOW = 21;
-	constexpr uint LEAF_SLAB_OVERFLOW = 22;
-	constexpr uint P1_NODES_TESTED = 23;
-	constexpr uint P1_CLUSTERS_EMITTED = 24;
-	constexpr uint P1_BVH_INSTANCES = 25;
-	constexpr uint P1_WALK_MAX_NODES = 26;
-	constexpr uint P2_NODES_TESTED = 27;
-	constexpr uint P2_CLUSTERS_EMITTED = 28;
-	constexpr uint P2_BVH_INSTANCES = 29;
-	constexpr uint P2_WALK_MAX_NODES = 30;
-	constexpr uint P1_SPILL_INSTANCES = 31;
-	constexpr uint P1_SPILL_ITEMS = 32;
-	constexpr uint P1_DRAIN_MAX_NODES = 33;
-	constexpr uint P1_DRAIN_NODES = 34;
-	constexpr uint P2_SPILL_INSTANCES = 35;
-	constexpr uint P2_SPILL_ITEMS = 36;
-	constexpr uint P2_DRAIN_MAX_NODES = 37;
-	constexpr uint P2_DRAIN_NODES = 38;
-	constexpr uint P1_NODES_HZB_DEFERRED = 39;
-	constexpr uint P1_DEFER_LIST_FULL = 40;
-	constexpr uint P2_NODES_HZB_CULLED = 41;
-	constexpr uint P2_NODES_REVIVED = 42;
-	constexpr uint P2_DEFERRED_DISCARDED = 43;
-	constexpr uint CONTINUATION_INSTANCES = 44;
-	constexpr uint FALLBACK_ON_TOP = 45;
-	constexpr uint PASS1_RESERVE_LIMITED = 46;
-	constexpr uint PASS2_RESERVED_CLUSTERS = 47;
-	constexpr uint GUARD_REJECTED = 48;
-	constexpr uint LAST_SLOT = GUARD_REJECTED;
+	constexpr uint P1_NODES_TESTED = 16;
+	constexpr uint P1_CLUSTERS_EMITTED = 17;
+	constexpr uint P1_BVH_INSTANCES = 18;
+	constexpr uint P2_NODES_TESTED = 19;
+	constexpr uint P2_CLUSTERS_EMITTED = 20;
+	constexpr uint P2_BVH_INSTANCES = 21;
+	constexpr uint P1_NODES_HZB_DEFERRED = 22;
+	constexpr uint P1_DEFER_LIST_FULL = 23;
+	constexpr uint P2_NODES_HZB_CULLED = 24;
+	constexpr uint P2_NODES_REVIVED = 25;
+	constexpr uint GUARD_REJECTED = 26;
+	constexpr uint P1_SEED_NODES = 27;
+	constexpr uint P2_SEED_NODES = 28;
+	constexpr uint P1_NODE_QUEUE_DROPPED = 29;
+	constexpr uint P2_NODE_QUEUE_DROPPED = 30;
+	constexpr uint P1_CLUSTER_QUEUE_DROPPED = 31;
+	constexpr uint P2_CLUSTER_QUEUE_DROPPED = 32;
+	constexpr uint P1_ITERATIONS = 33;
+	constexpr uint P2_ITERATIONS = 34;
+	constexpr uint P1_ITEMS = 35;
+	constexpr uint P2_ITEMS = 36;
+	constexpr uint P1_EMPTY_POLLS = 37;
+	constexpr uint P2_EMPTY_POLLS = 38;
+	constexpr uint P1_GROUPS_WITH_WORK = 39;
+	constexpr uint P2_GROUPS_WITH_WORK = 40;
+	constexpr uint P1_ITERATION_CAP_HIT = 41;
+	constexpr uint P2_ITERATION_CAP_HIT = 42;
+	constexpr uint LAST_SLOT = P2_ITERATION_CAP_HIT;
 }
-static_assert(dagstats::LAST_SLOT < candidatebudget::DEBUG_STATS_SLOTS, "dag stat slots must fit debugStatsBuffer");
-static_assert(dagstats::QUEUE_OVERFLOW > cullslots::STAT_DROPPED_AFTER_RETRY_SLOT, "dag stat slots must not overlap the budget stat slots");
+static_assert(dagstats::LAST_SLOT < cullslots::DEBUG_STATS_SLOT_COUNT, "dag stat slots must fit debugStatsBuffer");
+static_assert(dagstats::P1_NODES_TESTED > cullslots::STAT_PASS1_SNAPSHOT_BASE_SLOT + cullslots::STAT_PASS_SLOT_COUNT - 1, "dag stat slots must not overlap the per-pass stat slots");
 
-namespace dagwalk
+namespace traversal
 {
+	constexpr uint NOT_READY = 0xFFFFFFFFu;
+	constexpr uint INSTANCE_BITS = 8;
+	constexpr uint NODE_INDEX_BITS = 18;
+	constexpr uint NODE_INSTANCE_SHIFT = NODE_INDEX_BITS;
+	constexpr uint NODE_RETEST_BIT = 1u << (NODE_INSTANCE_SHIFT + INSTANCE_BITS);
+	constexpr uint CLUSTER_INDEX_BITS = 21;
+	constexpr uint CLUSTER_INSTANCE_SHIFT = CLUSTER_INDEX_BITS;
+
+	constexpr uint NODE_QUEUE_CAPACITY = MAX_OBJECTS * DAG_BVH_QUEUE_CAPACITY;
+	constexpr uint DEFERRED_CAPACITY = NODE_QUEUE_CAPACITY;
+	constexpr uint CLUSTER_QUEUE_CAPACITY = MAX_CLUSTERS;
+	constexpr uint RASTER_MAX_GROUPS = 65535;
+
+	constexpr uint MAX_SEED_DEPTH = 2;
+	constexpr uint SEED_GROUPS = 8;
+	constexpr uint MAX_GROUPS = 8192;
+	constexpr uint MAX_BATCH = 1024;
+	constexpr uint DEBUG_ITERATION_CAP = 1u << 20;
+	constexpr uint DEFAULT_SEED_DEPTH = 1;
+	constexpr uint DEFAULT_GROUPS = 512;
+	constexpr uint DEFAULT_NODE_BATCH = 32;
+	constexpr uint DEFAULT_CLUSTER_BATCH = 32;
+	constexpr uint THREADS = 64;
+	constexpr uint FILL_THREADS = 64;
+	constexpr uint TRAVERSE_CONSTS_DWORDS = 8;
+	constexpr uint QUEUE_FILL_CONSTS_DWORDS = 4;
+
+	constexpr uint HDR_NODE_WRITE = 0;
+	constexpr uint HDR_NODE_READ = 4;
+	constexpr uint HDR_NODE_PENDING = 8;
+	constexpr uint HDR_DEFERRED_COUNT = 12;
+	constexpr uint HDR_P1_CLUSTER_WRITE = 16;
+	constexpr uint HDR_P1_CLUSTER_READ = 20;
+	constexpr uint HDR_P2_CLUSTER_WRITE = 24;
+	constexpr uint HDR_P2_CLUSTER_READ = 28;
 	constexpr uint HEADER_BYTES = 64;
-	constexpr uint HEADER_LIST1_COUNT = 0;
-	constexpr uint HEADER_LIST1_CURSOR = 4;
-	constexpr uint HEADER_LIST2_COUNT = 8;
-	constexpr uint HEADER_LIST2_CURSOR = 12;
-	constexpr uint HEADER_CONTINUATION_COUNT = 16;
 	constexpr uint HEADER_DWORDS = HEADER_BYTES / sizeof(uint);
 
-	constexpr uint STATE_OFFSET = HEADER_BYTES;
-	constexpr uint STATE_STRIDE = 16;
-	constexpr uint STATE_PACKED_ENTRY = 0;
-	constexpr uint STATE_FLAGS = 4;
-	constexpr uint STATE_LEAF_COUNT = 8;
-	constexpr uint STATE_REQUESTED = 12;
+	constexpr uint INSTANCE_TABLE_OFFSET = HEADER_BYTES;
+	constexpr uint GROUP_WORK_OFFSET = INSTANCE_TABLE_OFFSET + MAX_OBJECTS * sizeof(uint);
+	constexpr uint NODE_QUEUE_OFFSET = GROUP_WORK_OFFSET + MAX_GROUPS * sizeof(uint);
+	constexpr uint P1_CLUSTER_QUEUE_OFFSET = NODE_QUEUE_OFFSET + NODE_QUEUE_CAPACITY * sizeof(uint);
+	constexpr uint P2_CLUSTER_QUEUE_OFFSET = P1_CLUSTER_QUEUE_OFFSET + CLUSTER_QUEUE_CAPACITY * sizeof(uint);
+	constexpr uint DEFERRED_OFFSET = P2_CLUSTER_QUEUE_OFFSET + CLUSTER_QUEUE_CAPACITY * sizeof(uint);
+	constexpr uint BYTES = DEFERRED_OFFSET + DEFERRED_CAPACITY * sizeof(uint);
 
-	constexpr uint LEAF_SLAB_OFFSET = STATE_OFFSET + MAX_OBJECTS * STATE_STRIDE;
-	constexpr uint LEAF_SLAB_BYTES = MAX_OBJECTS * DAG_BVH_QUEUE_CAPACITY * sizeof(uint);
-
-	constexpr uint WORK_ENTRY_BYTES = 8;
-	constexpr uint WORK_LIST_BYTES = DAG_WORK_LIST_CAPACITY * WORK_ENTRY_BYTES;
-	constexpr uint LIST1_OFFSET = LEAF_SLAB_OFFSET + LEAF_SLAB_BYTES;
-	constexpr uint LIST2_OFFSET = LIST1_OFFSET + WORK_LIST_BYTES;
-	constexpr uint CONTINUATION_OFFSET = LIST2_OFFSET + WORK_LIST_BYTES;
-	constexpr uint BYTES = CONTINUATION_OFFSET + MAX_OBJECTS * sizeof(uint);
-
-	constexpr uint FLAG_DEFERRED = 1u;
-	constexpr uint FLAG_SETTLED = 2u;
-	constexpr uint RETEST_BIT = 0x80000000u;
+	constexpr uint FRAME_FILL_DWORDS = NODE_QUEUE_CAPACITY + 2 * CLUSTER_QUEUE_CAPACITY;
+	constexpr uint PASS2_FILL_DWORDS = NODE_QUEUE_CAPACITY;
+	constexpr uint FILL_GROUPS = (FRAME_FILL_DWORDS + FILL_THREADS - 1) / FILL_THREADS;
 }
-static_assert(static_cast<unsigned long long>(dagwalk::BYTES) <= static_cast<unsigned long long>(BUFFER_MAX_SIZE), "dagWalkBuffer must fit a single buffer");
-static_assert(dagwalk::HEADER_CONTINUATION_COUNT < dagwalk::HEADER_BYTES, "dagwalk header slots must fit the header");
-static_assert(candidatebudget::PASS1_LIMIT_SLOT < candidatebudget::CLUSTER_SIZE_SLOTS, "budget slots must fit localClusterSizeBuffer");
-static_assert(candidatebudget::DROPPED_SLOT < candidatebudget::PASS1_LIMIT_SLOT, "pass-1 limit slot follows the budget slots");
+static_assert(MAX_DAG_BVH_NODES <= (1u << traversal::NODE_INDEX_BITS), "node index must fit its queue entry field");
+static_assert(MAX_OBJECTS <= (1u << traversal::INSTANCE_BITS), "instance id must fit its queue entry field");
+static_assert(static_cast<unsigned long long>(MAX_OBJECTS) * MAX_MESHES_CLUSTERS <= (1ull << traversal::CLUSTER_INDEX_BITS), "cluster index must fit its queue entry field");
+static_assert(traversal::NODE_INSTANCE_SHIFT + traversal::INSTANCE_BITS + 1 <= 31, "no node entry may equal NOT_READY");
+static_assert(traversal::CLUSTER_INSTANCE_SHIFT + traversal::INSTANCE_BITS <= 31, "no cluster entry may equal NOT_READY");
+static_assert(2 * traversal::RASTER_MAX_GROUPS <= MAX_CLUSTERS, "both passes must fit the visible cluster output");
+static_assert(traversal::MAX_GROUPS <= 65535, "traversal groups must fit one dispatch dimension");
+static_assert(traversal::FILL_GROUPS <= 65535, "queue fill groups must fit one dispatch dimension");
+static_assert(traversal::MAX_GROUPS <= traversal::FRAME_FILL_DWORDS && traversal::MAX_GROUPS <= traversal::PASS2_FILL_DWORDS, "one fill dispatch also zeroes the group flags");
+static_assert(traversal::MAX_SEED_DEPTH == 2, "seed expansion is written for depth <= 2");
+static_assert(traversal::DEFAULT_SEED_DEPTH <= traversal::MAX_SEED_DEPTH, "default seed depth must be in range");
+static_assert(traversal::DEFAULT_GROUPS >= 1 && traversal::DEFAULT_GROUPS <= traversal::MAX_GROUPS, "default group count must be in range");
+static_assert(traversal::DEFAULT_NODE_BATCH >= 1 && traversal::DEFAULT_NODE_BATCH <= traversal::MAX_BATCH, "default node batch must be in range");
+static_assert(traversal::DEFAULT_CLUSTER_BATCH >= 1 && traversal::DEFAULT_CLUSTER_BATCH <= traversal::MAX_BATCH, "default cluster batch must be in range");
+static_assert(traversal::HDR_P2_CLUSTER_READ < traversal::HEADER_BYTES, "traversal header slots must fit the header");
+static_assert(static_cast<unsigned long long>(traversal::BYTES) <= static_cast<unsigned long long>(BUFFER_MAX_SIZE), "traversalBuffer must fit a single buffer");
 
 #if ENGINE_DEBUG_CULLTEST
 namespace culltestcapture
@@ -345,8 +351,6 @@ namespace culltestcapture
 	constexpr uint SHADER_FLAG_FORCE_FLAT_DAG = 1u;
 	constexpr uint SHADER_FLAG_NO_DAG_FRUSTUM = 2u;
 	constexpr uint SHADER_FLAG_CAPTURE = 4u;
-	constexpr uint SHADER_FLAG_SPILL_ALL = 8u;
-	constexpr uint SHADER_FLAG_SPILL_NONE = 16u;
 	constexpr uint SHADER_FLAG_FORCE_NODE_DEFER = 32u;
 	constexpr uint SHADER_FLAG_FORCE_NODE_DEFER_ODD = 64u;
 }
@@ -437,14 +441,14 @@ namespace render
 		PSO_GBUFFERINDIRECT,
 		PSO_AABBDEBUGDRAW,
 		PSO_GENTERRAININDEX,
-		PSO_UPLOADLOCALOBJ,
-		PSO_CULLCLUSTER,
+		PSO_FILLCULLQUEUES,
+		PSO_TRAVERSE,
 		PSO_INITCLUSTER,
 		PSO_GENHZB,
 		PSO_RASTERIZER,
-		PSO_CULLCLUSTER_POST,
+		PSO_TRAVERSEPOST,
 		PSO_PREPPOSTARGS,
-		PSO_UPLOADPOSTOBJ,
+		PSO_TRAVERSESEEDPOST,
 		PSO_VISBUFFERINITMATERIALCOUNT,
 		PSO_VISBUFFERMATERIALCOUNT,
 		PSO_VISBUFFERMATERIALOFFSET,
@@ -455,12 +459,9 @@ namespace render
 		PSO_TEXPREVIEWFLOAT,
 		PSO_TEXPREVIEWUINT,
 		PSO_INSTCULL,
-		PSO_PREPCULLARGS,
+		PSO_WRITERASTERARGS,
 		PSO_GROUPCULL,
-		PSO_WALKDAG,
-		PSO_WALKDAGPOST,
-		PSO_DRAINDAG,
-		PSO_DRAINDAGPOST,
+		PSO_TRAVERSESEED,
 		PSO_END,
 	};
 }

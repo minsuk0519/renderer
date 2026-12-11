@@ -52,13 +52,17 @@ namespace render
 	constexpr uint DEBUG_READBACK_INSTCULL_BYTES = 2 * sizeof(uint);
 	constexpr uint DEBUG_READBACK_SGHCULL_OFFSET = DEBUG_READBACK_INSTCULL_OFFSET + DEBUG_READBACK_INSTCULL_BYTES;
 	constexpr uint DEBUG_READBACK_SGHCULL_BYTES = 3 * sizeof(uint);
+	constexpr uint DEBUG_READBACK_TRAVERSAL_OFFSET = 4352;
+	constexpr uint DEBUG_READBACK_TRAVERSAL_BYTES = 64;
 #if ENGINE_DEBUG_MEMVIEW
 	constexpr uint DEBUG_READBACK_BUFFER_SIZE = DEBUG_READBACK_MEMVIEW_BYTES;
 #else
-	constexpr uint DEBUG_READBACK_BUFFER_SIZE = DEBUG_READBACK_SGHCULL_OFFSET + DEBUG_READBACK_SGHCULL_BYTES;
+	constexpr uint DEBUG_READBACK_BUFFER_SIZE = DEBUG_READBACK_TRAVERSAL_OFFSET + DEBUG_READBACK_TRAVERSAL_BYTES;
 #endif // ENGINE_DEBUG_MEMVIEW
-	static_assert(DEBUG_READBACK_BUFFER_SIZE >= DEBUG_READBACK_SGHCULL_OFFSET + DEBUG_READBACK_SGHCULL_BYTES,
-		"debug readback buffer must hold the instance-cull and sgh-cull copies");
+	static_assert(DEBUG_READBACK_TRAVERSAL_OFFSET >= DEBUG_READBACK_SGHCULL_OFFSET + DEBUG_READBACK_SGHCULL_BYTES,
+		"traversal header copy must not overlap the sgh-cull copy");
+	static_assert(DEBUG_READBACK_BUFFER_SIZE >= DEBUG_READBACK_TRAVERSAL_OFFSET + DEBUG_READBACK_TRAVERSAL_BYTES,
+		"debug readback buffer must hold the instance-cull, sgh-cull and traversal header copies");
 #endif // ENGINE_DEBUG_READBACK
 }  // namespace render
 

@@ -60,6 +60,10 @@ private:
 	bool createSwapChain();
 	bool createFrameResources();
 	void generateHZB();
+#if ENGINE_DEBUG_CULLTEST
+	void ensureCullTestReadback();
+	void readbackCullTest();
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 private:
 	//created from engine
@@ -95,12 +99,12 @@ private:
 
 	buffer* commandBuffer = nullptr;
 	buffer* objectConstBuffer = nullptr;
-	buffer* localClusterOffsetBuffer = nullptr;
 	buffer* localClusterSizeBuffer = nullptr;
-	buffer* occludedClusterBuffer = nullptr;
 	buffer* clusterIndirectionBuffer = nullptr;
 	buffer* debugStatsBuffer = nullptr;
+	buffer* traversalBuffer = nullptr;
 	uint clusterStatsFrameCounter = 0;
+	bool traverseDropsActive = false;
 	buffer* materialPixelCountsBuffer = nullptr;
 	buffer* materialMemoryOffsetBuffer = nullptr;
 	buffer* materialPixelArgsBuffer = nullptr;
@@ -130,6 +134,14 @@ private:
 	buffer* sghStateBuffer = nullptr;
 	uint sghUploadedVersion = UINT_MAX;
 	buffer* clusterBoundBuffer = nullptr;
+#if ENGINE_DEBUG_CULLTEST
+	buffer* cullTestReadback = nullptr;
+	bool cullTestReadbackAttempted = false;
+	uint cullTestNodeQueueCapacity = 0;
+	uint cullTestClusterQueueCapacity = 0;
+	uint cullTestDeferredCapacity = 0;
+	uint cullTestVisibleCapacity = 0;
+#endif // #if ENGINE_DEBUG_CULLTEST
 	
 
 	bool debugCamMode = false;
@@ -153,7 +165,33 @@ private:
 		uint clusterSurvivors = 0;
 		uint triCandidates = 0;
 		uint triSurvivors = 0;
-		uint clusterWalkSkipped = 0;
+		uint visibleDropped = 0;
+	};
+
+	struct dagPassStats
+	{
+		uint bvhInstances = 0;
+		uint seedNodes = 0;
+		uint nodesTested = 0;
+		uint clustersEmitted = 0;
+		uint iterations = 0;
+		uint items = 0;
+		uint emptyPolls = 0;
+		uint groupsWithWork = 0;
+		uint iterationCapHit = 0;
+		uint nodeQueueDropped = 0;
+		uint clusterQueueDropped = 0;
+	};
+
+	struct dagStats
+	{
+		dagPassStats pass1{};
+		dagPassStats pass2{};
+		uint nodesHzbDeferred = 0;
+		uint deferListFull = 0;
+		uint nodesHzbCulled = 0;
+		uint nodesRevived = 0;
+		uint guardRejected = 0;
 	};
 
 	struct cullStats
@@ -170,6 +208,7 @@ private:
 		uint sghPass2Candidates = 0;
 		uint sghGroupsDeferred = 0;
 		bool hzbActive = false;
+		dagStats dag{};
 	};
 
 	static constexpr uint CULLSTATS_HISTORY = 120;
