@@ -11,6 +11,7 @@
 #include <render/framebuffer.hpp>
 #include <render/hzb.hpp>
 #include <render/render_debug.hpp>
+#include <render/cull_debug.hpp>
 #include <world/world.hpp>
 #include <render/shader_defines.hpp>
 
@@ -25,6 +26,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <format>
+#include <tuple>
 
 //TODO
 uint vsync = 0;
@@ -67,6 +71,11 @@ namespace renderGuiSetting
 
 	bool ssaoEnabled = true;
 	bool hzbCullEnabled = true;
+	bool dagNodeHzbEnabled = true;
+	int traverseSeedDepth = static_cast<int>(traversal::DEFAULT_SEED_DEPTH);
+	int traverseGroups = static_cast<int>(traversal::DEFAULT_GROUPS);
+	int traverseNodeBatch = static_cast<int>(traversal::DEFAULT_NODE_BATCH);
+	int traverseClusterBatch = static_cast<int>(traversal::DEFAULT_CLUSTER_BATCH);
 	bool clusterCullEnabled = true;
 	bool triCullEnabled = true;
 	float dagPixelError = DAG_DEFAULT_PIXEL_ERROR;
@@ -74,6 +83,258 @@ namespace renderGuiSetting
 
 namespace
 {
+	constexpr uint CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET = cullslots::CLUSTER_SIZE_DRAW_ARGS_SLOT * sizeof(uint);
+	constexpr uint CLUSTER_SIZE_RASTER_DISPATCH_ARGS_BYTE_OFFSET = cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT * sizeof(uint);
+
+	static_assert(traversal::RASTER_MAX_GROUPS == D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, "visible clusters are clamped to one dispatch dimension");
+
+	struct traversalParams
+	{
+		uint seedDepth = 0;
+		uint groups = 0;
+		uint nodeBatch = 0;
+		uint clusterBatch = 0;
+		uint nodeCapacity = 0;
+		uint clusterCapacity = 0;
+		uint deferredCapacity = 0;
+		uint visibleCapacity = 0;
+	};
+
+	traversalParams resolveTraversalParams()
+	{
+		traversalParams params;
+		params.seedDepth = static_cast<uint>((std::max)(renderGuiSetting::traverseSeedDepth, 0));
+		params.groups = static_cast<uint>((std::max)(renderGuiSetting::traverseGroups, 0));
+		params.nodeBatch = static_cast<uint>((std::max)(renderGuiSetting::traverseNodeBatch, 0));
+		params.clusterBatch = static_cast<uint>((std::max)(renderGuiSetting::traverseClusterBatch, 0));
+		params.nodeCapacity = traversal::NODE_QUEUE_CAPACITY;
+		params.clusterCapacity = traversal::CLUSTER_QUEUE_CAPACITY;
+		params.deferredCapacity = traversal::DEFERRED_CAPACITY;
+		params.visibleCapacity = traversal::RASTER_MAX_GROUPS;
+#if ENGINE_DEBUG_CULLTEST
+		const culldebug::switches& activeSwitches = culldebug::getSwitches();
+		if (activeSwitches.overrideTraversal)
+		{
+			params.seedDepth = activeSwitches.seedDepth;
+			params.groups = activeSwitches.groups;
+			params.nodeBatch = activeSwitches.nodeBatch;
+			params.clusterBatch = activeSwitches.clusterBatch;
+		}
+		params.nodeCapacity = culldebug::capacityFor(activeSwitches.nodeQueueCapacity, traversal::NODE_QUEUE_CAPACITY);
+		params.clusterCapacity = culldebug::capacityFor(activeSwitches.clusterQueueCapacity, traversal::CLUSTER_QUEUE_CAPACITY);
+		params.deferredCapacity = culldebug::capacityFor(activeSwitches.deferredCapacity, traversal::DEFERRED_CAPACITY);
+		params.visibleCapacity = culldebug::capacityFor(activeSwitches.visibleCapacity, traversal::RASTER_MAX_GROUPS);
+#endif // #if ENGINE_DEBUG_CULLTEST
+		params.seedDepth = (std::min)(params.seedDepth, traversal::MAX_SEED_DEPTH);
+		params.groups = std::clamp(params.groups, 1u, traversal::MAX_GROUPS);
+		params.nodeBatch = std::clamp(params.nodeBatch, 1u, traversal::MAX_BATCH);
+		params.clusterBatch = std::clamp(params.clusterBatch, 1u, traversal::MAX_BATCH);
+
+		TC_ASSERT(params.seedDepth <= traversal::MAX_SEED_DEPTH);
+		TC_ASSERT(params.groups >= 1 && params.groups <= traversal::MAX_GROUPS);
+		TC_ASSERT(params.nodeBatch >= 1 && params.nodeBatch <= traversal::MAX_BATCH);
+		TC_ASSERT(params.clusterBatch >= 1 && params.clusterBatch <= traversal::MAX_BATCH);
+		TC_ASSERT(params.nodeCapacity <= traversal::NODE_QUEUE_CAPACITY);
+		TC_ASSERT(params.clusterCapacity <= traversal::CLUSTER_QUEUE_CAPACITY);
+		TC_ASSERT(params.deferredCapacity <= traversal::DEFERRED_CAPACITY);
+		TC_ASSERT(params.visibleCapacity <= traversal::RASTER_MAX_GROUPS);
+		return params;
+	}
+
+	void sendTraverseConsts(const traversalParams& params, bool nodeHzbEnable)
+	{
+		uint consts[traversal::TRAVERSE_CONSTS_DWORDS] =
+		{
+			params.seedDepth,
+			params.nodeBatch,
+			params.clusterBatch,
+			nodeHzbEnable ? 1u : 0u,
+			params.nodeCapacity,
+			params.clusterCapacity,
+			params.deferredCapacity,
+			params.visibleCapacity,
+		};
+		render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_TRAVERSE, traversal::TRAVERSE_CONSTS_DWORDS, consts);
+	}
+
+#if ENGINE_DEBUG_STATS
+	struct traversalEndState
+	{
+		std::array<uint, traversal::HEADER_DWORDS> header{};
+		uint p1ClusterDropped = 0;
+		uint p2ClusterDropped = 0;
+		uint p2NodeDropped = 0;
+		uint deferListFull = 0;
+		uint p1Survivors = 0;
+		uint p2Survivors = 0;
+		uint iterationCapHits = 0;
+	};
+
+	uint traversalHeaderWord(const traversalEndState& state, uint byteOffset)
+	{
+		TC_ASSERT(byteOffset < traversal::HEADER_BYTES);
+		return state.header[byteOffset / sizeof(uint)];
+	}
+
+	void checkClusterQueueDrained(uint pass, uint write, uint read, uint dropped, uint capacity)
+	{
+		const uint stored = (std::min)(write, capacity);
+		TC_CONDITION(read >= stored, std::format("[Traverse] pass{} cluster queue not drained: read={} write={} capacity={}", pass, read, write, capacity).c_str());
+		TC_CONDITION(dropped == write - stored, std::format("[Traverse] pass{} cluster drop count mismatch: dropped={} write={} capacity={}", pass, dropped, write, capacity).c_str());
+	}
+
+	void checkTraversalInvariants(const traversalEndState& state, const traversalParams& params)
+	{
+		if (state.iterationCapHits != 0)
+		{
+			return;
+		}
+
+		const uint pending = traversalHeaderWord(state, traversal::HDR_NODE_PENDING);
+		const uint nodeWrite = traversalHeaderWord(state, traversal::HDR_NODE_WRITE);
+		const uint nodeRead = traversalHeaderWord(state, traversal::HDR_NODE_READ);
+		const uint nodeStored = (std::min)(nodeWrite, params.nodeCapacity);
+		TC_CONDITION(pending == 0, std::format("[Traverse] node entries still pending at end of frame: pending={}", pending).c_str());
+		TC_CONDITION(nodeRead >= nodeStored, std::format("[Traverse] node queue not drained: read={} write={} capacity={}", nodeRead, nodeWrite, params.nodeCapacity).c_str());
+		TC_CONDITION(state.p2NodeDropped == nodeWrite - nodeStored, std::format("[Traverse] node drop count mismatch: dropped={} write={} capacity={}", state.p2NodeDropped, nodeWrite, params.nodeCapacity).c_str());
+
+		checkClusterQueueDrained(1, traversalHeaderWord(state, traversal::HDR_P1_CLUSTER_WRITE), traversalHeaderWord(state, traversal::HDR_P1_CLUSTER_READ), state.p1ClusterDropped, params.clusterCapacity);
+		checkClusterQueueDrained(2, traversalHeaderWord(state, traversal::HDR_P2_CLUSTER_WRITE), traversalHeaderWord(state, traversal::HDR_P2_CLUSTER_READ), state.p2ClusterDropped, params.clusterCapacity);
+
+		const uint deferred = traversalHeaderWord(state, traversal::HDR_DEFERRED_COUNT);
+		TC_CONDITION(state.deferListFull == deferred - (std::min)(deferred, params.deferredCapacity), std::format("[Traverse] deferred list drop count mismatch: full={} deferred={} capacity={}", state.deferListFull, deferred, params.deferredCapacity).c_str());
+
+		TC_CONDITION(state.p1Survivors <= params.visibleCapacity, std::format("[Traverse] pass1 survivors {} exceed the visible capacity {}", state.p1Survivors, params.visibleCapacity).c_str());
+		TC_CONDITION(state.p2Survivors <= params.visibleCapacity, std::format("[Traverse] pass2 survivors {} exceed the visible capacity {}", state.p2Survivors, params.visibleCapacity).c_str());
+	}
+#endif // #if ENGINE_DEBUG_STATS
+
+	float dagNodeHzbRate(uint hzbEvents, uint nodesTested)
+	{
+		if (nodesTested == 0)
+		{
+			return 0.0f;
+		}
+		return static_cast<float>(hzbEvents) / static_cast<float>(nodesTested);
+	}
+
+	float itemsPerIteration(uint items, uint iterations)
+	{
+		if (iterations == 0)
+		{
+			return 0.0f;
+		}
+		return static_cast<float>(items) / static_cast<float>(iterations);
+	}
+
+#if ENGINE_DEBUG_CULLTEST
+	constexpr uint alignCullTestReadback(uint offset)
+	{
+		return (offset + 255u) & ~255u;
+	}
+
+	constexpr uint CULLTEST_CLUSTER_SIZE_BYTES = cullslots::CLUSTER_SIZE_SLOT_COUNT * sizeof(uint);
+	constexpr uint CULLTEST_STATS_BYTES = cullslots::DEBUG_STATS_SLOT_COUNT * sizeof(uint);
+	constexpr uint CULLTEST_CLUSTER_QUEUE_BYTES = traversal::CLUSTER_QUEUE_CAPACITY * sizeof(uint);
+	constexpr uint CULLTEST_DEFERRED_BYTES = traversal::DEFERRED_CAPACITY * sizeof(uint);
+	constexpr uint CULLTEST_CLUSTER_SIZE_OFFSET = 0;
+	constexpr uint CULLTEST_STATS_OFFSET = alignCullTestReadback(CULLTEST_CLUSTER_SIZE_OFFSET + CULLTEST_CLUSTER_SIZE_BYTES);
+	constexpr uint CULLTEST_INSTLIST_OFFSET = alignCullTestReadback(CULLTEST_STATS_OFFSET + CULLTEST_STATS_BYTES);
+	constexpr uint CULLTEST_HEADER_OFFSET = alignCullTestReadback(CULLTEST_INSTLIST_OFFSET + instlist::INSTLIST_BYTES);
+	constexpr uint CULLTEST_P1_QUEUE_OFFSET = alignCullTestReadback(CULLTEST_HEADER_OFFSET + traversal::HEADER_BYTES);
+	constexpr uint CULLTEST_P2_QUEUE_OFFSET = alignCullTestReadback(CULLTEST_P1_QUEUE_OFFSET + CULLTEST_CLUSTER_QUEUE_BYTES);
+	constexpr uint CULLTEST_DEFERRED_OFFSET = alignCullTestReadback(CULLTEST_P2_QUEUE_OFFSET + CULLTEST_CLUSTER_QUEUE_BYTES);
+	constexpr uint CULLTEST_CAPTURE_OFFSET = alignCullTestReadback(CULLTEST_DEFERRED_OFFSET + CULLTEST_DEFERRED_BYTES);
+	constexpr uint CULLTEST_READBACK_BYTES = CULLTEST_CAPTURE_OFFSET + culltestcapture::BYTES;
+
+	static_assert(sizeof(std::array<uint, 3>) == culltestcapture::ENTRY_BYTES, "capture entries are read back as packed uint3 triples");
+	static_assert(culltestcapture::POST_COUNT_OFFSET == culltestcapture::MAIN_COUNT_OFFSET + sizeof(uint), "main and post capture counts are read back as one uint2");
+	static_assert(std::tuple_size_v<decltype(culldebug::frameCapture::clusterSize)> == cullslots::CLUSTER_SIZE_SLOT_COUNT, "clusterSize mirrors localClusterSizeBuffer");
+	static_assert(std::tuple_size_v<decltype(culldebug::frameCapture::stats)> == cullslots::DEBUG_STATS_SLOT_COUNT, "stats mirrors debugStatsBuffer");
+	static_assert(std::tuple_size_v<decltype(culldebug::frameCapture::traversalHeader)> == traversal::HEADER_DWORDS, "traversalHeader mirrors the traversal buffer header");
+
+	void copyBufferForReadback(ID3D12GraphicsCommandList* cmdList, buffer* readback, uint readbackOffset, buffer* source, uint sourceOffset, uint byteCount)
+	{
+		const CD3DX12_RESOURCE_BARRIER toCopySource = CD3DX12_RESOURCE_BARRIER::Transition(
+			source->getResource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		cmdList->ResourceBarrier(1, &toCopySource);
+
+		cmdList->CopyBufferRegion(readback->getResource(), readbackOffset, source->getResource(), sourceOffset, byteCount);
+
+		const CD3DX12_RESOURCE_BARRIER toCommon = CD3DX12_RESOURCE_BARRIER::Transition(
+			source->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+		cmdList->ResourceBarrier(1, &toCommon);
+	}
+
+	void copyUintList(std::vector<uint>& out, const unsigned char* source, uint count)
+	{
+		out.resize(count);
+		if (count > 0)
+		{
+			memcpy(out.data(), source, static_cast<size_t>(count) * sizeof(uint));
+		}
+	}
+
+	void copyTripleList(std::vector<std::array<uint, 3>>& out, const unsigned char* source, uint count)
+	{
+		out.resize(count);
+		if (count > 0)
+		{
+			memcpy(out.data(), source, static_cast<size_t>(count) * culltestcapture::ENTRY_BYTES);
+		}
+	}
+#endif // #if ENGINE_DEBUG_CULLTEST
+
+#if defined(_DEBUG)
+	const char* debugLayerSeverityName(D3D12_MESSAGE_SEVERITY severity)
+	{
+		switch (severity)
+		{
+		case D3D12_MESSAGE_SEVERITY_CORRUPTION:
+			return "CORRUPTION";
+		case D3D12_MESSAGE_SEVERITY_ERROR:
+			return "ERROR";
+		case D3D12_MESSAGE_SEVERITY_WARNING:
+			return "WARNING";
+		case D3D12_MESSAGE_SEVERITY_INFO:
+			return "INFO";
+		case D3D12_MESSAGE_SEVERITY_MESSAGE:
+			return "MESSAGE";
+		}
+		return "UNKNOWN";
+	}
+
+	void drainDebugLayerMessages(ID3D12Device* device)
+	{
+		TC_ASSERT(device != nullptr);
+		Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue;
+		if (device == nullptr || FAILED(device->QueryInterface(IID_PPV_ARGS(&infoQueue))))
+		{
+			return;
+		}
+
+		const UINT64 messageCount = infoQueue->GetNumStoredMessages();
+		for (UINT64 i = 0; i < messageCount; ++i)
+		{
+			SIZE_T messageBytes = 0;
+			if (FAILED(infoQueue->GetMessage(i, nullptr, &messageBytes)) || messageBytes == 0)
+			{
+				continue;
+			}
+
+			std::vector<unsigned char> storage(messageBytes);
+			D3D12_MESSAGE* message = std::bit_cast<D3D12_MESSAGE*>(storage.data());
+			if (FAILED(infoQueue->GetMessage(i, message, &messageBytes)))
+			{
+				continue;
+			}
+
+			TC_LOG_ERROR(std::format("[D3D12] {} {} {}", debugLayerSeverityName(message->Severity), static_cast<int>(message->ID), message->pDescription).c_str());
+		}
+		infoQueue->ClearStoredMessages();
+	}
+#endif // #if defined(_DEBUG)
+
 	float dagErrorThreshold()
 	{
 		const uint height = e_globWindow.height();
@@ -89,8 +350,6 @@ namespace
 void bindglobalBuffers()
 {
 //	descriptor* clustersizeUAV = localClusterSizeBuffer->getDesc(buf::GBF_UAV);
-//	descriptor* clusteroffsetUAV = localClusterOffsetBuffer->getDesc(buf::GBF_UAV);
-//	descriptor* clusteroffsetSRV = localClusterOffsetBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* meshInfoBufferSRV = ubManager->meshInfoBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* lodInfoBufferSRV = ubManager->lodInfoBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* clusterInfoBufferSRV = ubManager->clusterInfoBuffer->getDesc(buf::GBF_SRV);
@@ -158,11 +417,10 @@ bool renderer::init(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Micro
 
 	commandBuffer = e_globBufAllocator.alloc(nullptr, (MAX_OBJECTS * 2 + 1) * sizeof(uint) * 5, 1, buf::GBF_UAV | buf::GBF_CBV, 0);
 	objectConstBuffer = e_globBufAllocator.alloc(nullptr, consts::CONST_OBJ_SIZE * 256, 1, buf::GBF_CBV, 0);
-	localClusterOffsetBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint) * 3, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
-	localClusterSizeBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * 24, 1, buf::GBF_UAV, 0);
+	localClusterSizeBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * cullslots::CLUSTER_SIZE_SLOT_COUNT, 1, buf::GBF_UAV, 0);
 	clusterIndirectionBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint), 1, buf::GBF_UAV | buf::GBF_SRV, 0);
-	occludedClusterBuffer = e_globBufAllocator.alloc(nullptr, MAX_CLUSTERS * sizeof(uint) * 3, 1, buf::GBF_UAV | buf::GBF_SRV, 0);
-	debugStatsBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * 32, 1, buf::GBF_UAV, 0);
+	debugStatsBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * cullslots::DEBUG_STATS_SLOT_COUNT, 1, buf::GBF_UAV, 0);
+	traversalBuffer = e_globBufAllocator.alloc(nullptr, traversal::BYTES, 1, buf::GBF_UAV, 0);
 	materialPixelCountsBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * (MAX_OBJECTS), 1, buf::GBF_UAV, 0);
 	materialMemoryOffsetBuffer = e_globBufAllocator.alloc(nullptr, sizeof(uint) * (MAX_OBJECTS), 1, buf::GBF_UAV, 0);
 	materialPixelArgsBuffer    = e_globBufAllocator.alloc(nullptr, sizeof(uint) * 4, 1, buf::GBF_UAV, 0);
@@ -247,6 +505,9 @@ void renderer::close()
 	render::closeCmdQueue();
 	render::cleanUpPSO();
 	shaders::cleanup();
+#if defined(_DEBUG)
+	drainDebugLayerMessages(device.Get());
+#endif // #if defined(_DEBUG)
 }
 
 bool renderer::createDevice(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Microsoft::WRL::ComPtr<IDXGIAdapter1>& adapter)
@@ -259,9 +520,14 @@ bool renderer::createDevice(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, con
 	Microsoft::WRL::ComPtr<ID3D12InfoQueue> pInfoQueue;
 	if (SUCCEEDED(device.As(&pInfoQueue)))
 	{
-		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, TRUE);
-		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE);
-		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, TRUE);
+#if ENGINE_DEBUG_CULLTEST
+		const BOOL breakOnSeverity = culldebug::hasFrameHooks() ? FALSE : TRUE;
+#else
+		const BOOL breakOnSeverity = TRUE;
+#endif // #if ENGINE_DEBUG_CULLTEST
+		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, breakOnSeverity);
+		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, breakOnSeverity);
+		pInfoQueue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, breakOnSeverity);
 
 		D3D12_MESSAGE_SEVERITY Severities[] = {
 			D3D12_MESSAGE_SEVERITY_INFO
@@ -445,9 +711,7 @@ bool renderer::createFrameResources()
 
 		render::getpipelinestate(render::PSO_GBUFFERINDIRECT)->setCommandSignature(sigData[0]);
 		render::getpipelinestate(render::PSO_VISBUFFER)->setCommandSignature(sigData[0]);
-		render::getpipelinestate(render::PSO_CULLCLUSTER)->setCommandSignature(sigData[1]);
 		render::getpipelinestate(render::PSO_RASTERIZER)->setCommandSignature(sigData[2]);
-		render::getpipelinestate(render::PSO_CULLCLUSTER_POST)->setCommandSignature(sigData[1]);
 
 		sigData[3].push_back({ D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT, CBV_VISBUFFER_MATERIALID, 1 });
 
@@ -567,12 +831,104 @@ const char* debugDrawVersion[]
 	"SSAO",
 };
 
+#if ENGINE_DEBUG_CULLTEST
+void renderer::ensureCullTestReadback()
+{
+	if (cullTestReadbackAttempted)
+	{
+		return;
+	}
+	cullTestReadbackAttempted = true;
+	cullTestReadback = e_globBufAllocator.alloc(nullptr, CULLTEST_READBACK_BYTES, 1, 0, buf::RESOURCE_READBACK, DXGI_FORMAT_UNKNOWN, 0, 0, 1, {}, nullptr, 0, 0, "cull test readback buffer");
+	TC_CONDITION(cullTestReadback != nullptr, "[CullTest] failed to create the cull-test readback buffer");
+}
+
+void renderer::readbackCullTest()
+{
+	ensureCullTestReadback();
+	if (cullTestReadback == nullptr || outDebugBuffer == nullptr)
+	{
+		return;
+	}
+
+	commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+	computeQueue->bindPSO(render::PSO_RASTERIZER);
+	auto computeCmdList = computeQueue->getCmdList();
+	{
+		GPU_EVENT(computeCmdList.Get(), "Copy CullTest Readback");
+
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_CLUSTER_SIZE_OFFSET, localClusterSizeBuffer, 0, CULLTEST_CLUSTER_SIZE_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_STATS_OFFSET, debugStatsBuffer, 0, CULLTEST_STATS_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_INSTLIST_OFFSET, instanceListBuffer, 0, instlist::INSTLIST_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_HEADER_OFFSET, traversalBuffer, 0, traversal::HEADER_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_P1_QUEUE_OFFSET, traversalBuffer, traversal::P1_CLUSTER_QUEUE_OFFSET, CULLTEST_CLUSTER_QUEUE_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_P2_QUEUE_OFFSET, traversalBuffer, traversal::P2_CLUSTER_QUEUE_OFFSET, CULLTEST_CLUSTER_QUEUE_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_DEFERRED_OFFSET, traversalBuffer, traversal::DEFERRED_OFFSET, CULLTEST_DEFERRED_BYTES);
+		copyBufferForReadback(computeCmdList.Get(), cullTestReadback, CULLTEST_CAPTURE_OFFSET, outDebugBuffer, 0, culltestcapture::BYTES);
+	}
+
+	computeQueue->execute({ computeCmdList });
+	computeQueue->flush();
+
+	unsigned char* readbackData = nullptr;
+	if (!cullTestReadback->mapReadbackBuffer(&readbackData, CULLTEST_READBACK_BYTES))
+	{
+		TC_LOG_ERROR("[CullTest] failed to map the cull-test readback buffer");
+		return;
+	}
+
+	culldebug::frameCapture capture;
+	memcpy(capture.clusterSize.data(), readbackData + CULLTEST_CLUSTER_SIZE_OFFSET, CULLTEST_CLUSTER_SIZE_BYTES);
+	memcpy(capture.stats.data(), readbackData + CULLTEST_STATS_OFFSET, CULLTEST_STATS_BYTES);
+
+	uint instanceCounts[2] = {};
+	memcpy(instanceCounts, readbackData + CULLTEST_INSTLIST_OFFSET + instlist::OFF_PASS1_COUNT, sizeof(instanceCounts));
+	const uint pass1Count = (std::min)(instanceCounts[0], MAX_CULL_INSTANCES);
+	const uint pass2Count = (std::min)(instanceCounts[1], MAX_CULL_INSTANCES);
+	copyUintList(capture.pass1Instances, readbackData + CULLTEST_INSTLIST_OFFSET + instlist::HEADER_BYTES, pass1Count);
+	copyUintList(capture.pass2Instances, readbackData + CULLTEST_INSTLIST_OFFSET + instlist::HEADER_BYTES + instlist::LIST_BYTES, pass2Count);
+
+	memcpy(capture.traversalHeader.data(), readbackData + CULLTEST_HEADER_OFFSET, traversal::HEADER_BYTES);
+	capture.nodeQueueCapacity = cullTestNodeQueueCapacity;
+	capture.clusterQueueCapacity = cullTestClusterQueueCapacity;
+	capture.deferredCapacity = cullTestDeferredCapacity;
+	capture.visibleCapacity = cullTestVisibleCapacity;
+
+	const uint pass1QueueCount = (std::min)(capture.traversalHeader[traversal::HDR_P1_CLUSTER_WRITE / sizeof(uint)], cullTestClusterQueueCapacity);
+	const uint pass2QueueCount = (std::min)(capture.traversalHeader[traversal::HDR_P2_CLUSTER_WRITE / sizeof(uint)], cullTestClusterQueueCapacity);
+	const uint deferredCount = (std::min)(capture.traversalHeader[traversal::HDR_DEFERRED_COUNT / sizeof(uint)], cullTestDeferredCapacity);
+	copyUintList(capture.pass1ClusterQueue, readbackData + CULLTEST_P1_QUEUE_OFFSET, pass1QueueCount);
+	copyUintList(capture.pass2ClusterQueue, readbackData + CULLTEST_P2_QUEUE_OFFSET, pass2QueueCount);
+	copyUintList(capture.deferredNodes, readbackData + CULLTEST_DEFERRED_OFFSET, deferredCount);
+
+	uint captureCounts[2] = {};
+	memcpy(captureCounts, readbackData + CULLTEST_CAPTURE_OFFSET + culltestcapture::MAIN_COUNT_OFFSET, sizeof(captureCounts));
+	const uint mainDrawnCount = (std::min)(captureCounts[0], MAX_CLUSTERS);
+	const uint postDrawnCount = (std::min)(captureCounts[1], MAX_CLUSTERS);
+	copyTripleList(capture.mainDrawn, readbackData + CULLTEST_CAPTURE_OFFSET + culltestcapture::MAIN_ENTRIES_OFFSET, mainDrawnCount);
+	copyTripleList(capture.postDrawn, readbackData + CULLTEST_CAPTURE_OFFSET + culltestcapture::POST_ENTRIES_OFFSET, postDrawnCount);
+
+	cullTestReadback->unmapReadbackBuffer();
+
+	culldebug::submitCapture(capture);
+}
+#endif // #if ENGINE_DEBUG_CULLTEST
+
 void renderer::guiCullingToggles()
 {
 	ImGui::Checkbox("HZB Cluster Occlusion", &renderGuiSetting::hzbCullEnabled);
+	ImGui::Checkbox("HZB DAG Node Occlusion", &renderGuiSetting::dagNodeHzbEnabled);
+	ImGui::SliderInt("Traverse Seed Depth", &renderGuiSetting::traverseSeedDepth, 0, static_cast<int>(traversal::MAX_SEED_DEPTH));
+	ImGui::SliderInt("Traverse Groups", &renderGuiSetting::traverseGroups, 1, static_cast<int>(traversal::MAX_GROUPS));
+	ImGui::SliderInt("Traverse Node Batch", &renderGuiSetting::traverseNodeBatch, 1, static_cast<int>(traversal::MAX_BATCH));
+	ImGui::SliderInt("Traverse Cluster Batch", &renderGuiSetting::traverseClusterBatch, 1, static_cast<int>(traversal::MAX_BATCH));
 	ImGui::Checkbox("Cluster Culling", &renderGuiSetting::clusterCullEnabled);
 	ImGui::Checkbox("Triangle Culling", &renderGuiSetting::triCullEnabled);
 	gui::editfloat("DAG Error (px)", 1, &renderGuiSetting::dagPixelError, 0.0f, 64.0f);
+#if ENGINE_DEBUG_CULLTEST
+	ImGui::Checkbox("Force flat DAG scan", &culldebug::editSwitches().forceFlatDag);
+	ImGui::Checkbox("Disable DAG frustum pruning (test)", &culldebug::editSwitches().disableDagFrustum);
+#endif // #if ENGINE_DEBUG_CULLTEST
 }
 
 void renderer::guiSetting()
@@ -658,9 +1014,31 @@ void renderer::guiCullingSetting()
 		row("Cluster survivors", stats.pass1.clusterSurvivors, stats.pass2.clusterSurvivors);
 		row("Tri candidates", stats.pass1.triCandidates, stats.pass2.triCandidates);
 		row("Tri survivors", stats.pass1.triSurvivors, stats.pass2.triSurvivors);
+		row("DAG BVH instances", stats.dag.pass1.bvhInstances, stats.dag.pass2.bvhInstances);
+		row("DAG seed nodes", stats.dag.pass1.seedNodes, stats.dag.pass2.seedNodes);
+		row("DAG nodes tested", stats.dag.pass1.nodesTested, stats.dag.pass2.nodesTested);
+		row("Clusters emitted", stats.dag.pass1.clustersEmitted, stats.dag.pass2.clustersEmitted);
+		row("Traverse iterations", stats.dag.pass1.iterations, stats.dag.pass2.iterations);
+		row("Traverse items", stats.dag.pass1.items, stats.dag.pass2.items);
+		row("Traverse empty polls", stats.dag.pass1.emptyPolls, stats.dag.pass2.emptyPolls);
+		row("Groups with work", stats.dag.pass1.groupsWithWork, stats.dag.pass2.groupsWithWork);
+		row("Node queue dropped", stats.dag.pass1.nodeQueueDropped, stats.dag.pass2.nodeQueueDropped);
+		row("Cluster queue dropped", stats.dag.pass1.clusterQueueDropped, stats.dag.pass2.clusterQueueDropped);
+		row("Visible dropped", stats.pass1.visibleDropped, stats.pass2.visibleDropped);
+		row("Iteration cap hit", stats.dag.pass1.iterationCapHit, stats.dag.pass2.iterationCapHit);
+		row("DAG nodes HZB deferred / culled", stats.dag.nodesHzbDeferred, stats.dag.nodesHzbCulled);
+		row("DAG nodes revived (pass 2)", 0, stats.dag.nodesRevived);
 
 		ImGui::EndTable();
 	}
+
+	ImGui::Text("Items per iteration: pass1=%.2f pass2=%.2f",
+		itemsPerIteration(stats.dag.pass1.items, stats.dag.pass1.iterations),
+		itemsPerIteration(stats.dag.pass2.items, stats.dag.pass2.iterations));
+	ImGui::Text("DAG node HZB rate: pass1=%.3f pass2=%.3f deferListFull=%u guardRejected=%u",
+		dagNodeHzbRate(stats.dag.nodesHzbDeferred, stats.dag.pass1.nodesTested),
+		dagNodeHzbRate(stats.dag.nodesHzbCulled, stats.dag.pass2.nodesTested),
+		stats.dag.deferListFull, stats.dag.guardRejected);
 
 	ImGui::Separator();
 
@@ -1068,13 +1446,33 @@ void renderer::draw([[maybe_unused]] float dt)
 	const uint sghGroupTotal = e_globWorld.getSghGroupTotal();
 	const uint sghSlotTotal = e_globWorld.getSghSlotTotal();
 	const uint instCullDispatchCount = (sghCounts.candidateBound + instlist::INST_CULL_THREADS - 1) / instlist::INST_CULL_THREADS;
-	const uint uploadObjDispatchCount = (std::min)(sghCounts.candidateBound, MAX_CULL_INSTANCES);
 
 	cullStatsData.groupsVisible = sghCounts.visibleGroups;
 	cullStatsData.groupsTotal = sghGroupTotal;
 	cullStatsData.leavesVisible = sghCounts.visibleLeaves;
 
-	const bool hzbCullEnable = hzbReady && renderGuiSetting::hzbCullEnabled && e_globWorld.getMainCam()->hasPrevViewProj();
+#if ENGINE_DEBUG_CULLTEST
+	const bool postHzbEnable = renderGuiSetting::hzbCullEnabled && !culldebug::getSwitches().disableHzb;
+	const uint cullTestFlags = culldebug::shaderFlags();
+#else
+	const bool postHzbEnable = renderGuiSetting::hzbCullEnabled;
+#endif // #if ENGINE_DEBUG_CULLTEST
+	const bool hzbCullEnable = hzbReady && postHzbEnable && e_globWorld.getMainCam()->hasPrevViewProj();
+
+#if ENGINE_DEBUG_CULLTEST
+	const bool nodeHzbSwitchOn = renderGuiSetting::dagNodeHzbEnabled && !culldebug::getSwitches().disableNodeHzb;
+#else
+	const bool nodeHzbSwitchOn = renderGuiSetting::dagNodeHzbEnabled;
+#endif // #if ENGINE_DEBUG_CULLTEST
+	const bool nodeHzbPass1 = hzbCullEnable && nodeHzbSwitchOn;
+	const bool nodeHzbPass2 = postHzbEnable && nodeHzbSwitchOn;
+	const traversalParams traverseParams = resolveTraversalParams();
+#if ENGINE_DEBUG_CULLTEST
+	cullTestNodeQueueCapacity = traverseParams.nodeCapacity;
+	cullTestClusterQueueCapacity = traverseParams.clusterCapacity;
+	cullTestDeferredCapacity = traverseParams.deferredCapacity;
+	cullTestVisibleCapacity = traverseParams.visibleCapacity;
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 	const auto sendSghCullData = [&](bool isPost, bool useHzb)
 	{
@@ -1093,6 +1491,78 @@ void renderer::draw([[maybe_unused]] float dt)
 		computeQueue->sendData(CBV_SGHCULL_CONSTS, instlist::CULL_CONSTS_DWORDS, sghConsts);
 	};
 
+	const auto recordQueueFill = [&](ID3D12GraphicsCommandList* fillCmdList, uint fillDwords)
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(UAV_TRAVERSAL_BUFFER, traversalBuffer, buf::GBF_UAV);
+		uint fillConsts[traversal::QUEUE_FILL_CONSTS_DWORDS] = { traversal::NODE_QUEUE_OFFSET, fillDwords, traversal::GROUP_WORK_OFFSET, traversal::MAX_GROUPS };
+		computeQueue->sendData(CBV_CULLING_QUEUEFILL, traversal::QUEUE_FILL_CONSTS_DWORDS, fillConsts);
+
+		fillCmdList->Dispatch((fillDwords + traversal::FILL_THREADS - 1) / traversal::FILL_THREADS, 1, 1);
+	};
+
+	const auto sendTraversalBindings = [&](bool nodeHzbEnable, bool clusterHzbEnable)
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(UAV_TRAVERSAL_BUFFER, traversalBuffer, buf::GBF_UAV);
+		computeQueue->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_DAG_BVH_BUFFER, ubManager->dagBvhBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
+		computeQueue->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
+		uint dagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
+		computeQueue->sendData(CBV_CULLING_DAGLOD, 1, &dagThresholdBits);
+		computeQueue->sendData(SRV_CULLING_HZB, hzbDepth, buf::GBF_SRV);
+		uint hzbConsts[4] = { e_globWindow.width(), e_globWindow.height(), hzbMipCount, clusterHzbEnable ? 1u : 0u };
+		computeQueue->sendData(CBV_CULLING_HZBCONST, 4, hzbConsts);
+		uint clusterCullFlag = renderGuiSetting::clusterCullEnabled ? 1u : 0u;
+		computeQueue->sendData(CBV_CULLING_DEBUG, 1, &clusterCullFlag);
+		sendTraverseConsts(traverseParams, nodeHzbEnable);
+#if ENGINE_DEBUG_CULLTEST
+		uint traversalCullTestFlags = cullTestFlags;
+		computeQueue->sendData(CBV_CULLING_TEST, 1, &traversalCullTestFlags);
+#endif // #if ENGINE_DEBUG_CULLTEST
+	};
+
+	const auto sendTraverseSeedBindings = [&]()
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
+#if ENGINE_DEBUG_BUFFER
+		computeQueue->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
+	};
+
+	const auto sendClusterCullBindings = [&]()
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+		computeQueue->sendData(SRV_CLUSTER_INFO_BUFFER, ubManager->clusterInfoBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_CLUSTER_BOUNDS_BUFFER, ubManager->clusterBoundBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
+		computeQueue->sendData(UAV_CLUSTERARGS_BUFFER, ubManager->vertexIDBuffer, buf::GBF_UAV);
+		computeQueue->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
+		computeQueue->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
+#if ENGINE_DEBUG_BUFFER
+		computeQueue->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
+	};
+
+	const auto sendRasterArgsBindings = [&]()
+	{
+		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
+
+		computeQueue->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
+		sendTraverseConsts(traverseParams, false);
+#if ENGINE_DEBUG_BUFFER
+		computeQueue->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
+	};
+
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
@@ -1105,8 +1575,29 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LIST, instanceListBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_SGHCULL_STATE, sghStateBuffer, buf::GBF_UAV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_TRAVERSAL_BUFFER, traversalBuffer, buf::GBF_UAV);
+
+#if ENGINE_DEBUG_CULLTEST
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 			computeCmdList->Dispatch(1, 1, 1);
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_FILLCULLQUEUES);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "FillCullQueues");
+
+			recordQueueFill(computeCmdList.Get(), traversal::FRAME_FILL_DWORDS);
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1160,42 +1651,50 @@ void renderer::draw([[maybe_unused]] float dt)
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_UPLOADLOCALOBJ);
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_TRAVERSESEED);
 
 		{
-			GPU_EVENT(computeCmdList.Get(), "UploadLocalObj");
+			GPU_EVENT(computeCmdList.Get(), "TraverseSeed");
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTEROFFSET_BUFFER, localClusterOffsetBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
+			sendTraversalBindings(nodeHzbPass1, hzbCullEnable);
+			sendTraverseSeedBindings();
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_DAG_BVH_BUFFER, ubManager->dagBvhBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
-			uint uploadDagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &uploadDagThresholdBits);
-#if ENGINE_DEBUG_BUFFER
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
-#endif // #if ENGINE_DEBUG_BUFFER
-
-			if (uploadObjDispatchCount > 0)
-			{
-				computeCmdList->Dispatch(uploadObjDispatchCount, 1, 1);
-			}
+			computeCmdList->Dispatch(traversal::SEED_GROUPS, 1, 1);
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
 
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_PREPCULLARGS);
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_TRAVERSE);
 
 		{
-			GPU_EVENT(computeCmdList.Get(), "PrepCullArgs");
+			GPU_EVENT(computeCmdList.Get(), "Traverse");
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
+			sendTraversalBindings(nodeHzbPass1, hzbCullEnable);
+			sendClusterCullBindings();
+
+			computeCmdList->Dispatch(traverseParams.groups, 1, 1);
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_WRITERASTERARGS);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "WriteRasterArgs");
+
+			sendRasterArgsBindings();
 
 			computeCmdList->Dispatch(1, 1, 1);
 		}
@@ -1203,48 +1702,10 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
 
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_CULLCLUSTER);
-
-		{
-			GPU_EVENT(computeCmdList.Get(), "CullCluster");
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_INFO_BUFFER, ubManager->clusterInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_ARGS_BUFFER, localClusterOffsetBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERARGS_BUFFER, ubManager->vertexIDBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_BOUNDS_BUFFER, ubManager->clusterBoundBuffer, buf::GBF_SRV);
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CULLING_HZB, hzbDepth, buf::GBF_SRV);
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_OCCLUDED_CLUSTERS, occludedClusterBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
-
-			uint hzbConsts[4] = { e_globWindow.width(), e_globWindow.height(), hzbMipCount, hzbCullEnable ? 1u : 0u };
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_HZBCONST, 4, hzbConsts);
-
-			uint clusterCullFlag = renderGuiSetting::clusterCullEnabled ? 1u : 0u;
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DEBUG, 1, &clusterCullFlag);
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
-			uint dagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &dagThresholdBits);
-
-#if ENGINE_DEBUG_BUFFER
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
-#endif // #if ENGINE_DEBUG_BUFFER
-
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_CULLCLUSTER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), sizeof(uint), nullptr, 0);
-		}
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_RASTERIZER);
 
@@ -1271,7 +1732,7 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
 #endif // #if ENGINE_DEBUG_BUFFER
 
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_RASTERIZER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 16 * sizeof(uint), nullptr, 0);
+			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_RASTERIZER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_RASTER_DISPATCH_ARGS_BYTE_OFFSET, nullptr, 0);
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1301,7 +1762,7 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 
-			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_GBUFFERINDIRECT)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 5 * sizeof(uint), nullptr, 0);
+			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_GBUFFERINDIRECT)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET, nullptr, 0);
 
 			gbufferDebugFB->closeFB(cmdList);
 		}
@@ -1339,7 +1800,7 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 
-		cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 5 * sizeof(uint), nullptr, 0);
+		cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET, nullptr, 0);
 	}
 
 	visBufferFB->closeFB(cmdList);
@@ -1358,7 +1819,7 @@ void renderer::draw([[maybe_unused]] float dt)
 		{
 			GPU_EVENT(computeCmdList.Get(), "GroupCull (Post)");
 
-			sendSghCullData(true, renderGuiSetting::hzbCullEnabled);
+			sendSghCullData(true, postHzbEnable);
 
 			if (sghCounts.visibleGroups > 0)
 			{
@@ -1379,45 +1840,12 @@ void renderer::draw([[maybe_unused]] float dt)
 		{
 			GPU_EVENT(computeCmdList.Get(), "InstCull (Post)");
 
-			sendSghCullData(true, renderGuiSetting::hzbCullEnabled);
+			sendSghCullData(true, postHzbEnable);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_INSTCULL_LIST, instanceListBuffer, buf::GBF_UAV);
 
 			if (instCullDispatchCount > 0)
 			{
 				computeCmdList->Dispatch(instCullDispatchCount, 1, 1);
-			}
-		}
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
-	}
-
-	{
-		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_UPLOADPOSTOBJ);
-
-		{
-			GPU_EVENT(computeCmdList.Get(), "UploadPostObj");
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_OCCLUDED_CLUSTERS, occludedClusterBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INSTANCE_LIST_BUFFER, instanceListBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_DAG_BVH_BUFFER, ubManager->dagBvhBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
-			uint uploadPostDagThresholdBits = std::bit_cast<uint>(dagErrorThreshold());
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &uploadPostDagThresholdBits);
-#if ENGINE_DEBUG_BUFFER
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
-#endif // #if ENGINE_DEBUG_BUFFER
-
-			if (uploadObjDispatchCount > 0)
-			{
-				computeCmdList->Dispatch(uploadObjDispatchCount, 1, 1);
 			}
 		}
 
@@ -1436,6 +1864,7 @@ void renderer::draw([[maybe_unused]] float dt)
 
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_TRAVERSAL_BUFFER, traversalBuffer, buf::GBF_UAV);
 
 			computeCmdList->Dispatch(1, 1, 1);
 		}
@@ -1448,40 +1877,68 @@ void renderer::draw([[maybe_unused]] float dt)
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_CULLCLUSTER_POST);
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_FILLCULLQUEUES);
 
 		{
-			GPU_EVENT(computeCmdList.Get(), "CullClusterPost");
+			GPU_EVENT(computeCmdList.Get(), "FillCullQueues (Post)");
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_INFO_BUFFER, ubManager->clusterInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_ARGS_BUFFER, occludedClusterBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERARGS_BUFFER, ubManager->vertexIDBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTERSIZE_BUFFER, localClusterSizeBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_BOUNDS_BUFFER, ubManager->clusterBoundBuffer, buf::GBF_SRV);
+			recordQueueFill(computeCmdList.Get(), traversal::PASS2_FILL_DWORDS);
+		}
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CULLING_HZB, hzbDepth, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
 
-			uint hzbPostConsts[4] = { e_globWindow.width(), e_globWindow.height(), hzbMipCount, renderGuiSetting::hzbCullEnabled ? 1u : 0u };
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_HZBCONST, 4, hzbPostConsts);
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
-			uint clusterCullPostFlag = renderGuiSetting::clusterCullEnabled ? 1u : 0u;
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DEBUG, 1, &clusterCullPostFlag);
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_TRAVERSESEEDPOST);
 
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
-			uint dagThresholdPostBits = std::bit_cast<uint>(dagErrorThreshold());
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_CULLING_DAGLOD, 1, &dagThresholdPostBits);
+		{
+			GPU_EVENT(computeCmdList.Get(), "TraverseSeed (Post)");
 
-#if ENGINE_DEBUG_BUFFER
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
-#endif // #if ENGINE_DEBUG_BUFFER
+			sendTraversalBindings(nodeHzbPass2, postHzbEnable);
+			sendTraverseSeedBindings();
 
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_CULLCLUSTER_POST)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 13 * sizeof(uint), nullptr, 0);
+			computeCmdList->Dispatch(traversal::SEED_GROUPS, 1, 1);
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_TRAVERSEPOST);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "Traverse (Post)");
+
+			sendTraversalBindings(nodeHzbPass2, postHzbEnable);
+			sendClusterCullBindings();
+
+			computeCmdList->Dispatch(traverseParams.groups, 1, 1);
+		}
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+
+		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_WRITERASTERARGS);
+
+		{
+			GPU_EVENT(computeCmdList.Get(), "WriteRasterArgs (Post)");
+
+			sendRasterArgsBindings();
+
+			computeCmdList->Dispatch(1, 1, 1);
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1517,7 +1974,7 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendDataIfReferenced(UAV_GLOBAL_DEBUG_BUFFER, outDebugBuffer, buf::GBF_UAV);
 #endif // #if ENGINE_DEBUG_BUFFER
 
-			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_RASTERIZER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 16 * sizeof(uint), nullptr, 0);
+			computeCmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_RASTERIZER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_RASTER_DISPATCH_ARGS_BYTE_OFFSET, nullptr, 0);
 		}
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1544,9 +2001,9 @@ void renderer::draw([[maybe_unused]] float dt)
 
 				computeCmdList->CopyBufferRegion(statsReadback->getResource(), 0, debugStatsBuffer->getResource(), 0, render::DEBUG_READBACK_STATS_BYTES);
 
-				CD3DX12_RESOURCE_BARRIER toUAV = CD3DX12_RESOURCE_BARRIER::Transition(
-					debugStatsBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				computeCmdList->ResourceBarrier(1, &toUAV);
+				CD3DX12_RESOURCE_BARRIER statsToCommon = CD3DX12_RESOURCE_BARRIER::Transition(
+					debugStatsBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+				computeCmdList->ResourceBarrier(1, &statsToCommon);
 
 				CD3DX12_RESOURCE_BARRIER instToCopySrc = CD3DX12_RESOURCE_BARRIER::Transition(
 					instanceListBuffer->getResource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1569,6 +2026,17 @@ void renderer::draw([[maybe_unused]] float dt)
 				CD3DX12_RESOURCE_BARRIER sghToCommon = CD3DX12_RESOURCE_BARRIER::Transition(
 					sghStateBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 				computeCmdList->ResourceBarrier(1, &sghToCommon);
+
+				CD3DX12_RESOURCE_BARRIER traversalToCopySrc = CD3DX12_RESOURCE_BARRIER::Transition(
+					traversalBuffer->getResource(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				computeCmdList->ResourceBarrier(1, &traversalToCopySrc);
+
+				computeCmdList->CopyBufferRegion(statsReadback->getResource(), render::DEBUG_READBACK_TRAVERSAL_OFFSET,
+					traversalBuffer->getResource(), 0, render::DEBUG_READBACK_TRAVERSAL_BYTES);
+
+				CD3DX12_RESOURCE_BARRIER traversalToCommon = CD3DX12_RESOURCE_BARRIER::Transition(
+					traversalBuffer->getResource(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+				computeCmdList->ResourceBarrier(1, &traversalToCommon);
 			}
 
 			render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
@@ -1577,8 +2045,11 @@ void renderer::draw([[maybe_unused]] float dt)
 
 			{
 				unsigned char* statsPtr = nullptr;
-				if (statsReadback->mapReadbackBuffer(&statsPtr, render::DEBUG_READBACK_SGHCULL_OFFSET + render::DEBUG_READBACK_SGHCULL_BYTES))
+				if (statsReadback->mapReadbackBuffer(&statsPtr, render::DEBUG_READBACK_TRAVERSAL_OFFSET + render::DEBUG_READBACK_TRAVERSAL_BYTES))
 				{
+					static_assert(render::DEBUG_READBACK_STATS_BYTES == cullslots::DEBUG_STATS_SLOT_COUNT * sizeof(uint), "stats readback mirrors debugStatsBuffer");
+					static_assert(render::DEBUG_READBACK_TRAVERSAL_BYTES == traversal::HEADER_BYTES, "traversal readback mirrors the traversal header");
+					static_assert(render::DEBUG_READBACK_STATS_BYTES <= render::DEBUG_READBACK_INSTCULL_OFFSET, "stats readback must not overlap the instance-cull copy");
 					uint slots[render::DEBUG_READBACK_STATS_BYTES / sizeof(uint)] = {};
 					memcpy(slots, statsPtr, render::DEBUG_READBACK_STATS_BYTES);
 
@@ -1588,23 +2059,27 @@ void renderer::draw([[maybe_unused]] float dt)
 						uint sghCounters[3] = {};
 						memcpy(sghCounters, statsPtr + render::DEBUG_READBACK_SGHCULL_OFFSET, sizeof(sghCounters));
 
+					traversalEndState endState;
+					memcpy(endState.header.data(), statsPtr + render::DEBUG_READBACK_TRAVERSAL_OFFSET, render::DEBUG_READBACK_TRAVERSAL_BYTES);
+
 					statsReadback->unmapReadbackBuffer();
 
-					cullStatsData.pass1.clusterCandidates = slots[8];
-					cullStatsData.pass1.clusterFrustumCulled = slots[9];
-					cullStatsData.pass1.clusterOccluded = slots[10];
-					cullStatsData.pass1.clusterSurvivors = slots[11];
-					cullStatsData.pass1.triCandidates = slots[12];
-					cullStatsData.pass1.triSurvivors = slots[13];
-					cullStatsData.pass1.clusterWalkSkipped = slots[14];
+					constexpr uint PASS1 = cullslots::STAT_PASS1_SNAPSHOT_BASE_SLOT;
+					cullStatsData.pass1.clusterCandidates = slots[PASS1 + cullslots::STAT_CLUSTER_CANDIDATE_SLOT];
+					cullStatsData.pass1.clusterFrustumCulled = slots[PASS1 + cullslots::STAT_FRUSTUM_CULLED_SLOT];
+					cullStatsData.pass1.clusterOccluded = slots[PASS1 + cullslots::STAT_HZB_OCCLUDED_SLOT];
+					cullStatsData.pass1.clusterSurvivors = slots[PASS1 + cullslots::STAT_SURVIVOR_SLOT];
+					cullStatsData.pass1.triCandidates = slots[PASS1 + cullslots::STAT_TRI_CANDIDATE_SLOT];
+					cullStatsData.pass1.triSurvivors = slots[PASS1 + cullslots::STAT_TRI_SURVIVOR_SLOT];
+					cullStatsData.pass1.visibleDropped = slots[PASS1 + cullslots::STAT_VISIBLE_DROPPED_SLOT];
 
-					cullStatsData.pass2.clusterCandidates = slots[0];
-					cullStatsData.pass2.clusterFrustumCulled = slots[1];
-					cullStatsData.pass2.clusterOccluded = slots[2];
-					cullStatsData.pass2.clusterSurvivors = slots[3];
-					cullStatsData.pass2.triCandidates = slots[4];
-					cullStatsData.pass2.triSurvivors = slots[5];
-					cullStatsData.pass2.clusterWalkSkipped = slots[6];
+					cullStatsData.pass2.clusterCandidates = slots[cullslots::STAT_CLUSTER_CANDIDATE_SLOT];
+					cullStatsData.pass2.clusterFrustumCulled = slots[cullslots::STAT_FRUSTUM_CULLED_SLOT];
+					cullStatsData.pass2.clusterOccluded = slots[cullslots::STAT_HZB_OCCLUDED_SLOT];
+					cullStatsData.pass2.clusterSurvivors = slots[cullslots::STAT_SURVIVOR_SLOT];
+					cullStatsData.pass2.triCandidates = slots[cullslots::STAT_TRI_CANDIDATE_SLOT];
+					cullStatsData.pass2.triSurvivors = slots[cullslots::STAT_TRI_SURVIVOR_SLOT];
+					cullStatsData.pass2.visibleDropped = slots[cullslots::STAT_VISIBLE_DROPPED_SLOT];
 
 					cullStatsData.instancesTotal = e_globWorld.objectNum;
 					cullStatsData.instancesPass1 = instCounts[0];
@@ -1613,6 +2088,66 @@ void renderer::draw([[maybe_unused]] float dt)
 						cullStatsData.sghPass2Candidates = sghCounters[1];
 						cullStatsData.sghGroupsDeferred = sghCounters[2];
 					cullStatsData.hzbActive = hzbCullEnable;
+
+					dagPassStats& traverse1 = cullStatsData.dag.pass1;
+					traverse1.bvhInstances = slots[dagstats::P1_BVH_INSTANCES];
+					traverse1.seedNodes = slots[dagstats::P1_SEED_NODES];
+					traverse1.nodesTested = slots[dagstats::P1_NODES_TESTED];
+					traverse1.clustersEmitted = slots[dagstats::P1_CLUSTERS_EMITTED];
+					traverse1.iterations = slots[dagstats::P1_ITERATIONS];
+					traverse1.items = slots[dagstats::P1_ITEMS];
+					traverse1.emptyPolls = slots[dagstats::P1_EMPTY_POLLS];
+					traverse1.groupsWithWork = slots[dagstats::P1_GROUPS_WITH_WORK];
+					traverse1.iterationCapHit = slots[dagstats::P1_ITERATION_CAP_HIT];
+					traverse1.nodeQueueDropped = slots[dagstats::P1_NODE_QUEUE_DROPPED];
+					traverse1.clusterQueueDropped = slots[dagstats::P1_CLUSTER_QUEUE_DROPPED];
+
+					dagPassStats& traverse2 = cullStatsData.dag.pass2;
+					traverse2.bvhInstances = slots[dagstats::P2_BVH_INSTANCES];
+					traverse2.seedNodes = slots[dagstats::P2_SEED_NODES];
+					traverse2.nodesTested = slots[dagstats::P2_NODES_TESTED];
+					traverse2.clustersEmitted = slots[dagstats::P2_CLUSTERS_EMITTED];
+					traverse2.iterations = slots[dagstats::P2_ITERATIONS];
+					traverse2.items = slots[dagstats::P2_ITEMS];
+					traverse2.emptyPolls = slots[dagstats::P2_EMPTY_POLLS];
+					traverse2.groupsWithWork = slots[dagstats::P2_GROUPS_WITH_WORK];
+					traverse2.iterationCapHit = slots[dagstats::P2_ITERATION_CAP_HIT];
+					traverse2.nodeQueueDropped = slots[dagstats::P2_NODE_QUEUE_DROPPED];
+					traverse2.clusterQueueDropped = slots[dagstats::P2_CLUSTER_QUEUE_DROPPED];
+
+					cullStatsData.dag.nodesHzbDeferred = slots[dagstats::P1_NODES_HZB_DEFERRED];
+					cullStatsData.dag.deferListFull = slots[dagstats::P1_DEFER_LIST_FULL];
+					cullStatsData.dag.nodesHzbCulled = slots[dagstats::P2_NODES_HZB_CULLED];
+					cullStatsData.dag.nodesRevived = slots[dagstats::P2_NODES_REVIVED];
+					cullStatsData.dag.guardRejected = slots[dagstats::GUARD_REJECTED];
+
+					endState.p1ClusterDropped = traverse1.clusterQueueDropped;
+					endState.p2ClusterDropped = traverse2.clusterQueueDropped;
+					endState.p2NodeDropped = traverse2.nodeQueueDropped;
+					endState.deferListFull = cullStatsData.dag.deferListFull;
+					endState.p1Survivors = cullStatsData.pass1.clusterSurvivors;
+					endState.p2Survivors = cullStatsData.pass2.clusterSurvivors;
+					endState.iterationCapHits = traverse1.iterationCapHit + traverse2.iterationCapHit;
+					checkTraversalInvariants(endState, traverseParams);
+
+					const uint nodeDropped = traverse1.nodeQueueDropped + traverse2.nodeQueueDropped;
+					const uint clusterDropped = traverse1.clusterQueueDropped + traverse2.clusterQueueDropped;
+					const uint visibleDropped = cullStatsData.pass1.visibleDropped + cullStatsData.pass2.visibleDropped;
+					if (nodeDropped != 0 || clusterDropped != 0 || visibleDropped != 0 || cullStatsData.dag.deferListFull != 0 || cullStatsData.dag.guardRejected != 0 || endState.iterationCapHits != 0)
+					{
+						if (!traverseDropsActive || (clusterStatsFrameCounter % 60) == 0)
+						{
+							TC_LOG_WARNING(std::format("[Traverse] drops: node={} clusterP1={} clusterP2={} visibleP1={} visibleP2={} deferListFull={} guardRejected={} iterationCap={}",
+								nodeDropped, traverse1.clusterQueueDropped, traverse2.clusterQueueDropped, cullStatsData.pass1.visibleDropped, cullStatsData.pass2.visibleDropped,
+								cullStatsData.dag.deferListFull, cullStatsData.dag.guardRejected, endState.iterationCapHits).c_str());
+						}
+						traverseDropsActive = true;
+					}
+					else if (traverseDropsActive)
+					{
+						TC_LOG_INFO("[Traverse] drops cleared");
+						traverseDropsActive = false;
+					}
 
 					const float survivorTotal =(float)(cullStatsData.pass1.clusterSurvivors + cullStatsData.pass2.clusterSurvivors);
 					const float triSurvivorTotal =(float)(cullStatsData.pass1.triSurvivors + cullStatsData.pass2.triSurvivors);
@@ -1623,15 +2158,23 @@ void renderer::draw([[maybe_unused]] float dt)
 
 					if ((clusterStatsFrameCounter % 60) == 0)
 					{
-						char statsLog[768];
+						char statsLog[2048];
 						snprintf(statsLog, sizeof(statsLog),
-							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u walkSkipped=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u walkSkipped=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u groups=%u leaves=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
-							cullStatsData.pass1.clusterCandidates, cullStatsData.pass1.clusterFrustumCulled, cullStatsData.pass1.clusterOccluded, cullStatsData.pass1.clusterSurvivors, cullStatsData.pass1.triCandidates, cullStatsData.pass1.triSurvivors, cullStatsData.pass1.clusterWalkSkipped,
-							cullStatsData.pass2.clusterCandidates, cullStatsData.pass2.clusterFrustumCulled, cullStatsData.pass2.clusterOccluded, cullStatsData.pass2.clusterSurvivors, cullStatsData.pass2.triCandidates, cullStatsData.pass2.triSurvivors, cullStatsData.pass2.clusterWalkSkipped,
+							"[ClusterStats] pass1: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u visibleDropped=%u | pass2: candidates=%u frustumCulled=%u occluded=%u survivors=%u triCandidates=%u triSurvivors=%u visibleDropped=%u | instances total=%u pass1=%u pass2=%u hzbEnabled=%u groups=%u leaves=%u members1=%u pass2Candidates=%u groupsDeferred=%u",
+							cullStatsData.pass1.clusterCandidates, cullStatsData.pass1.clusterFrustumCulled, cullStatsData.pass1.clusterOccluded, cullStatsData.pass1.clusterSurvivors, cullStatsData.pass1.triCandidates, cullStatsData.pass1.triSurvivors, cullStatsData.pass1.visibleDropped,
+							cullStatsData.pass2.clusterCandidates, cullStatsData.pass2.clusterFrustumCulled, cullStatsData.pass2.clusterOccluded, cullStatsData.pass2.clusterSurvivors, cullStatsData.pass2.triCandidates, cullStatsData.pass2.triSurvivors, cullStatsData.pass2.visibleDropped,
 							cullStatsData.instancesTotal, cullStatsData.instancesPass1, cullStatsData.instancesPass2, cullStatsData.hzbActive ? 1u : 0u,
 							cullStatsData.groupsVisible, cullStatsData.leavesVisible,
 							cullStatsData.sghMembersPass1, cullStatsData.sghPass2Candidates, cullStatsData.sghGroupsDeferred);
 						TC_LOG_INFO(statsLog);
+
+						TC_LOG_INFO(std::format("[TraverseStats] p1: seedNodes={} tested={} emitted={} iterations={} items={} itemsPerIteration={:.2f} emptyPolls={} groupsWithWork={} nodeHzbRate={:.3f} nodeDropped={} clusterDropped={} visibleDropped={} | p2: seedNodes={} tested={} emitted={} iterations={} items={} itemsPerIteration={:.2f} emptyPolls={} groupsWithWork={} nodeHzbRate={:.3f} nodeDropped={} clusterDropped={} visibleDropped={} | hzbDeferred={} hzbCulled={} revived={} deferListFull={} guardRejected={} iterationCap={}",
+							traverse1.seedNodes, traverse1.nodesTested, traverse1.clustersEmitted, traverse1.iterations, traverse1.items, itemsPerIteration(traverse1.items, traverse1.iterations),
+							traverse1.emptyPolls, traverse1.groupsWithWork, dagNodeHzbRate(cullStatsData.dag.nodesHzbDeferred, traverse1.nodesTested), traverse1.nodeQueueDropped, traverse1.clusterQueueDropped, cullStatsData.pass1.visibleDropped,
+							traverse2.seedNodes, traverse2.nodesTested, traverse2.clustersEmitted, traverse2.iterations, traverse2.items, itemsPerIteration(traverse2.items, traverse2.iterations),
+							traverse2.emptyPolls, traverse2.groupsWithWork, dagNodeHzbRate(cullStatsData.dag.nodesHzbCulled, traverse2.nodesTested), traverse2.nodeQueueDropped, traverse2.clusterQueueDropped, cullStatsData.pass2.visibleDropped,
+							cullStatsData.dag.nodesHzbDeferred, cullStatsData.dag.nodesHzbCulled, cullStatsData.dag.nodesRevived,
+							cullStatsData.dag.deferListFull, cullStatsData.dag.guardRejected, endState.iterationCapHits).c_str());
 					}
 				}
 				else
@@ -1643,6 +2186,13 @@ void renderer::draw([[maybe_unused]] float dt)
 
 		++clusterStatsFrameCounter;
 #endif // ENGINE_DEBUG_STATS
+
+#if ENGINE_DEBUG_CULLTEST
+		if (culldebug::getSwitches().capture)
+		{
+			readbackCullTest();
+		}
+#endif // #if ENGINE_DEBUG_CULLTEST
 	}
 
 	{
@@ -1663,7 +2213,7 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 
-			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), 5 * sizeof(uint), nullptr, 0);
+			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET, nullptr, 0);
 		}
 
 		visBufferFB->closeFB(cmdList);
@@ -1993,6 +2543,10 @@ void renderer::draw([[maybe_unused]] float dt)
 #endif // ENGINE_DEBUG_GPUPROF
 
 	frameIndex = swapChain->GetCurrentBackBufferIndex();
+
+#if defined(_DEBUG)
+	drainDebugLayerMessages(device.Get());
+#endif // #if defined(_DEBUG)
 }
 
 void renderer::drawWorld([[maybe_unused]] float dt)

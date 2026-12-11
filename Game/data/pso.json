@@ -144,7 +144,7 @@
 		"wireframe":false	
 	},{
 		"psoIndex":13,
-		"psoName":"UploadLocalObj",
+		"psoName":"FillCullQueues",
 		"vertexIndex":17,
 		"pixelIndex":17,
 		"formats":[
@@ -154,7 +154,7 @@
 		"wireframe":false	
 	},{
 		"psoIndex":14,
-		"psoName":"CullCluster",
+		"psoName":"Traverse",
 		"vertexIndex":18,
 		"pixelIndex":18,
 		"formats":[
@@ -194,7 +194,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":18,
-		"psoName":"CullClusterPost",
+		"psoName":"TraversePost",
 		"vertexIndex":22,
 		"pixelIndex":22,
 		"formats":[
@@ -214,7 +214,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":20,
-		"psoName":"UploadPostObj",
+		"psoName":"TraverseSeedPost",
 		"vertexIndex":24,
 		"pixelIndex":24,
 		"formats":[
@@ -320,7 +320,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":31,
-		"psoName":"PrepCullArgs",
+		"psoName":"WriteRasterArgs",
 		"vertexIndex":36,
 		"pixelIndex":36,
 		"formats":[],
@@ -332,6 +332,15 @@
 		"psoName":"GroupCull",
 		"vertexIndex":37,
 		"pixelIndex":37,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":33,
+		"psoName":"TraverseSeed",
+		"vertexIndex":38,
+		"pixelIndex":38,
 		"formats":[],
 		"cs":true,
 		"depth":false,
