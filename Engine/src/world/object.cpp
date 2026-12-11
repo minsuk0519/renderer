@@ -205,25 +205,6 @@ uint object::getObjID() const
 	return id;
 }
 
-uint object::fallbackClusterCount() const
-{
-	if (meshPtr == nullptr || meshPtr->getData() == nullptr)
-	{
-		return 0;
-	}
-	const meshData* data = meshPtr->getData();
-	if (data->lodNum == 0)
-	{
-		return 0;
-	}
-	const uint fallbackLevel = (std::min)(data->lodNum - 1, MAX_LODS - 1);
-	if (data->lodData.size() <= fallbackLevel)
-	{
-		return 0;
-	}
-	return data->lodData[fallbackLevel].clusterNum;
-}
-
 void object::setName(const std::string& n)
 {
 	name = n;

@@ -79,6 +79,4 @@ public:
 
 	uint getObjID() const;
 
-	uint fallbackClusterCount() const;
-
 };

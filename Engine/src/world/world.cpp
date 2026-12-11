@@ -16,7 +16,6 @@
 #include <format>
 #include <fstream>
 #include <iterator>
-#include <limits>
 #include <utility>
 #include <vector>
 
@@ -63,63 +62,6 @@ namespace
 		{
 			memcpy(dst, source.data(), source.size() * sizeof(T));
 		}
-	}
-
-	struct candidateFloorSum
-	{
-		bool ok = false;
-		uint64_t floor = 0;
-		uint64_t slotsVisited = 0;
-	};
-
-	bool addSlotFallback(const sgh::File& file, const object* objects, uint objectNum, size_t slot, candidateFloorSum& sum)
-	{
-		if (slot >= file.slotKey.size())
-		{
-			return false;
-		}
-		const uint64_t key = file.slotKey[slot];
-		if (key >= objectNum)
-		{
-			return false;
-		}
-		sum.floor += objects[key].fallbackClusterCount();
-		++sum.slotsVisited;
-		return true;
-	}
-
-	candidateFloorSum sumCandidateFloor(const sgh::File& file, const sgh::CullLists& lists, const object* objects, uint objectNum)
-	{
-		candidateFloorSum sum;
-		for (const uint32_t slot : lists.leaves)
-		{
-			if (!addSlotFallback(file, objects, objectNum, slot, sum))
-			{
-				return sum;
-			}
-		}
-		for (const uint32_t group : lists.groups)
-		{
-			if (static_cast<size_t>(group) + 1 >= file.groupSlotBegin.size())
-			{
-				return sum;
-			}
-			const uint32_t slotBegin = file.groupSlotBegin[group];
-			const uint32_t slotEnd = file.groupSlotBegin[static_cast<size_t>(group) + 1];
-			if (slotBegin > slotEnd)
-			{
-				return sum;
-			}
-			for (uint32_t slot = slotBegin; slot < slotEnd; ++slot)
-			{
-				if (!addSlotFallback(file, objects, objectNum, slot, sum))
-				{
-					return sum;
-				}
-			}
-		}
-		sum.ok = true;
-		return sum;
 	}
 }
 
@@ -355,25 +297,9 @@ world::sghFrameCounts world::writeSghFrameLists(unsigned char* dst) const
 	copyElements(dst + instlist::FRAME_GROUPS_OFFSET, lists.groups);
 	copyElements(dst + instlist::FRAME_LEAVES_OFFSET, lists.leaves);
 
-	const candidateFloorSum floorSum = sumCandidateFloor(sghRuntime, lists, objects, objectNum);
-	TC_CONDITION(floorSum.ok, "[CandidateBudget] candidate floor walked an out-of-range slot or group");
-	if (!floorSum.ok)
-	{
-		return sghFrameCounts{};
-	}
-
-	const uint candidateBound = static_cast<uint>(lists.leaves.size()) + lists.memberCount;
-	TC_CONDITION(floorSum.slotsVisited == candidateBound, "[CandidateBudget] candidate floor slot count differs from the candidate bound");
-	TC_CONDITION(floorSum.floor <= (std::numeric_limits<uint>::max)(), "[CandidateBudget] candidate floor exceeds 32 bits");
-	if (floorSum.floor > (std::numeric_limits<uint>::max)())
-	{
-		return sghFrameCounts{};
-	}
-
 	counts.visibleGroups = static_cast<uint>(lists.groups.size());
 	counts.visibleLeaves = static_cast<uint>(lists.leaves.size());
-	counts.candidateBound = candidateBound;
-	counts.candidateFloor = static_cast<uint>(floorSum.floor);
+	counts.candidateBound = static_cast<uint>(lists.leaves.size()) + lists.memberCount;
 	return counts;
 }
 

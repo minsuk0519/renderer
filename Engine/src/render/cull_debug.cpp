@@ -5,7 +5,6 @@
 #include <render/shader_defines.hpp>
 
 #include <algorithm>
-#include <cstdint>
 
 namespace culldebug
 {
@@ -50,14 +49,6 @@ namespace culldebug
 		{
 			flags |= culltestcapture::SHADER_FLAG_CAPTURE;
 		}
-		if (activeSwitches.spill == spillMode::all)
-		{
-			flags |= culltestcapture::SHADER_FLAG_SPILL_ALL;
-		}
-		else if (activeSwitches.spill == spillMode::none)
-		{
-			flags |= culltestcapture::SHADER_FLAG_SPILL_NONE;
-		}
 		if (activeSwitches.forceNodeDefer == nodeDeferMode::all)
 		{
 			flags |= culltestcapture::SHADER_FLAG_FORCE_NODE_DEFER;
@@ -69,14 +60,13 @@ namespace culldebug
 		return flags;
 	}
 
-	uint candidateLimitFor(uint candidateFloor)
+	uint capacityFor(uint overrideValue, uint realCapacity)
 	{
-		if (!activeSwitches.limitCandidates)
+		if (overrideValue == 0)
 		{
-			return MAX_CLUSTERS;
+			return realCapacity;
 		}
-		const int64_t requested = static_cast<int64_t>(candidateFloor) + activeSwitches.candidateLimitDelta;
-		return static_cast<uint>(std::clamp<int64_t>(requested, 0, MAX_CLUSTERS));
+		return (std::min)(overrideValue, realCapacity);
 	}
 
 	void beginFrame()

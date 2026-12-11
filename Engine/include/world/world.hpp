@@ -37,7 +37,6 @@ public:
 		uint visibleGroups = 0;
 		uint visibleLeaves = 0;
 		uint candidateBound = 0;
-		uint candidateFloor = 0;
 	};
 
 	void uploadObjectInfo(void* viewInfoLoc, void* materialLoc);
