@@ -4,12 +4,14 @@
 #include <mesh_recon.hpp>
 #include <mesh_recon_cli.hpp>
 #include <render/buffer.hpp>
+#include <render/mesh.hpp>
 #include <system/config.hpp>
 
 #include <algorithm>
 #include <bit>
 #include <cfloat>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +26,11 @@
 #include <vector>
 
 #define DAG_INSIGHT_FAIL(message) ::test::recordFailure(__FILE__, __LINE__, (message))
+
+namespace buf
+{
+    bool loadMeshInfo(std::string fileName, ::meshData* meshData, uint vertexCount);
+}
 
 namespace
 {
@@ -1069,6 +1076,13 @@ TEST(dagInsight_invariant_property_random_grid_bakes_enclose_and_load_in_the_eng
 
         buf::meshInfoRecord record;
         RC_ASSERT(buf::parseMeshInfoText(infoTextOf(bake, bake.chain), record));
+        RC_ASSERT(!bake.chain.dag.bvh.empty());
+        if (record.dagStatus != buf::MESH_DAG_LOADED)
+        {
+            RC_LOG() << "dagStatus " << static_cast<int>(record.dagStatus) << " instead of MESH_DAG_LOADED\n";
+        }
+        RC_ASSERT(record.dagStatus == buf::MESH_DAG_LOADED);
+        RC_ASSERT(record.dag.bvhNodes.size() == bake.chain.dag.bvh.size());
         RC_ASSERT(record.dag.groups.size() == bake.chain.dag.groups.size());
         RC_ASSERT(record.dag.clusters.size() == bake.chain.dag.clusters.size());
         RC_ASSERT(engineEnclosureViolation(record.dag).empty());
@@ -1488,4 +1502,891 @@ TEST(dagInsight_metamorphic_property_child_group_projected_error_never_exceeds_g
         RC_ASSERT(violation.empty());
     };
     EXPECT_PROPERTY("for random cameras, projErr(childGroup) <= projErr(group) for every DAG cluster, and moving the camera closer to a group never lowers its projected error", property);
+}
+
+namespace
+{
+    constexpr std::string_view DAG_SECTION_KEY = "\nCluster DAG version : ";
+    constexpr std::string_view BVH_SECTION_KEY = "\nCluster BVH version : ";
+
+    const char* dagStatusName(const buf::MESH_DAG_STATUS status)
+    {
+        switch (status)
+        {
+        case buf::MESH_DAG_NONE:
+            return "MESH_DAG_NONE";
+        case buf::MESH_DAG_LOADED:
+            return "MESH_DAG_LOADED";
+        case buf::MESH_DAG_BVH_DROPPED:
+            return "MESH_DAG_BVH_DROPPED";
+        case buf::MESH_DAG_DROPPED:
+            return "MESH_DAG_DROPPED";
+        default:
+            return "unknown MESH_DAG_STATUS";
+        }
+    }
+
+    bool sameFloatBits(const float a, const float b)
+    {
+        return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b);
+    }
+
+    bool sameFloat3Bits(const float a[3], const float b[3])
+    {
+        return sameFloatBits(a[0], b[0]) && sameFloatBits(a[1], b[1]) && sameFloatBits(a[2], b[2]);
+    }
+
+    std::string dagCoreDifference(const buf::meshDag& a, const buf::meshDag& b)
+    {
+        if (a.levelCount != b.levelCount)
+        {
+            return std::format("levelCount {} vs {}", a.levelCount, b.levelCount);
+        }
+        if (a.groups.size() != b.groups.size() || a.leaves.size() != b.leaves.size() || a.clusters.size() != b.clusters.size())
+        {
+            return std::format("groups/leaves/clusters {}/{}/{} vs {}/{}/{}", a.groups.size(), a.leaves.size(), a.clusters.size(), b.groups.size(), b.leaves.size(), b.clusters.size());
+        }
+        for (size_t i = 0; i < a.groups.size(); ++i)
+        {
+            const buf::meshDagGroup& x = a.groups[i];
+            const buf::meshDagGroup& y = b.groups[i];
+            const bool same = x.level == y.level && x.clusterOffset == y.clusterOffset && x.clusterCount == y.clusterCount && sameFloat3Bits(x.sphereCenter, y.sphereCenter) && sameFloatBits(x.sphereRadius, y.sphereRadius) && sameFloatBits(x.error, y.error);
+            if (!same)
+            {
+                return std::format("group {} differs", i);
+            }
+        }
+        for (size_t i = 0; i < a.leaves.size(); ++i)
+        {
+            if (a.leaves[i].group != b.leaves[i].group || a.leaves[i].lod0Cluster != b.leaves[i].lod0Cluster)
+            {
+                return std::format("leaf {} differs", i);
+            }
+        }
+        for (size_t i = 0; i < a.clusters.size(); ++i)
+        {
+            const buf::meshDagCluster& x = a.clusters[i];
+            const buf::meshDagCluster& y = b.clusters[i];
+            const bool same = x.group == y.group && x.childGroup == y.childGroup && x.indexOffset == y.indexOffset && x.indexCount == y.indexCount && sameFloat3Bits(x.sphereCenter, y.sphereCenter) && sameFloatBits(x.sphereRadius, y.sphereRadius) && sameFloat3Bits(x.aabbCenter, y.aabbCenter) && sameFloat3Bits(x.aabbHalfExtent, y.aabbHalfExtent);
+            if (!same)
+            {
+                return std::format("cluster {} differs", i);
+            }
+        }
+        if (a.indices != b.indices)
+        {
+            return std::format("indices differ ({} vs {})", a.indices.size(), b.indices.size());
+        }
+        return {};
+    }
+
+    bool dagFullyEmpty(const buf::meshDag& dag)
+    {
+        return dag.levelCount == 0 && dag.groups.empty() && dag.leaves.empty() && dag.clusters.empty() && dag.indices.empty() && dag.bvhNodes.empty();
+    }
+
+    std::string baseDifference(const buf::meshInfoRecord& a, const buf::meshInfoRecord& b)
+    {
+        if (!sameLods(a, b))
+        {
+            return "LOD table differs";
+        }
+        if (!sameFloat3Bits(a.halfExtent, b.halfExtent))
+        {
+            return "halfExtent differs";
+        }
+        for (size_t i = 0; i < a.clusters.size(); ++i)
+        {
+            const buf::meshInfoCluster& x = a.clusters[i];
+            const buf::meshInfoCluster& y = b.clusters[i];
+            if (x.indexCount != y.indexCount || !sameFloat3Bits(x.sphereCenter, y.sphereCenter) || !sameFloatBits(x.sphereRadius, y.sphereRadius) || !sameFloat3Bits(x.aabbCenter, y.aabbCenter) || !sameFloat3Bits(x.aabbHalfExtent, y.aabbHalfExtent))
+            {
+                return std::format("base cluster {} differs", i);
+            }
+        }
+        return {};
+    }
+
+    bool rewriteLineField(const std::string& text, const std::string_view label, const size_t field, const int64_t delta, std::string& out)
+    {
+        const size_t at = text.find(label);
+        if (at == std::string::npos)
+        {
+            return false;
+        }
+        size_t cursor = at + label.size();
+        const size_t lineEnd = text.find('\n', cursor);
+        if (lineEnd == std::string::npos)
+        {
+            return false;
+        }
+        for (size_t k = 0; k < field; ++k)
+        {
+            const size_t comma = text.find(", ", cursor);
+            if (comma == std::string::npos || comma > lineEnd)
+            {
+                return false;
+            }
+            cursor = comma + 2;
+        }
+        size_t fieldEnd = text.find(',', cursor);
+        if (fieldEnd == std::string::npos || fieldEnd > lineEnd)
+        {
+            fieldEnd = lineEnd;
+        }
+        while (fieldEnd > cursor && text[fieldEnd - 1] == '\r')
+        {
+            --fieldEnd;
+        }
+        int64_t value = 0;
+        const auto [ptr, ec] = std::from_chars(text.data() + cursor, text.data() + fieldEnd, value);
+        if (ec != std::errc() || ptr != text.data() + fieldEnd)
+        {
+            return false;
+        }
+        out = text.substr(0, cursor) + std::to_string(value + delta) + text.substr(fieldEnd);
+        return true;
+    }
+
+    std::string withoutLastLine(const std::string& text)
+    {
+        if (text.size() < 2)
+        {
+            return {};
+        }
+        const size_t previous = text.rfind('\n', text.size() - 2);
+        return previous == std::string::npos ? std::string() : text.substr(0, previous + 1);
+    }
+
+    std::string withoutBvhSection(const std::string& text)
+    {
+        const size_t at = text.find(BVH_SECTION_KEY);
+        return at == std::string::npos ? text : text.substr(0, at + 1);
+    }
+
+    struct textMutant
+    {
+        std::string name;
+        std::string text;
+    };
+
+    void addTextMutant(std::vector<textMutant>& out, const std::string& name, const std::string& control, const std::string_view label, const size_t field, const int64_t delta)
+    {
+        std::string mutated;
+        if (!rewriteLineField(control, label, field, delta, mutated))
+        {
+            DAG_INSIGHT_FAIL("cannot craft the '" + name + "' mutant: the label is missing from the baked .info text");
+            return;
+        }
+        out.push_back(textMutant{ name, std::move(mutated) });
+    }
+
+    std::vector<textMutant> invalidBvhMutants(const bakedDag& bake, const std::string& control)
+    {
+        std::vector<textMutant> out;
+        const mr::ClusterDag& dag = bake.chain.dag;
+        const uint32_t levels = mr::dagLevelCount(dag);
+
+        for (size_t i = 0; i < dag.bvh.size(); ++i)
+        {
+            if (dag.bvh[i].group == mr::DAG_BVH_NO_GROUP)
+            {
+                continue;
+            }
+            mr::LodChain outOfRange = bake.chain;
+            outOfRange.dag.bvh[i].group = static_cast<uint32_t>(dag.groups.size());
+            out.push_back(textMutant{ std::format("leaf node {} group id == group count {}", i, dag.groups.size()), infoTextOf(bake, outOfRange) });
+
+            mr::LodChain detached = bake.chain;
+            detached.dag.bvh[i].bounds.radius = dag.bvh[i].bounds.radius * 2.0f + 1.0f;
+            out.push_back(textMutant{ std::format("leaf node {} sphere differs from its group sphere", i), infoTextOf(bake, detached) });
+            break;
+        }
+
+        for (size_t i = 0; i < dag.bvh.size(); ++i)
+        {
+            if (dag.bvh[i].group != mr::DAG_BVH_NO_GROUP)
+            {
+                continue;
+            }
+            mr::LodChain childless = bake.chain;
+            childless.dag.bvh[i].childCount = 0;
+            out.push_back(textMutant{ std::format("internal node {} with zero children", i), infoTextOf(bake, childless) });
+
+            mr::LodChain intoRoots = bake.chain;
+            intoRoots.dag.bvh[i].childOffset = 0;
+            out.push_back(textMutant{ std::format("internal node {} pointing into the root range", i), infoTextOf(bake, intoRoots) });
+
+            mr::LodChain pastEnd = bake.chain;
+            pastEnd.dag.bvh[i].childOffset = static_cast<uint32_t>(dag.bvh.size());
+            out.push_back(textMutant{ std::format("internal node {} children past the node array", i), infoTextOf(bake, pastEnd) });
+            break;
+        }
+
+        if (!dag.bvh.empty())
+        {
+            mr::LodChain nanError = bake.chain;
+            nanError.dag.bvh.back().error = (std::numeric_limits<float>::quiet_NaN)();
+            out.push_back(textMutant{ "last BVH node error NaN", infoTextOf(bake, nanError) });
+
+            mr::LodChain negativeRadius = bake.chain;
+            negativeRadius.dag.bvh.front().bounds.radius = -1.0f;
+            out.push_back(textMutant{ "first BVH root radius -1", infoTextOf(bake, negativeRadius) });
+        }
+
+        addTextMutant(out, "BVH version + 1", control, "Cluster BVH version : ", 0, 1);
+        addTextMutant(out, "BVH width 0", control, "BVH Infos : ", 0, -static_cast<int64_t>(mr::DAG_BVH_NODE_WIDTH));
+        addTextMutant(out, "BVH width + max", control, "BVH Infos : ", 0, static_cast<int64_t>(DAG_BVH_MAX_WIDTH));
+        addTextMutant(out, std::format("BVH root count {} + 1", levels), control, "BVH Infos : ", 1, 1);
+        if (levels > 1)
+        {
+            addTextMutant(out, std::format("BVH root count {} - 1", levels), control, "BVH Infos : ", 1, -1);
+        }
+        addTextMutant(out, "BVH node count + 1", control, "BVH Infos : ", 2, 1);
+        addTextMutant(out, "BVH node count - 1", control, "BVH Infos : ", 2, -1);
+        out.push_back(textMutant{ "last BVH node line truncated away", withoutLastLine(control) });
+        return out;
+    }
+
+    std::vector<textMutant> invalidDagCoreMutants(const bakedDag& bake, const std::string& control)
+    {
+        std::vector<textMutant> out;
+        const mr::ClusterDag& dag = bake.chain.dag;
+
+        if (!dag.leaves.empty())
+        {
+            mr::LodChain leafOutOfRange = bake.chain;
+            leafOutOfRange.dag.leaves.front().lod0Cluster = static_cast<uint32_t>(dag.leaves.size());
+            out.push_back(textMutant{ std::format("leaf lod0Cluster == LOD0 cluster count {}", dag.leaves.size()), infoTextOf(bake, leafOutOfRange) });
+        }
+        if (dag.leaves.size() >= 2)
+        {
+            mr::LodChain duplicateLeaf = bake.chain;
+            duplicateLeaf.dag.leaves[1].lod0Cluster = dag.leaves[0].lod0Cluster;
+            out.push_back(textMutant{ "two leaves share one lod0Cluster", infoTextOf(bake, duplicateLeaf) });
+        }
+        if (!dag.clusters.empty())
+        {
+            mr::LodChain selfChild = bake.chain;
+            selfChild.dag.clusters.front().childGroup = dag.clusters.front().group;
+            out.push_back(textMutant{ "cluster childGroup == its own group", infoTextOf(bake, selfChild) });
+
+            mr::LodChain groupOutOfRange = bake.chain;
+            groupOutOfRange.dag.clusters.back().group = static_cast<uint32_t>(dag.groups.size());
+            out.push_back(textMutant{ std::format("cluster group == group count {}", dag.groups.size()), infoTextOf(bake, groupOutOfRange) });
+        }
+        if (!dag.groups.empty())
+        {
+            mr::LodChain negativeError = bake.chain;
+            negativeError.dag.groups.front().error = -1.0f;
+            out.push_back(textMutant{ "group 0 error -1", infoTextOf(bake, negativeError) });
+        }
+
+        addTextMutant(out, "DAG version + 1", control, "Cluster DAG version : ", 0, 1);
+        addTextMutant(out, "DAG level count + 1", control, "DAG Infos : ", 0, 1);
+        addTextMutant(out, "DAG group count + 1", control, "DAG Infos : ", 1, 1);
+        addTextMutant(out, "DAG leaf count - 1", control, "DAG Infos : ", 2, -1);
+        addTextMutant(out, "DAG index total + 1", control, "DAG Infos : ", 4, 1);
+        addTextMutant(out, "DAG index total - 1", control, "DAG Infos : ", 4, -1);
+        const size_t indicesAt = control.find("indices :");
+        if (indicesAt == std::string::npos)
+        {
+            DAG_INSIGHT_FAIL("the baked .info text has no 'indices :' label");
+        }
+        else
+        {
+            out.push_back(textMutant{ "file ends before the DAG indices", control.substr(0, indicesAt) });
+        }
+        const size_t dagAt = control.find(DAG_SECTION_KEY);
+        if (dagAt != std::string::npos)
+        {
+            out.push_back(textMutant{ "file ends right after the DAG label", control.substr(0, dagAt + DAG_SECTION_KEY.size()) });
+        }
+        return out;
+    }
+
+    struct controlBake
+    {
+        std::string name;
+        bakedDag bake;
+        std::string text;
+        buf::meshInfoRecord record;
+    };
+
+    std::vector<controlBake> controlBakes()
+    {
+        std::vector<controlBake> out;
+        for (namedBake& item : mutationBakes())
+        {
+            controlBake control{ item.name, std::move(item.bake), {}, {} };
+            control.text = infoTextOf(control.bake, control.bake.chain);
+            if (!buf::parseMeshInfoText(control.text, control.record))
+            {
+                DAG_INSIGHT_FAIL(control.name + ": the unmutated bake does not parse");
+                continue;
+            }
+            if (control.record.dagStatus != buf::MESH_DAG_LOADED || control.record.dag.groups.empty() || control.record.dag.bvhNodes.empty() || control.record.dag.bvhNodes.size() != control.bake.chain.dag.bvh.size())
+            {
+                DAG_INSIGHT_FAIL(std::format("{}: the unmutated bake loads with {} and {} BVH nodes (baked {})", control.name, dagStatusName(control.record.dagStatus), control.record.dag.bvhNodes.size(), control.bake.chain.dag.bvh.size()));
+                continue;
+            }
+            out.push_back(std::move(control));
+        }
+        return out;
+    }
+
+    void expectMeshKeptWithDag(const controlBake& control, const std::string& what, const buf::meshInfoRecord& record)
+    {
+        const std::string core = dagCoreDifference(record.dag, control.record.dag);
+        if (!core.empty())
+        {
+            DAG_INSIGHT_FAIL(std::format("{} / {}: the DAG core changed: {}", control.name, what, core));
+        }
+        const std::string base = baseDifference(record, control.record);
+        if (!base.empty())
+        {
+            DAG_INSIGHT_FAIL(std::format("{} / {}: the regular LOD data changed: {}", control.name, what, base));
+        }
+    }
+
+    uint maxDagIndex(const buf::meshDag& dag)
+    {
+        return dag.indices.empty() ? 0u : *std::ranges::max_element(dag.indices);
+    }
+
+    bool sameLodData(const meshData& a, const meshData& b)
+    {
+        if (a.lodNum != b.lodNum || a.lodData.size() != b.lodData.size() || a.clusterBounds.size() != b.clusterBounds.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < a.lodData.size(); ++i)
+        {
+            if (a.lodData[i].clusterNum != b.lodData[i].clusterNum || a.lodData[i].totalIndicesCount != b.lodData[i].totalIndicesCount || a.lodData[i].indexSize != b.lodData[i].indexSize)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint64_t g_infoTempSerial = 0;
+
+    class tempInfoFile
+    {
+    public:
+        explicit tempInfoFile(const std::string& text)
+        {
+            std::error_code ec;
+            const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+            const uint64_t stamp = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::string stem = std::format("renderer_dag_fallback_{}_{}", stamp, ++g_infoTempSerial);
+            objPath = dir / (stem + ".obj");
+            infoPath = dir / (stem + ".info");
+            std::ofstream out(infoPath, std::ios::binary | std::ios::trunc);
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            out.close();
+            written = !ec && out.good();
+        }
+
+        ~tempInfoFile()
+        {
+            std::error_code ec;
+            std::filesystem::remove(infoPath, ec);
+        }
+
+        tempInfoFile(const tempInfoFile&) = delete;
+        tempInfoFile& operator=(const tempInfoFile&) = delete;
+        tempInfoFile(tempInfoFile&&) = delete;
+        tempInfoFile& operator=(tempInfoFile&&) = delete;
+
+        std::filesystem::path objPath;
+        std::filesystem::path infoPath;
+        bool written = false;
+    };
+
+    bool loadInfoText(const std::string& text, const buf::meshInfoRecord& expectedBase, const uint vertexCount, meshData& out)
+    {
+        const tempInfoFile file(text);
+        if (!file.written)
+        {
+            DAG_INSIGHT_FAIL("cannot write the temporary .info file " + file.infoPath.string());
+            return false;
+        }
+        constexpr int attempts = 3;
+        for (int attempt = 0; attempt < attempts; ++attempt)
+        {
+            out = meshData{};
+            out.boundData.halfExtent[msh::AXIS_X] = expectedBase.halfExtent[0];
+            out.boundData.halfExtent[msh::AXIS_Y] = expectedBase.halfExtent[1];
+            out.boundData.halfExtent[msh::AXIS_Z] = expectedBase.halfExtent[2];
+            if (buf::loadMeshInfo(file.objPath.string(), &out, vertexCount))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    struct damageFixture
+    {
+        bool loaded = false;
+        std::string text;
+        buf::meshInfoRecord control;
+        size_t dagKeyEnd = 0;
+        size_t bvhStart = 0;
+    };
+
+    const damageFixture& gridDamageFixture()
+    {
+        static const damageFixture fixture = [] {
+            damageFixture f;
+            bakedDag bake;
+            std::string error;
+            if (!bakeFixedGrid(bake, error))
+            {
+                return f;
+            }
+            f.text = infoTextOf(bake, bake.chain);
+            const size_t dagAt = f.text.find(DAG_SECTION_KEY);
+            f.bvhStart = f.text.find(BVH_SECTION_KEY);
+            if (dagAt == std::string::npos || f.bvhStart == std::string::npos || !buf::parseMeshInfoText(f.text, f.control) || f.control.dagStatus != buf::MESH_DAG_LOADED)
+            {
+                return f;
+            }
+            f.dagKeyEnd = dagAt + DAG_SECTION_KEY.size();
+            f.loaded = f.dagKeyEnd + 2 < f.bvhStart;
+            return f;
+        }();
+        return fixture;
+    }
+
+    struct prefixOutcome
+    {
+        size_t checked = 0;
+        std::string violation;
+    };
+
+    std::string prefixViolation(const bool parsed, const buf::meshInfoRecord& record, const size_t length, const size_t bvhStart, const buf::meshInfoRecord& full)
+    {
+        if (!parsed)
+        {
+            return "the mesh is rejected although the base section is complete";
+        }
+        const std::string base = baseDifference(record, full);
+        if (!base.empty())
+        {
+            return "the regular LOD data differs from the full file: " + base;
+        }
+        if (record.dagStatus == buf::MESH_DAG_NONE)
+        {
+            return "MESH_DAG_NONE although the DAG label is present";
+        }
+        if (record.dagStatus == buf::MESH_DAG_DROPPED && !dagFullyEmpty(record.dag))
+        {
+            return "MESH_DAG_DROPPED with a non-empty DAG";
+        }
+        if (record.dagStatus == buf::MESH_DAG_BVH_DROPPED && (record.dag.groups.empty() || !record.dag.bvhNodes.empty()))
+        {
+            return "MESH_DAG_BVH_DROPPED without the DAG or with BVH nodes";
+        }
+        if (length <= bvhStart && (!record.dag.bvhNodes.empty() || record.dagStatus == buf::MESH_DAG_BVH_DROPPED))
+        {
+            return "a BVH result from a prefix that ends before the BVH section";
+        }
+        if (length < bvhStart)
+        {
+            return {};
+        }
+        if (record.dagStatus == buf::MESH_DAG_DROPPED)
+        {
+            return "the DAG is dropped although only the BVH section is cut";
+        }
+        const std::string core = dagCoreDifference(record.dag, full.dag);
+        if (!core.empty())
+        {
+            return "the DAG core differs from the full file: " + core;
+        }
+        if (record.dagStatus == buf::MESH_DAG_LOADED && !record.dag.bvhNodes.empty() && record.dag.bvhNodes.size() != full.dag.bvhNodes.size())
+        {
+            return std::format("a cut BVH loads {} of {} nodes", record.dag.bvhNodes.size(), full.dag.bvhNodes.size());
+        }
+        return {};
+    }
+
+    void checkPrefix(const std::string& name, const std::string& text, const size_t length, const size_t bvhStart, const buf::meshInfoRecord& full, prefixOutcome& outcome)
+    {
+        ++outcome.checked;
+        buf::meshInfoRecord record;
+        const bool parsed = buf::parseMeshInfoText(text.substr(0, length), record);
+        const std::string violation = prefixViolation(parsed, record, length, bvhStart, full);
+        if (!violation.empty() && outcome.violation.empty())
+        {
+            outcome.violation = std::format("{}: prefix of {} bytes (BVH section at {}) gives {}: {}", name, length, bvhStart, dagStatusName(record.dagStatus), violation);
+        }
+    }
+
+    std::vector<size_t> spreadCuts(const size_t begin, const size_t end, const size_t count)
+    {
+        std::vector<size_t> cuts;
+        if (end <= begin)
+        {
+            return cuts;
+        }
+        for (size_t k = 0; k < count; ++k)
+        {
+            cuts.push_back(begin + (end - begin) * k / count);
+        }
+        cuts.push_back(end);
+        return cuts;
+    }
+}
+
+TEST(dagInsight_fuzz_engine_invalid_bvh_only_keeps_dag_and_drops_bvh)
+{
+    const std::vector<controlBake> controls = controlBakes();
+    EXPECT_EQ(controls.size(), static_cast<size_t>(2));
+    size_t mutantsChecked = 0;
+    for (const controlBake& control : controls)
+    {
+        buf::meshInfoRecord stripped;
+        const bool strippedParsed = buf::parseMeshInfoText(withoutBvhSection(control.text), stripped);
+        if (!strippedParsed || stripped.dagStatus != buf::MESH_DAG_LOADED || !stripped.dag.bvhNodes.empty())
+        {
+            DAG_INSIGHT_FAIL(std::format("{}: the bake without its BVH section gives parsed={} {} with {} BVH nodes", control.name, strippedParsed, dagStatusName(stripped.dagStatus), stripped.dag.bvhNodes.size()));
+        }
+        else
+        {
+            expectMeshKeptWithDag(control, "BVH section removed", stripped);
+        }
+
+        for (const textMutant& mutant : invalidBvhMutants(control.bake, control.text))
+        {
+            ++mutantsChecked;
+            buf::meshInfoRecord record;
+            const bool parsed = buf::parseMeshInfoText(mutant.text, record);
+            if (!parsed)
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: an invalid optional BVH rejects the whole mesh", control.name, mutant.name));
+                continue;
+            }
+            if (record.dagStatus != buf::MESH_DAG_BVH_DROPPED || !record.dag.bvhNodes.empty())
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: expected MESH_DAG_BVH_DROPPED with no BVH nodes, got {} with {} nodes", control.name, mutant.name, dagStatusName(record.dagStatus), record.dag.bvhNodes.size()));
+            }
+            expectMeshKeptWithDag(control, mutant.name, record);
+            if (strippedParsed && !dagCoreDifference(record.dag, stripped.dag).empty())
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: the record differs from the same file without a BVH section", control.name, mutant.name));
+            }
+
+            buf::meshInfoRecord again = record;
+            const bool reparsed = buf::parseMeshInfoText(mutant.text, again);
+            if (!reparsed || again.dagStatus != record.dagStatus || !dagCoreDifference(again.dag, record.dag).empty() || !again.dag.bvhNodes.empty())
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: parsing the same text again into the used record changes the result", control.name, mutant.name));
+            }
+
+            meshData committed;
+            if (!buf::commitMeshInfo(record, committed))
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: commitMeshInfo rejects the BVH-dropped record", control.name, mutant.name));
+                continue;
+            }
+            if (committed.dag.groups.size() != control.record.dag.groups.size() || !committed.dag.bvhNodes.empty())
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: committed mesh has {} groups and {} BVH nodes; the flat DAG scan needs the DAG and no BVH", control.name, mutant.name, committed.dag.groups.size(), committed.dag.bvhNodes.size()));
+            }
+        }
+    }
+    EXPECT_TRUE(mutantsChecked >= 20);
+}
+
+TEST(dagInsight_fuzz_engine_bvh_child_stored_before_its_parent_never_drops_the_dag_or_the_mesh)
+{
+    bakedDag bake;
+    std::string error;
+    if (!bakePlyFile(SPHERE_PLY, bake, error))
+    {
+        DAG_INSIGHT_FAIL("cannot bake ../tools/baker/assets/sphere.ply (run Tests.exe from Game): " + error);
+        return;
+    }
+    controlBake control{ "sphere.ply", bake, infoTextOf(bake, bake.chain), {} };
+    if (!buf::parseMeshInfoText(control.text, control.record) || control.record.dag.groups.empty())
+    {
+        DAG_INSIGHT_FAIL("sphere.ply: the unmutated bake does not load with a DAG");
+        return;
+    }
+    mr::LodChain backward = bake.chain;
+    if (!sphereBvhWithChainOnLevelZero(bake.chain.dag, true, backward.dag.bvh))
+    {
+        DAG_INSIGHT_FAIL("sphere.ply bake is not one group per level; the BVH layout cannot be crafted");
+        return;
+    }
+    buf::meshInfoRecord record;
+    if (!buf::parseMeshInfoText(infoTextOf(bake, backward), record))
+    {
+        DAG_INSIGHT_FAIL("sphere.ply: a child-before-parent BVH rejects the whole mesh");
+        return;
+    }
+    if (record.dagStatus != buf::MESH_DAG_LOADED && record.dagStatus != buf::MESH_DAG_BVH_DROPPED)
+    {
+        DAG_INSIGHT_FAIL(std::format("sphere.ply: a child-before-parent BVH gives {}; only the BVH may be dropped", dagStatusName(record.dagStatus)));
+    }
+    expectMeshKeptWithDag(control, "child-before-parent BVH", record);
+}
+
+TEST(dagInsight_fuzz_engine_invalid_dag_with_valid_base_loads_regular_lods)
+{
+    const std::vector<controlBake> controls = controlBakes();
+    EXPECT_EQ(controls.size(), static_cast<size_t>(2));
+    size_t mutantsChecked = 0;
+    for (const controlBake& control : controls)
+    {
+        meshData controlMesh;
+        EXPECT_TRUE(buf::commitMeshInfo(control.record, controlMesh));
+        for (const textMutant& mutant : invalidDagCoreMutants(control.bake, control.text))
+        {
+            ++mutantsChecked;
+            buf::meshInfoRecord record;
+            if (!buf::parseMeshInfoText(mutant.text, record))
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: an invalid DAG with a valid base mesh rejects the whole mesh", control.name, mutant.name));
+                continue;
+            }
+            if (record.dagStatus != buf::MESH_DAG_DROPPED || !dagFullyEmpty(record.dag))
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: expected MESH_DAG_DROPPED with an empty DAG, got {} with {} groups and {} BVH nodes", control.name, mutant.name, dagStatusName(record.dagStatus), record.dag.groups.size(), record.dag.bvhNodes.size()));
+            }
+            const std::string base = baseDifference(record, control.record);
+            if (!base.empty())
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: the regular LOD data changed: {}", control.name, mutant.name, base));
+            }
+            meshData committed;
+            if (!buf::commitMeshInfo(record, committed))
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: commitMeshInfo rejects the DAG-dropped record", control.name, mutant.name));
+                continue;
+            }
+            if (!committed.dag.groups.empty() || !sameLodData(committed, controlMesh))
+            {
+                DAG_INSIGHT_FAIL(std::format("{} / {}: the committed mesh keeps {} DAG groups or lost its regular LODs", control.name, mutant.name, committed.dag.groups.size()));
+            }
+        }
+    }
+    EXPECT_TRUE(mutantsChecked >= 20);
+}
+
+TEST(dagInsight_fuzz_engine_load_mesh_info_drops_only_the_broken_part_and_keeps_the_mesh)
+{
+    for (const controlBake& control : controlBakes())
+    {
+        const uint vertexCount = maxDagIndex(control.record.dag) + 1;
+
+        meshData controlMesh;
+        if (!loadInfoText(control.text, control.record, vertexCount, controlMesh))
+        {
+            DAG_INSIGHT_FAIL(control.name + ": loadMeshInfo rejects the unmutated bake");
+            continue;
+        }
+        if (controlMesh.dag.groups.size() != control.record.dag.groups.size() || controlMesh.dag.bvhNodes.size() != control.record.dag.bvhNodes.size())
+        {
+            DAG_INSIGHT_FAIL(control.name + ": loadMeshInfo with vertexCount = max DAG index + 1 does not keep the DAG and BVH");
+        }
+
+        std::string badBvh;
+        EXPECT_TRUE(rewriteLineField(control.text, "BVH Infos : ", 1, 1, badBvh));
+        meshData bvhDropped;
+        if (!loadInfoText(badBvh, control.record, vertexCount, bvhDropped))
+        {
+            DAG_INSIGHT_FAIL(control.name + ": loadMeshInfo rejects a mesh whose only defect is the BVH root count");
+        }
+        else
+        {
+            EXPECT_TRUE(bvhDropped.dag.groups.size() == control.record.dag.groups.size() && bvhDropped.dag.bvhNodes.empty());
+            EXPECT_TRUE(sameLodData(bvhDropped, controlMesh));
+        }
+
+        std::string badDag;
+        EXPECT_TRUE(rewriteLineField(control.text, "DAG Infos : ", 4, 1, badDag));
+        meshData dagDropped;
+        if (!loadInfoText(badDag, control.record, vertexCount, dagDropped))
+        {
+            DAG_INSIGHT_FAIL(control.name + ": loadMeshInfo rejects a mesh whose only defect is the DAG index total");
+        }
+        else
+        {
+            EXPECT_TRUE(dagFullyEmpty(dagDropped.dag));
+            EXPECT_TRUE(sameLodData(dagDropped, controlMesh));
+        }
+
+        const uint tooFewCounts[] = { vertexCount - 1, 0u };
+        for (const uint tooFew : tooFewCounts)
+        {
+            meshData outOfRange;
+            if (!loadInfoText(control.text, control.record, tooFew, outOfRange))
+            {
+                DAG_INSIGHT_FAIL(std::format("{}: loadMeshInfo rejects the mesh when a DAG index is out of range (vertexCount {}, max index {})", control.name, tooFew, vertexCount - 1));
+                continue;
+            }
+            if (!dagFullyEmpty(outOfRange.dag) || !sameLodData(outOfRange, controlMesh))
+            {
+                DAG_INSIGHT_FAIL(std::format("{}: an out-of-range DAG index (vertexCount {}) keeps {} DAG groups or loses the regular LODs", control.name, tooFew, outOfRange.dag.groups.size()));
+            }
+        }
+
+        const size_t lodKeyAt = control.text.find("Number of LODs : ");
+        if (lodKeyAt == std::string::npos)
+        {
+            DAG_INSIGHT_FAIL(control.name + ": the baked .info text has no 'Number of LODs' key");
+            continue;
+        }
+        std::string badBase = control.text;
+        badBase[lodKeyAt] = 'X';
+        meshData rejected;
+        EXPECT_FALSE(loadInfoText(badBase, control.record, vertexCount, rejected));
+    }
+}
+
+TEST(dagInsight_invariant_dag_index_range_check_boundaries)
+{
+    const buf::meshDag empty;
+    EXPECT_TRUE(buf::meshDagIndicesInRange(empty, 0));
+    buf::meshDag dag;
+    dag.indices = { 0, 7, 3 };
+    EXPECT_TRUE(buf::meshDagIndicesInRange(dag, 8));
+    EXPECT_FALSE(buf::meshDagIndicesInRange(dag, 7));
+    EXPECT_FALSE(buf::meshDagIndicesInRange(dag, 0));
+    dag.indices.push_back(0xFFFFFFFFu);
+    EXPECT_FALSE(buf::meshDagIndicesInRange(dag, 0xFFFFFFFFu));
+}
+
+TEST(dagInsight_invariant_every_prefix_past_the_dag_label_keeps_the_mesh_and_bvh_cuts_keep_the_dag)
+{
+    const std::string names[] = { "sphere.info", "bunny.info" };
+    for (const std::string& name : names)
+    {
+        std::string text;
+        if (!readWholeFile(MODEL_DIR / name, text))
+        {
+            DAG_INSIGHT_FAIL("cannot read data/asset/model/" + name + " (run Tests.exe from Game)");
+            continue;
+        }
+        buf::meshInfoRecord full;
+        if (!buf::parseMeshInfoText(text, full) || full.dagStatus != buf::MESH_DAG_LOADED || full.dag.bvhNodes.empty())
+        {
+            DAG_INSIGHT_FAIL(std::format("{}: the committed file loads with {} and {} BVH nodes; expected MESH_DAG_LOADED with a BVH", name, dagStatusName(full.dagStatus), full.dag.bvhNodes.size()));
+            continue;
+        }
+        const size_t dagAt = text.find(DAG_SECTION_KEY);
+        const size_t bvhStart = text.find(BVH_SECTION_KEY);
+        if (dagAt == std::string::npos || bvhStart == std::string::npos || bvhStart <= dagAt)
+        {
+            DAG_INSIGHT_FAIL(name + ": cannot locate the DAG and BVH sections");
+            continue;
+        }
+        const size_t dagKeyEnd = dagAt + DAG_SECTION_KEY.size();
+        prefixOutcome outcome;
+        constexpr size_t exhaustiveLimit = 64 * 1024;
+        if (text.size() < exhaustiveLimit)
+        {
+            for (size_t length = dagKeyEnd; length <= text.size(); ++length)
+            {
+                checkPrefix(name, text, length, bvhStart, full, outcome);
+            }
+        }
+        else
+        {
+            for (const size_t length : spreadCuts(dagKeyEnd, bvhStart, 12))
+            {
+                checkPrefix(name, text, length, bvhStart, full, outcome);
+            }
+            for (const size_t length : spreadCuts(bvhStart, text.size(), 12))
+            {
+                checkPrefix(name, text, length, bvhStart, full, outcome);
+            }
+            for (size_t length = bvhStart; length <= (std::min)(text.size(), bvhStart + 40); ++length)
+            {
+                checkPrefix(name, text, length, bvhStart, full, outcome);
+            }
+        }
+        if (!outcome.violation.empty())
+        {
+            DAG_INSIGHT_FAIL(outcome.violation);
+        }
+        EXPECT_TRUE(outcome.checked > 40);
+    }
+}
+
+TEST(dagInsight_fuzz_property_random_damage_after_the_dag_label_never_rejects_the_mesh_and_bvh_damage_never_drops_the_dag)
+{
+    const auto property = [] {
+        const damageFixture& fixture = gridDamageFixture();
+        RC_ASSERT(fixture.loaded);
+        const bool inBvh = *rc::gen::arbitrary<bool>();
+        const int edits = *rc::gen::inRange(1, 5);
+        std::string text = fixture.text;
+        size_t coreEnd = fixture.bvhStart;
+        const size_t regionBegin = inBvh ? fixture.bvhStart + 1 : fixture.dagKeyEnd;
+        for (int e = 0; e < edits; ++e)
+        {
+            const size_t regionEnd = inBvh ? text.size() : coreEnd;
+            RC_ASSERT(regionEnd > regionBegin + 1);
+            const uint64_t span = static_cast<uint64_t>(regionEnd - regionBegin);
+            const int op = *rc::gen::inRange(0, 3);
+            const char byte = *rc::gen::element('0', '1', '5', '9', '-', '.', ',', ' ', '\n', 'n', 'e', 'x', '(', ')');
+            if (op == 0)
+            {
+                const size_t at = regionBegin + static_cast<size_t>(*rc::gen::inRange<uint64_t>(0, span));
+                text[at] = byte;
+            }
+            else if (op == 1)
+            {
+                const size_t at = regionBegin + static_cast<size_t>(*rc::gen::inRange<uint64_t>(0, span));
+                text.erase(at, 1);
+                if (!inBvh)
+                {
+                    --coreEnd;
+                }
+            }
+            else
+            {
+                const size_t at = regionBegin + static_cast<size_t>(*rc::gen::inRange<uint64_t>(0, span + 1));
+                text.insert(at, 1, byte);
+                if (!inBvh)
+                {
+                    ++coreEnd;
+                }
+            }
+        }
+
+        buf::meshInfoRecord record;
+        const bool parsed = buf::parseMeshInfoText(text, record);
+        RC_ASSERT(parsed);
+        const std::string base = baseDifference(record, fixture.control);
+        if (!base.empty())
+        {
+            RC_LOG() << base << "\n";
+        }
+        RC_ASSERT(base.empty());
+        RC_ASSERT(record.dagStatus != buf::MESH_DAG_NONE);
+        RC_ASSERT(record.dagStatus != buf::MESH_DAG_DROPPED || dagFullyEmpty(record.dag));
+        RC_ASSERT(record.dagStatus != buf::MESH_DAG_BVH_DROPPED || (!record.dag.groups.empty() && record.dag.bvhNodes.empty()));
+        if (inBvh)
+        {
+            if (record.dagStatus == buf::MESH_DAG_DROPPED)
+            {
+                RC_LOG() << "BVH-only damage dropped the whole DAG\n";
+            }
+            RC_ASSERT(record.dagStatus != buf::MESH_DAG_DROPPED);
+            const std::string core = dagCoreDifference(record.dag, fixture.control.dag);
+            if (!core.empty())
+            {
+                RC_LOG() << "BVH-only damage changed the DAG core: " << core << "\n";
+            }
+            RC_ASSERT(core.empty());
+        }
+    };
+    EXPECT_PROPERTY("random replace/delete/insert damage after the DAG label never rejects the mesh or changes its regular LODs, keeps the MESH_DAG_STATUS invariants, and damage confined to the BVH section never drops or changes the DAG core", property);
 }

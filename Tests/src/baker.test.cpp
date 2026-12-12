@@ -28,6 +28,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -613,10 +614,21 @@ TEST(baker_fuzz_half_extent_table_rejects_missing_or_bad_info_files)
         buf::meshInfoRecord record;
         EXPECT_TRUE(!negative.empty() && buf::parseMeshInfoText(negative, record) && record.halfExtent[0] < 0.0f);
     }
+    const size_t dagPos = sphereText.find("\nCluster DAG version : ");
+    if (dagPos == std::string::npos)
+    {
+        BAKER_FAIL("data/asset/model/sphere.info has no Cluster DAG section, the truncation cuts are meaningless");
+        return;
+    }
+    const std::string truncatedInsideBase = sphereText.substr(0, dagPos / 2);
+    {
+        buf::meshInfoRecord record;
+        EXPECT_FALSE(buf::parseMeshInfoText(truncatedInsideBase, record));
+    }
     const std::pair<const char*, std::string> badSpheres[] = {
         { "garbage sphere.info", std::string("this is not a mesh info file") },
         { "empty sphere.info", std::string() },
-        { "truncated sphere.info", sphereText.substr(0, sphereText.size() / 3) },
+        { "truncated sphere.info (inside the base mesh)", truncatedInsideBase },
         { "negative half extent", negative },
         { "NaN half extent", notANumber },
         { "infinite half extent", infinite },
@@ -632,6 +644,60 @@ TEST(baker_fuzz_half_extent_table_rejects_missing_or_bad_info_files)
         EXPECT_TRUE(writeText(dir.root / "asset" / "model" / "sphere.info", text));
         expectFailure(label, dir.root);
     }
+
+    scenebounds::HalfExtentTable realTable{};
+    std::string realError;
+    if (!scenebounds::loadHalfExtentTable(REAL_DATA_ROOT, realTable, realError))
+    {
+        BAKER_FAIL("loadHalfExtentTable(data) failed (run Tests.exe from Game): " + realError);
+        return;
+    }
+    constexpr std::string_view dagLabel = "\nCluster DAG version : ";
+    const size_t dagLabelEnd = dagPos + dagLabel.size();
+    const size_t dagCuts[] = {
+        dagPos,
+        dagLabelEnd,
+        sphereText.size() / 3,
+        dagLabelEnd + (sphereText.size() - dagLabelEnd) / 2,
+        sphereText.size() - 1,
+    };
+    for (const size_t cut : dagCuts)
+    {
+        const std::string label = std::format("truncated at byte {} of {} (DAG section starts at {}) still loads", cut, sphereText.size(), dagPos);
+        EXPECT_TRUE(cut >= dagPos && cut < sphereText.size());
+        const std::string truncatedInsideDag = sphereText.substr(0, cut);
+        {
+            buf::meshInfoRecord record;
+            if (!buf::parseMeshInfoText(truncatedInsideDag, record))
+            {
+                BAKER_FAIL(label + ": parseMeshInfoText rejected a file whose base mesh is complete");
+            }
+        }
+        bakerTempDir dir("halfext_dag_cut");
+        if (!copyModelInfos(dir.root))
+        {
+            BAKER_FAIL("cannot copy the model info files (run Tests.exe from Game)");
+            return;
+        }
+        EXPECT_TRUE(writeText(dir.root / "asset" / "model" / "sphere.info", truncatedInsideDag));
+        scenebounds::HalfExtentTable table{};
+        table[0][0] = 99.0f;
+        std::string error = "stale";
+        if (!scenebounds::loadHalfExtentTable(dir.root, table, error))
+        {
+            BAKER_FAIL(label + ": loadHalfExtentTable rejected it: " + error);
+            continue;
+        }
+        if (!error.empty())
+        {
+            BAKER_FAIL(label + ": success left an error message: " + error);
+        }
+        if (!(table == realTable))
+        {
+            BAKER_FAIL(label + ": the table differs from the one loaded from the real data root");
+        }
+    }
+
     {
         bakerTempDir dir("halfext_copy");
         if (copyModelInfos(dir.root))

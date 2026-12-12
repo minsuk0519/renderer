@@ -59,7 +59,7 @@
       <ConformanceMode>true</ConformanceMode>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard>stdcpplatest</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)gpu;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <UseStandardPreprocessor>true</UseStandardPreprocessor>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
       <AdditionalOptions>/utf-8 /external:I"$(MSBuildThisFileDirectory)external\rapidcheck\include" %(AdditionalOptions)</AdditionalOptions>
@@ -81,7 +81,7 @@
       <ConformanceMode>true</ConformanceMode>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard>stdcpplatest</LanguageStandard>
-      <AdditionalIncludeDirectories>$(ProjectDir)include;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)include;$(ProjectDir)gpu;$(SolutionDir)Engine\include;$(SolutionDir)tools\baker\include;$(SolutionDir)external\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 /external:I"$(MSBuildThisFileDirectory)external\rapidcheck\include" %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -98,6 +98,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\*.test.cpp" />
+    <ClCompile Include="gpu\cull_compare.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\tools\baker\src\baker_cli.cpp;..\tools\baker\src\mesh_recon.cpp;..\tools\baker\src\lod_builder.cpp;..\tools\baker\src\mesh_recon_cli.cpp">
