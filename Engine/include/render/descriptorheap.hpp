@@ -13,6 +13,8 @@ class descriptorheap;
 
 namespace render
 {
+	constexpr uint MAX_DESCRIPTOR_SIZE = 1024;
+
 	enum descriptorHeapIndex
 	{
 		DESCRIPTORHEAP_RENDERTARGET = 0,
@@ -34,6 +36,10 @@ namespace render
 	void cleanUpDescHeap();
 
 	void createSampler(descriptorHeapIndex heapIndex, uint offset);
+
+#if ENGINE_DEBUG_RESOURCEVIEW
+	const char* getDescHeapLabel(descriptorHeapIndex idx);
+#endif // ENGINE_DEBUG_RESOURCEVIEW
 }
 
 struct descriptor
@@ -50,7 +56,7 @@ class descriptorheap
 private:
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 	uint incrementalSize = 0;
-	uint numDescriptor;
+	uint numDescriptor = 0;
 
 	std::array<std::vector<descriptor>, render::DESCRIPTORHEAP_MAX> occupiedDescriptor;
 
@@ -60,14 +66,11 @@ public:
 	unsigned __int64 getGPUPos(uint index = 0);
 	unsigned __int64 getCPUPos(uint index = 0);
 
-	void updateData(void* data, uint size, uint index = 0);
-
 	ID3D12DescriptorHeap* getHeap() const;
 
-	uint setRootTable(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, uint offset);
+	uint setRootTable(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint offset);
 
 	descriptor requestdescriptor(const buf::BUFFER_TYPE type, buffer* buf, void* view);
 
 	uint getRemainPos(render::descriptorHeapIndex heapIdx) const;
 };
-

@@ -6,6 +6,7 @@
 #include <render\mesh.hpp>
 
 #include <vector>
+#include <string>
 
 #include <wrl.h>
 
@@ -13,7 +14,6 @@ class object;
 class mesh;
 struct descriptor;
 class camera;
-class commandqueue;
 
 namespace obj
 {
@@ -27,7 +27,7 @@ private:
 	buffer* cbv = nullptr;
 
 	mesh* meshPtr = nullptr;
-	uint meshEnumIndex;
+	uint meshEnumIndex = 0;
 
 	float metal = 0.5f;
 	float roughness = 0.5f;
@@ -35,19 +35,20 @@ private:
 	DirectX::XMFLOAT4 albedo = DirectX::XMFLOAT4{ 1,1,1,1 };
 
 	uint lod = 0;
+	bool useDag = true;
 	uint id = 0;
 	uint pso = 0;
 
-	bool visibility = false;
+	std::string name;
+
 public:
 	transform* getTransform() const;
 
-	bool init(const msh::MESH_INDEX meshIdx, const uint psoIndex);
-	void draw(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, commandqueue* cmdQueue, bool debugDraw);
+	bool allocate();
+	bool reset(const msh::MESH_INDEX meshIdx, const uint psoIndex);
 	void update(float dt);
 	void submit(void* cbvLoc, uint localID);
 
-	void sendMat(unsigned char* cbvdata);
 	void uploadViewInfo(unsigned char* dataLoc);
 	void uploadMaterial(unsigned char* dataLoc);
 	void boundData(unsigned char* data);
@@ -61,13 +62,21 @@ public:
 	void setMaterial(float m, float r);
 	void setAlbedo(float r, float g, float b);
 
+	void setName(const std::string& n);
+	const std::string& getName() const;
+
+	void setLOD(uint l);
+	uint getLOD() const;
+
+	uint getPSO() const;
+
+	float getMetal() const;
+	float getRoughness() const;
+	const DirectX::XMFLOAT4& getAlbedo() const;
+
 	uint64_t getCBVLoc() const;
 	uint getMeshIdx() const;
 
 	uint getObjID() const;
 
-	bool instanceCulling(DirectX::XMVECTOR* frustum);
-
-	bool wasVisible() const;
-	void updateVisibility(bool vis);
 };

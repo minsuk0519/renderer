@@ -1,0 +1,4 @@
+InheritParentConfig: false
+Checks: '-*,misc-definitions-in-headers'
+WarningsAsErrors: ''
+HeaderFilterRegex: ''

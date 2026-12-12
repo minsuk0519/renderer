@@ -45,14 +45,25 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <IncludePath>$(ProjectDir)include;$(SolutionDir)external\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include;$(IncludePath)</IncludePath>
     <OutDir>$(SolutionDir)$(Configuration)\</OutDir>
     <IntDir>$(Configuration)\</IntDir>
+    <EnableClangTidyCodeAnalysis>true</EnableClangTidyCodeAnalysis>
+    <EnableMicrosoftCodeAnalysis>false</EnableMicrosoftCodeAnalysis>
+    <ClangTidyChecks />
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <IncludePath>$(ProjectDir)include;$(SolutionDir)external\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include;$(IncludePath)</IncludePath>
     <OutDir>$(SolutionDir)$(Configuration)\</OutDir>
     <IntDir>$(Configuration)\</IntDir>
+    <EnableMicrosoftCodeAnalysis>false</EnableMicrosoftCodeAnalysis>
+    <EnableClangTidyCodeAnalysis>true</EnableClangTidyCodeAnalysis>
+    <ClangTidyChecks />
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(EngineValidator)'=='true'">
+    <OutDir>$(SolutionDir)$(Configuration)-Validator\</OutDir>
+    <IntDir>$(Configuration)-Validator\</IntDir>
+    <AddSyntheticProjectReferencesForSolutionDependencies>false</AddSyntheticProjectReferencesForSolutionDependencies>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
@@ -64,6 +75,7 @@
       <UseStandardPreprocessor>true</UseStandardPreprocessor>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(SolutionDir)external\include;</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -80,6 +92,7 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(SolutionDir)external\include;</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -87,6 +100,11 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(EngineValidator)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>ENGINE_VALIDATOR_ON=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="include\engine.hpp" />
@@ -96,16 +114,27 @@
     <ClInclude Include="include\render\descriptorheap.hpp" />
     <ClInclude Include="include\render\framebuffer.hpp" />
     <ClInclude Include="include\render\helper.hpp" />
+    <ClInclude Include="include\render\render_prof.hpp" />
     <ClInclude Include="include\render\mesh.hpp" />
     <ClInclude Include="include\render\pipelinestate.hpp" />
     <ClInclude Include="include\render\renderer.hpp" />
     <ClInclude Include="include\render\render_UB.hpp" />
+    <ClInclude Include="include\render\render_debug.hpp" />
+    <ClInclude Include="include\render\cull_debug.hpp" />
+    <ClInclude Include="include\render\render_eventResource.hpp" />
+    <ClInclude Include="include\render\render_memview.hpp" />
+    <ClInclude Include="include\render\render_memlayout.hpp" />
     <ClInclude Include="include\render\rootsignature.hpp" />
     <ClInclude Include="include\render\shader.hpp" />
     <ClInclude Include="include\render\shader_defines.hpp" />
     <ClInclude Include="include\render\transform.hpp" />
     <ClInclude Include="include\system\config.hpp" />
     <ClInclude Include="include\system\defines.hpp" />
+    <ClInclude Include="include\system\eventMarker.hpp" />
+    <ClInclude Include="include\system\eventProf.hpp" />
+    <ClInclude Include="include\system\eventProfLane.hpp" />
+    <ClInclude Include="include\system\eventResourceDefines.hpp" />
+    <ClInclude Include="include\system\eventsDefines.hpp" />
     <ClInclude Include="include\system\gui.hpp" />
     <ClInclude Include="include\system\input.hpp" />
     <ClInclude Include="include\system\jsonhelper.hpp" />
@@ -114,6 +143,12 @@
     <ClInclude Include="include\system\mathhelper.hpp" />
     <ClInclude Include="include\system\window.hpp" />
     <ClInclude Include="include\world\object.hpp" />
+    <ClInclude Include="include\world\world_load.hpp" />
+    <ClInclude Include="include\world\scene_bounds.hpp" />
+    <ClInclude Include="include\world\spatial_hierarchy.hpp" />
+    <ClInclude Include="include\world\sgh_format.hpp" />
+    <ClInclude Include="include\world\sgh_runtime.hpp" />
+    <ClInclude Include="src\world\sgh_internal.hpp" />
     <ClInclude Include="include\world\world.hpp" />
   </ItemGroup>
   <ItemGroup>
@@ -123,6 +158,12 @@
     <ClCompile Include="src\render\commandqueue.cpp" />
     <ClCompile Include="src\render\descriptorheap.cpp" />
     <ClCompile Include="src\render\framebuffer.cpp" />
+    <ClCompile Include="src\render\render_debug.cpp" />
+    <ClCompile Include="src\render\cull_debug.cpp" />
+    <ClCompile Include="src\render\render_eventResource.cpp" />
+    <ClCompile Include="src\render\render_memview.cpp" />
+    <ClCompile Include="src\render\render_memlayout.cpp" />
+    <ClCompile Include="src\render\render_prof.cpp" />
     <ClCompile Include="src\render\mesh.cpp" />
     <ClCompile Include="src\render\pipelinestate.cpp" />
     <ClCompile Include="src\render\renderer.cpp" />
@@ -130,6 +171,9 @@
     <ClCompile Include="src\render\rootsignature.cpp" />
     <ClCompile Include="src\render\shader.cpp" />
     <ClCompile Include="src\render\transform.cpp" />
+    <ClCompile Include="src\system\eventMarker.cpp" />
+    <ClCompile Include="src\system\eventProf.cpp" />
+    <ClCompile Include="src\system\eventResource.cpp" />
     <ClCompile Include="src\system\gui.cpp" />
     <ClCompile Include="src\system\input.cpp" />
     <ClCompile Include="src\system\jsonhelper.cpp" />
@@ -137,6 +181,22 @@
     <ClCompile Include="src\system\mathhelper.cpp" />
     <ClCompile Include="src\system\window.cpp" />
     <ClCompile Include="src\world\object.cpp" />
+    <ClCompile Include="src\world\sgh_format.cpp">
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime.cpp">
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime_simd.cpp">
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Strict</FloatingPointModel>
+      <FloatingPointModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Strict</FloatingPointModel>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+    </ClCompile>
+    <ClCompile Include="src\world\world_load.cpp" />
+    <ClCompile Include="src\world\scene_bounds.cpp" />
     <ClCompile Include="src\world\world.cpp" />
   </ItemGroup>
   <ItemGroup>

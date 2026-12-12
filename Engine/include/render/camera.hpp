@@ -48,7 +48,7 @@ namespace cam
 	};
 };
 
-class camera
+class alignas(16) camera
 {
 public:
 	bool init();
@@ -58,28 +58,27 @@ public:
 	//the main camera have to be unique entity
 	void setCamAsMain();
 
-	void draw(uint psoIndex, Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList);
-	void preDraw(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, bool forceFull);
+	void draw(uint psoIndex, const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList);
+	void preDraw(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, bool forceFull);
 
 	void changeViewport(const cam::VIEWPORT_TYPE type);
-	void updateView();
 
-	DirectX::XMVECTOR* getFrustum();
-
-	cam::viewport screenViewport;
+	cam::viewport screenViewport{};
 	cam::scissorRect scissor = {};
 
-	buffer* projectionBuffer;
-	buffer* objectBuffer;
+	buffer* projectionBuffer = nullptr;
+	buffer* objectBuffer = nullptr;
 
 	cam::VIEWPORT_TYPE viewportType = cam::VIEWPORT_FULL;
 
 	transform* getTransform() const;
 
 	DirectX::XMMATRIX getMat() const;
-	descriptor* getDesc() const;
 
-	bool hasPrevViewProj() const { return prevViewProjValid; }
+	bool hasPrevViewProj() const;
+	DirectX::XMMATRIX getViewProj() const;
+	DirectX::XMVECTOR getEyePosition() const;
+	float getFovYRadians() const;
 
 #if ENGINE_DEBUG_DEBUGCAM
 	void toggleDebugMode();
@@ -87,7 +86,7 @@ public:
 private:
 #if ENGINE_DEBUG_DEBUGCAM
 	cam::CAMTYPE type = cam::CAMTYPE_DEBUG;
-#else #if ENGINE_DEBUG_DEBUGCAM
+#else
 	cam::CAMTYPE type = cam::CAMTYPE_MAIN;
 #endif // #else #if ENGINE_DEBUG_DEBUGCAM
 
@@ -99,8 +98,7 @@ private:
 
 	transform* transformPtr = nullptr;
 
-	DirectX::XMVECTOR frustum[6];
-
+	DirectX::XMMATRIX curViewProj = DirectX::XMMatrixIdentity();
 	DirectX::XMMATRIX prevViewProj = DirectX::XMMatrixIdentity();
 	bool prevViewProjValid = false;
 };

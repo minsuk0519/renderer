@@ -2,15 +2,23 @@
 
 #include <system/defines.hpp>
 #include <system/config.hpp>
+#include <world/sgh_format.hpp>
 
-#include <vector>
+#include <cstdint>
 #include <string>
+#include <vector>
 #include <d3dx12.h>
 #include <wrl.h>
+#include <DirectXMath.h>
 
 class camera;
 class object;
 class world;
+
+namespace sgh
+{
+	struct WorldBounds;
+}
 
 namespace game
 {
@@ -24,33 +32,41 @@ public:
 	void update(float dt);
 	void close();
 
-	uint submitObjects(void* cbvLoc);
+	struct sghFrameCounts
+	{
+		uint visibleGroups = 0;
+		uint visibleLeaves = 0;
+		uint candidateBound = 0;
+	};
+
 	void uploadObjectInfo(void* viewInfoLoc, void* materialLoc);
-	void boundData(void* cbvLoc);
+	uint writeInstanceBounds(unsigned char* dst) const;
+	sghFrameCounts writeSghFrameLists(unsigned char* dst) const;
+	void writeSghStatic(unsigned char* dst) const;
+	uint getSghVersion() const;
+	uint getSghGroupTotal() const;
+	uint getSghSlotTotal() const;
 
 	void setupScene();
-	void setupCam(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, bool forceMain, bool forceFull);
+	void setupCam(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, bool forceMain, bool forceFull);
 
-	void guiSetting();
+	void guiLevelEditor();
+	bool loadCurrentMap(const std::string& filePath);
+	bool saveCurrentMap(const std::string& filePath);
+	void clearMap();
 
 	uint envIndex = 0;
 	uint preEnvIndex = envIndex;
 
 	object* getObjects();
 
-	void sendInfo(unsigned char* cbv);
-
 	uint objectNum = 0;
+	std::string mapName;
 
-	//index of object that is in camera frustum
-	uint cameraObjectIndex[MAX_OBJECTS] = { 0 };
-	uint cameraObjNum[DRAW_PASS_NUM];
-
-	object* objects;
+	object* objects = nullptr;
 
 	camera* getMainCam() const;
 
-	void instanceCulling();
 #if ENGINE_DEBUG_DEBUGCAM
 	void updateDebugCamera(float dt);
 #endif // #if ENGINE_DEBUG_DEBUGCAM
@@ -63,6 +79,16 @@ private:
 #if ENGINE_DEBUG_DEBUGCAM
 	camera* debugCamera = nullptr;
 #endif // #if ENGINE_DEBUG_DEBUGCAM
+
+	uint selectedObjectIndex = 0;
+
+	bool loadSpatialHierarchy();
+	bool adoptHierarchy(const std::vector<uint8_t>& bytes, const std::vector<sgh::WorldBounds>& scene, std::string& error);
+	void dropHierarchy();
+
+	sgh::File sghRuntime;
+	bool sghReady = false;
+	uint sghVersion = 0;
 };
 
 extern world e_globWorld;

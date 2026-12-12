@@ -144,7 +144,7 @@
 		"wireframe":false	
 	},{
 		"psoIndex":13,
-		"psoName":"UploadLocalObj",
+		"psoName":"FillCullQueues",
 		"vertexIndex":17,
 		"pixelIndex":17,
 		"formats":[
@@ -154,7 +154,7 @@
 		"wireframe":false	
 	},{
 		"psoIndex":14,
-		"psoName":"CullCluster",
+		"psoName":"Traverse",
 		"vertexIndex":18,
 		"pixelIndex":18,
 		"formats":[
@@ -194,7 +194,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":18,
-		"psoName":"CullClusterPost",
+		"psoName":"TraversePost",
 		"vertexIndex":22,
 		"pixelIndex":22,
 		"formats":[
@@ -214,7 +214,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":20,
-		"psoName":"UploadPostObj",
+		"psoName":"TraverseSeedPost",
 		"vertexIndex":24,
 		"pixelIndex":24,
 		"formats":[
@@ -290,6 +290,60 @@
 		"formats":[42,42],
 		"cs":false,
 		"depth":true,
+		"wireframe":false
+	},{
+		"psoIndex":28,
+		"psoName":"TexPreviewFloat",
+		"vertexIndex":33,
+		"pixelIndex":33,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":29,
+		"psoName":"TexPreviewUint",
+		"vertexIndex":34,
+		"pixelIndex":34,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":30,
+		"psoName":"InstCull",
+		"vertexIndex":35,
+		"pixelIndex":35,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":31,
+		"psoName":"WriteRasterArgs",
+		"vertexIndex":36,
+		"pixelIndex":36,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":32,
+		"psoName":"GroupCull",
+		"vertexIndex":37,
+		"pixelIndex":37,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":33,
+		"psoName":"TraverseSeed",
+		"vertexIndex":38,
+		"pixelIndex":38,
+		"formats":[],
+		"cs":true,
+		"depth":false,
 		"wireframe":false
 	}
 ]

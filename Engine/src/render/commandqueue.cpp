@@ -4,6 +4,7 @@
 #include <render/rootsignature.hpp>
 
 #include <array>
+#include <format>
 #include <string>
 
 namespace render
@@ -15,6 +16,27 @@ namespace render
 	};
 
 	TC_STATICASSERT(static_cast<int>(sizeof(queuetypes) / sizeof(D3D12_COMMAND_LIST_TYPE)) == QUEUE_MAX);
+
+#if ENGINE_DEBUG_EVENTRESOURCE
+	TC_STATICASSERT(QUEUE_MAX == 3);
+#endif // ENGINE_DEBUG_EVENTRESOURCE
+
+	QUEUE_INDEX queueIndexFromListType(D3D12_COMMAND_LIST_TYPE type)
+	{
+		if (type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+		{
+			return QUEUE_GRAPHIC;
+		}
+		else if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+		{
+			return QUEUE_COMPUTE;
+		}
+		else if (type == D3D12_COMMAND_LIST_TYPE_COPY)
+		{
+			return QUEUE_COPY;
+		}
+		return QUEUE_MAX;
+	}
 
 	std::array<commandqueue*, QUEUE_MAX> cmdQueues;
 
@@ -44,7 +66,13 @@ namespace render
 	{
 		for (uint i = 0; i < QUEUE_MAX; ++i)
 		{
+			if (cmdQueues[i] == nullptr)
+			{
+				continue;
+			}
+			cmdQueues[i]->close();
 			delete cmdQueues[i];
+			cmdQueues[i] = nullptr;
 		}
 	}
 }
@@ -84,17 +112,17 @@ Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandqueue::getCmdList() con
 	return commandList;
 }
 
-void commandqueue::execute(const std::vector<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>> cmdLists)// const std::vector<ID3D12CommandList*> cmdLists)
+void commandqueue::execute(const std::vector<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>>& cmdLists)// const std::vector<ID3D12CommandList*> cmdLists)
 {
 	std::vector<ID3D12CommandList*> lists;
 
-	for (Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd : cmdLists)
+	for (const auto& cmd : cmdLists)
 	{
-		HRESULT hr = cmd->Close();
+		const HRESULT hr = cmd->Close();
 
 		if (FAILED(hr))
 		{
-			std::string errorMsg = std::format("Failed to close cmd!");
+			const std::string errorMsg = std::format("Failed to close cmd!");
 			TC_LOG_ERROR(errorMsg.c_str());
 		}
 
@@ -115,12 +143,22 @@ bool commandqueue::createFence()
 {
 	TC_CONDITIONB(e_globRenderer.device->CreateFence(fence.fenceValue, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.fence)) == S_OK, "Failed to create fence");
 
-	HANDLE result = CreateEvent(NULL, FALSE, FALSE, NULL);
-	TC_CONDITION(result != NULL, "Failed to create event");
+	HANDLE result = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+	TC_CONDITION(result != nullptr, "Failed to create event");
 
 	fenceEvent = result;
 
 	return true;
+}
+
+void commandqueue::close()
+{
+	if (fenceEvent != nullptr)
+	{
+		const BOOL closed = CloseHandle(fenceEvent);
+		TC_CONDITION(closed != FALSE, "Failed to close fence event");
+		fenceEvent = nullptr;
+	}
 }
 
 void commandqueue::flush()
@@ -155,22 +193,81 @@ void commandqueue::bindPSO(render::PSO_INDEX psoIndex)
 {
 	currentPSO = render::getpipelinestate(psoIndex);
 
-	commandAllocator->Reset();
-	commandList->Reset(commandAllocator.Get(), currentPSO->getPSO());
+	TC_CONDITION(commandAllocator->Reset() == S_OK, "Failed to reset command allocator");
+	TC_CONDITION(commandList->Reset(commandAllocator.Get(), currentPSO->getPSO()) == S_OK, "Failed to reset command list");
 
 	rootsignature* rootsig = currentPSO->getRootSig();
 
 	rootsig->setRootSignature(commandList);
 	rootsig->registerDescHeap(commandList);
+
+#if ENGINE_DEBUG_EVENTRESOURCE
+	indirectBindScratch.clear();
+#endif // ENGINE_DEBUG_EVENTRESOURCE
 }
 
-void commandqueue::sendData(uint pos, D3D12_GPU_DESCRIPTOR_HANDLE descLoc)
+void commandqueue::sendData(uint pos, buffer* buf, buf::graphicBufferFlags viewType)
 {
-	currentPSO->sendGraphicsData(commandList, pos, descLoc);
+	const descriptor* desc = buf->getDesc(viewType);
+
+	currentPSO->sendGraphicsData(commandList, pos, desc->getHandle());
+
+#if ENGINE_DEBUG_EVENTRESOURCE
+	if (desc->heapIndex == render::DESCRIPTORHEAP_BUFFER && pos < render::EVENTRESOURCE_MAX_LOC)
+	{
+		bindScratch.locs[pos] = { buf->getId(), (uint16_t)desc->heapOffset };
+		if (indirectBindScratch.count < render::EVENTRESOURCE_MAX_LOC)
+		{
+			indirectBindScratch.indices[indirectBindScratch.count++] = (uint16_t)pos;
+		}
+		else if (!indirectBindScratch.warnedFull)
+		{
+			TC_LOG_WARNING("indirectBindScratch table full");
+			indirectBindScratch.warnedFull = true;
+		}
+	}
+#endif // ENGINE_DEBUG_EVENTRESOURCE
+}
+
+void commandqueue::sendDataIfReferenced(uint pos, buffer* buf, buf::graphicBufferFlags viewType)
+{
+	if (currentPSO == nullptr || !currentPSO->usesHlslLoc(pos))
+	{
+		return;
+	}
+
+	sendData(pos, buf, viewType);
 }
 
 void commandqueue::sendData(uint pos, uint size, void* data)
 {
 	currentPSO->sendConstantData(commandList, pos, size, data);
 }
+
+#if ENGINE_DEBUG_EVENTRESOURCE
+void commandqueue::drainBindScratchToEvent(prof::EVENT_INDEX nameID)
+{
+	if (indirectBindScratch.count == 0)
+	{
+		return;
+	}
+
+	if (prof::isEventResourceCaptureActive())
+	{
+		for (uint i = 0; i < indirectBindScratch.count; ++i)
+		{
+			const uint16_t pos = indirectBindScratch.indices[i];
+			const render::bindScratchEntry& entry = bindScratch.locs[pos];
+
+			if (currentPSO != nullptr && currentPSO->usesHlslLoc(pos))
+			{
+				prof::accumulateEventResource(nameID, entry.bufferId, pos, entry.heapSlot);
+			}
+		}
+	}
+
+	indirectBindScratch.count = 0;
+	indirectBindScratch.warnedFull = false;
+}
+#endif // ENGINE_DEBUG_EVENTRESOURCE
 

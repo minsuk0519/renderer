@@ -1,10 +1,14 @@
 static const float PI = 3.14159265358979;
 static const float EPSILON = 0.000000000001;
 static const uint vertexMax = 16777216;
-static const uint clusterMax = 262144;
 static const uint clusterSize = 64;
 static const uint MAX_OBJ_NUM = 256;
 static const uint MAX_MATERIAL_NUM = 256;
+static const uint MAX_CULL_INSTANCES = 16384;
+static const float DAG_BVH_PRUNE_SLACK = 0.99f;
+static const float DAG_BVH_OWN_SKIP_SLACK = 1.01f;
+static const uint DAG_BVH_LEAF_BIT = 0x80000000u;
+static const uint DAG_BVH_NODE_BYTES = 32;
 static const float3 DEBUG_COL = float3(1,0,0);
 static const uint SCREENWIDTH = 1600;
 static const uint SCREENHEIGHT = 900;

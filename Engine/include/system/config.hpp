@@ -14,7 +14,7 @@ namespace config
 }
 
 #define BUFFER_MAX_SIZE		1073741824
-#define BUFFER_MAX_COUNT	16384
+constexpr uint BUFFER_ID_INVALID = 0xFFFFFFFFu;
 
 
 #define UVB_MAX_SIZE		402653184
@@ -36,3 +36,18 @@ constexpr uint MAX_MESHES_LOD = 128;
 constexpr uint MAX_MESHES_CLUSTERS = 8096;
 
 constexpr uint MAX_LODS = 8;
+
+constexpr float DAG_DEFAULT_PIXEL_ERROR = 1.0f;
+constexpr uint DAG_BVH_MAX_WIDTH = 8;
+constexpr uint DAG_BVH_MAX_DEPTH = 8;
+constexpr float DAG_BVH_PRUNE_SLACK = 0.99f;
+constexpr uint MAX_DAG_BVH_NODES = MAX_MESHES * MAX_MESHES_CLUSTERS * 2;
+constexpr uint DAG_BVH_HEADER_BYTES = MAX_MESHES * 2 * sizeof(uint);
+static_assert(DAG_BVH_HEADER_BYTES == MAX_MESHES * 8, "dagBvh header holds one uint2 per mesh");
+constexpr uint DAG_BVH_QUEUE_CAPACITY = 2048;
+constexpr float DAG_NODE_HZB_MARGIN = 1.001f;
+constexpr float DAG_SPHERE_RELATIVE_TOLERANCE = 1.0001f;
+constexpr float DAG_SPHERE_ABSOLUTE_TOLERANCE = 1e-5f;
+
+constexpr uint MAX_CULL_INSTANCES = 16384;
+static_assert(MAX_OBJECTS <= MAX_CULL_INSTANCES, "instance-cull capacity must cover the world object cap");

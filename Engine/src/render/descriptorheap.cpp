@@ -3,8 +3,6 @@
 
 #include <render/renderer.hpp>
 
-constexpr uint MAX_DESCRIPTOR_SIZE = 1024;
-
 namespace render
 {
 	std::array<descriptorheap*, DESCRIPTORHEAP_MAX> descriptorHeaps;
@@ -49,6 +47,7 @@ namespace render
 		for (uint i = 0; i < DESCRIPTORHEAP_MAX; ++i)
 		{
 			delete descriptorHeaps[i];
+			descriptorHeaps[i] = nullptr;
 		}
 	}
 
@@ -101,20 +100,15 @@ unsigned __int64 descriptorheap::getCPUPos(uint index)
 	return result;
 }
 
-void descriptorheap::updateData(void* data, uint size, uint index)
-{
-	memcpy(reinterpret_cast<void*>(getGPUPos(index)), data, size);
-}
-
 ID3D12DescriptorHeap* descriptorheap::getHeap() const
 {
 	return heap.Get();
 }
 
 //TODO : change later
-uint descriptorheap::setRootTable(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, uint offset)
+uint descriptorheap::setRootTable([[maybe_unused]] const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint offset)
 {
-	uint off = offset;
+	const uint off = offset;
 
 	//for (uint i = 0; i < constantData.size(); ++i)
 	//{
@@ -133,15 +127,15 @@ T* getCorrespondingView(void* ptr)
 
 descriptor descriptorheap::requestdescriptor(const buf::BUFFER_TYPE type, buffer* buf, void* view)
 {
-	render::descriptorHeapIndex heapIdx;
+	render::descriptorHeapIndex heapIdx = render::DESCRIPTORHEAP_BUFFER;
 
 	if (type == buf::BUFFER_DEPTH_TYPE) heapIdx = render::DESCRIPTORHEAP_DEPTH;
 	else if (type == buf::BUFFER_RT_TYPE) heapIdx = render::DESCRIPTORHEAP_RENDERTARGET;
 	else heapIdx = render::DESCRIPTORHEAP_BUFFER;
 
-	uint pos = getRemainPos(heapIdx);
+	const uint pos = getRemainPos(heapIdx);
 
-	descriptor result;
+	descriptor result{};
 	result.heapOffset = pos;
 	result.heapIndex = heapIdx;
 
@@ -153,7 +147,7 @@ descriptor descriptorheap::requestdescriptor(const buf::BUFFER_TYPE type, buffer
 	switch (type)
 	{
 	case buf::BUFFER_CONSTANT_TYPE:
-	{	
+	{
 		e_globRenderer.device->CreateConstantBufferView(getCorrespondingView<D3D12_CONSTANT_BUFFER_VIEW_DESC>(view), D3D12_CPU_DESCRIPTOR_HANDLE(getCPUPos(pos)));
 	}
 	break;
@@ -213,3 +207,23 @@ D3D12_CPU_DESCRIPTOR_HANDLE descriptor::getCPUHandle() const
 
 	return D3D12_CPU_DESCRIPTOR_HANDLE(render::descriptorHeaps[heapIndex]->getCPUPos(heapOffset));
 }
+
+#if ENGINE_DEBUG_RESOURCEVIEW
+namespace render
+{
+	const char* getDescHeapLabel(descriptorHeapIndex idx)
+	{
+		switch (idx)
+		{
+		case DESCRIPTORHEAP_RENDERTARGET:
+			return "RTV";
+		case DESCRIPTORHEAP_BUFFER:
+			return "CBV_SRV_UAV";
+		case DESCRIPTORHEAP_DEPTH:
+			return "DSV";
+		default:
+			return "UNKNOWN";
+		}
+	}
+}
+#endif // ENGINE_DEBUG_RESOURCEVIEW

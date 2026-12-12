@@ -8,6 +8,21 @@
     <ClInclude Include="include\system\defines.hpp">
       <Filter>system</Filter>
     </ClInclude>
+    <ClInclude Include="include\system\eventsDefines.hpp">
+      <Filter>system</Filter>
+    </ClInclude>
+    <ClInclude Include="include\system\eventMarker.hpp">
+      <Filter>system</Filter>
+    </ClInclude>
+    <ClInclude Include="include\system\eventProf.hpp">
+      <Filter>system</Filter>
+    </ClInclude>
+    <ClInclude Include="include\system\eventProfLane.hpp">
+      <Filter>system</Filter>
+    </ClInclude>
+    <ClInclude Include="include\system\eventResourceDefines.hpp">
+      <Filter>system</Filter>
+    </ClInclude>
     <ClInclude Include="include\system\config.hpp">
       <Filter>system</Filter>
     </ClInclude>
@@ -62,6 +77,24 @@
     <ClInclude Include="include\world\object.hpp">
       <Filter>world</Filter>
     </ClInclude>
+    <ClInclude Include="include\world\world_load.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="include\world\scene_bounds.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="include\world\spatial_hierarchy.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="include\world\sgh_format.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="include\world\sgh_runtime.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
+    <ClInclude Include="src\world\sgh_internal.hpp">
+      <Filter>world</Filter>
+    </ClInclude>
     <ClInclude Include="include\world\world.hpp">
       <Filter>world</Filter>
     </ClInclude>
@@ -69,6 +102,24 @@
       <Filter>render</Filter>
     </ClInclude>
     <ClInclude Include="include\render\helper.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\render_prof.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\render_eventResource.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\render_debug.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\cull_debug.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\render_memview.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
+    <ClInclude Include="include\render\render_memlayout.hpp">
       <Filter>render</Filter>
     </ClInclude>
     <ClInclude Include="include\system\mathhelper.hpp">
@@ -90,6 +141,15 @@
       <Filter>system</Filter>
     </ClCompile>
     <ClCompile Include="src\system\gui.cpp">
+      <Filter>system</Filter>
+    </ClCompile>
+    <ClCompile Include="src\system\eventMarker.cpp">
+      <Filter>system</Filter>
+    </ClCompile>
+    <ClCompile Include="src\system\eventProf.cpp">
+      <Filter>system</Filter>
+    </ClCompile>
+    <ClCompile Include="src\system\eventResource.cpp">
       <Filter>system</Filter>
     </ClCompile>
     <ClCompile Include="src\render\renderer.cpp">
@@ -128,10 +188,43 @@
     <ClCompile Include="src\render\framebuffer.cpp">
       <Filter>render</Filter>
     </ClCompile>
+    <ClCompile Include="src\render\render_prof.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\render_eventResource.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\render_debug.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\cull_debug.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\render_memview.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\render_memlayout.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
     <ClCompile Include="src\world\world.cpp">
       <Filter>world</Filter>
     </ClCompile>
     <ClCompile Include="src\world\object.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\world_load.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\scene_bounds.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_format.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime.cpp">
+      <Filter>world</Filter>
+    </ClCompile>
+    <ClCompile Include="src\world\sgh_runtime_simd.cpp">
       <Filter>world</Filter>
     </ClCompile>
     <ClCompile Include="src\system\mathhelper.cpp">

@@ -2,6 +2,7 @@
 #include <system/logger.hpp>
 #include <system/jsonhelper.hpp>
 #include <system/gui.hpp>
+#include <system/config.hpp>
 #include <render/shader_defines.hpp>
 
 #include <d3d12shader.h>
@@ -12,7 +13,10 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <stack>
+#include <string>
+#include <vector>
 
 namespace shaders
 {
@@ -23,38 +27,200 @@ namespace shaders
 	Microsoft::WRL::ComPtr<IDxcIncludeHandler> pIncludeHandler;
 	Microsoft::WRL::ComPtr<IDxcBlobEncoding> pSource;
 
-	void loadShaderSource(DxcBuffer& source, LPCWSTR filePath)
+	bool loadShaderSource(DxcBuffer& source, LPCWSTR filePath)
 	{
-		pUtils->LoadFile(filePath, nullptr, &pSource);
+		HRESULT hr = pUtils->LoadFile(filePath, nullptr, &pSource);
+		if (FAILED(hr) || pSource == nullptr)
+		{
+			std::wstring fileStr(filePath);
+			std::string fileA(fileStr.begin(), fileStr.end());
+			std::string errorMsg = std::format("Failed to load shader file: {}", fileA.c_str());
+			TC_LOG_ERROR(errorMsg.c_str());
+			return false;
+		}
 		source.Ptr = pSource->GetBufferPointer();
 		source.Size = pSource->GetBufferSize();
 		source.Encoding = DXC_CP_ACP; // Assume BOM says UTF8 or UTF16 or this is ANSI text.
+		return true;
 	}
 
-	bool compileShader(std::wstring filePath, LPCWSTR entry, LPCWSTR target, DxcBuffer source, Microsoft::WRL::ComPtr<IDxcResult>& pResults)
+	namespace
+	{
+		std::wstring makeShaderDefine(const wchar_t* name, uint value)
+		{
+			return std::format(L"{}={}u", name, value);
+		}
+
+		std::vector<std::wstring> sharedConstantDefines()
+		{
+			std::vector<std::wstring> defines =
+			{
+				makeShaderDefine(L"MAX_CLUSTERS", MAX_CLUSTERS),
+				makeShaderDefine(L"MAX_LODS", MAX_LODS),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_DRAW_ARGS_SLOT", cullslots::CLUSTER_SIZE_DRAW_ARGS_SLOT),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_SURVIVOR_SLOT", cullslots::CLUSTER_SIZE_SURVIVOR_SLOT),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_VISIBLE_RESERVED_SLOT", cullslots::CLUSTER_SIZE_VISIBLE_RESERVED_SLOT),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_DRAW_COUNT_SLOT", cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT", cullslots::CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT),
+				makeShaderDefine(L"CULL_CLUSTER_SIZE_SLOT_COUNT", cullslots::CLUSTER_SIZE_SLOT_COUNT),
+				makeShaderDefine(L"CULL_STAT_CLUSTER_CANDIDATE_SLOT", cullslots::STAT_CLUSTER_CANDIDATE_SLOT),
+				makeShaderDefine(L"CULL_STAT_FRUSTUM_CULLED_SLOT", cullslots::STAT_FRUSTUM_CULLED_SLOT),
+				makeShaderDefine(L"CULL_STAT_HZB_OCCLUDED_SLOT", cullslots::STAT_HZB_OCCLUDED_SLOT),
+				makeShaderDefine(L"CULL_STAT_SURVIVOR_SLOT", cullslots::STAT_SURVIVOR_SLOT),
+				makeShaderDefine(L"CULL_STAT_TRI_CANDIDATE_SLOT", cullslots::STAT_TRI_CANDIDATE_SLOT),
+				makeShaderDefine(L"CULL_STAT_TRI_SURVIVOR_SLOT", cullslots::STAT_TRI_SURVIVOR_SLOT),
+				makeShaderDefine(L"CULL_STAT_VISIBLE_DROPPED_SLOT", cullslots::STAT_VISIBLE_DROPPED_SLOT),
+				makeShaderDefine(L"CULL_STAT_PASS_SLOT_COUNT", cullslots::STAT_PASS_SLOT_COUNT),
+				makeShaderDefine(L"CULL_STAT_PASS1_SNAPSHOT_BASE_SLOT", cullslots::STAT_PASS1_SNAPSHOT_BASE_SLOT),
+				makeShaderDefine(L"CULL_DEBUG_STATS_SLOT_COUNT", cullslots::DEBUG_STATS_SLOT_COUNT),
+				makeShaderDefine(L"DAGSTAT_P1_NODES_TESTED", dagstats::P1_NODES_TESTED),
+				makeShaderDefine(L"DAGSTAT_P1_CLUSTERS_EMITTED", dagstats::P1_CLUSTERS_EMITTED),
+				makeShaderDefine(L"DAGSTAT_P1_BVH_INSTANCES", dagstats::P1_BVH_INSTANCES),
+				makeShaderDefine(L"DAGSTAT_P2_NODES_TESTED", dagstats::P2_NODES_TESTED),
+				makeShaderDefine(L"DAGSTAT_P2_CLUSTERS_EMITTED", dagstats::P2_CLUSTERS_EMITTED),
+				makeShaderDefine(L"DAGSTAT_P2_BVH_INSTANCES", dagstats::P2_BVH_INSTANCES),
+				makeShaderDefine(L"DAGSTAT_P1_NODES_HZB_DEFERRED", dagstats::P1_NODES_HZB_DEFERRED),
+				makeShaderDefine(L"DAGSTAT_P1_DEFER_LIST_FULL", dagstats::P1_DEFER_LIST_FULL),
+				makeShaderDefine(L"DAGSTAT_P2_NODES_HZB_CULLED", dagstats::P2_NODES_HZB_CULLED),
+				makeShaderDefine(L"DAGSTAT_P2_NODES_REVIVED", dagstats::P2_NODES_REVIVED),
+				makeShaderDefine(L"DAGSTAT_GUARD_REJECTED", dagstats::GUARD_REJECTED),
+				makeShaderDefine(L"DAGSTAT_P1_SEED_NODES", dagstats::P1_SEED_NODES),
+				makeShaderDefine(L"DAGSTAT_P2_SEED_NODES", dagstats::P2_SEED_NODES),
+				makeShaderDefine(L"DAGSTAT_P1_NODE_QUEUE_DROPPED", dagstats::P1_NODE_QUEUE_DROPPED),
+				makeShaderDefine(L"DAGSTAT_P2_NODE_QUEUE_DROPPED", dagstats::P2_NODE_QUEUE_DROPPED),
+				makeShaderDefine(L"DAGSTAT_P1_CLUSTER_QUEUE_DROPPED", dagstats::P1_CLUSTER_QUEUE_DROPPED),
+				makeShaderDefine(L"DAGSTAT_P2_CLUSTER_QUEUE_DROPPED", dagstats::P2_CLUSTER_QUEUE_DROPPED),
+				makeShaderDefine(L"DAGSTAT_P1_ITERATIONS", dagstats::P1_ITERATIONS),
+				makeShaderDefine(L"DAGSTAT_P2_ITERATIONS", dagstats::P2_ITERATIONS),
+				makeShaderDefine(L"DAGSTAT_P1_ITEMS", dagstats::P1_ITEMS),
+				makeShaderDefine(L"DAGSTAT_P2_ITEMS", dagstats::P2_ITEMS),
+				makeShaderDefine(L"DAGSTAT_P1_EMPTY_POLLS", dagstats::P1_EMPTY_POLLS),
+				makeShaderDefine(L"DAGSTAT_P2_EMPTY_POLLS", dagstats::P2_EMPTY_POLLS),
+				makeShaderDefine(L"DAGSTAT_P1_GROUPS_WITH_WORK", dagstats::P1_GROUPS_WITH_WORK),
+				makeShaderDefine(L"DAGSTAT_P2_GROUPS_WITH_WORK", dagstats::P2_GROUPS_WITH_WORK),
+				makeShaderDefine(L"DAGSTAT_P1_ITERATION_CAP_HIT", dagstats::P1_ITERATION_CAP_HIT),
+				makeShaderDefine(L"DAGSTAT_P2_ITERATION_CAP_HIT", dagstats::P2_ITERATION_CAP_HIT),
+				makeShaderDefine(L"TRAV_NOT_READY", traversal::NOT_READY),
+				makeShaderDefine(L"TRAV_INSTANCE_BITS", traversal::INSTANCE_BITS),
+				makeShaderDefine(L"TRAV_NODE_INDEX_BITS", traversal::NODE_INDEX_BITS),
+				makeShaderDefine(L"TRAV_NODE_INSTANCE_SHIFT", traversal::NODE_INSTANCE_SHIFT),
+				makeShaderDefine(L"TRAV_NODE_RETEST_BIT", traversal::NODE_RETEST_BIT),
+				makeShaderDefine(L"TRAV_CLUSTER_INDEX_BITS", traversal::CLUSTER_INDEX_BITS),
+				makeShaderDefine(L"TRAV_CLUSTER_INSTANCE_SHIFT", traversal::CLUSTER_INSTANCE_SHIFT),
+				makeShaderDefine(L"TRAV_NODE_QUEUE_CAPACITY", traversal::NODE_QUEUE_CAPACITY),
+				makeShaderDefine(L"TRAV_DEFERRED_CAPACITY", traversal::DEFERRED_CAPACITY),
+				makeShaderDefine(L"TRAV_CLUSTER_QUEUE_CAPACITY", traversal::CLUSTER_QUEUE_CAPACITY),
+				makeShaderDefine(L"TRAV_RASTER_MAX_GROUPS", traversal::RASTER_MAX_GROUPS),
+				makeShaderDefine(L"TRAV_MAX_SEED_DEPTH", traversal::MAX_SEED_DEPTH),
+				makeShaderDefine(L"TRAV_SEED_GROUPS", traversal::SEED_GROUPS),
+				makeShaderDefine(L"TRAV_MAX_GROUPS", traversal::MAX_GROUPS),
+				makeShaderDefine(L"TRAV_MAX_BATCH", traversal::MAX_BATCH),
+				makeShaderDefine(L"TRAV_DEBUG_ITERATION_CAP", traversal::DEBUG_ITERATION_CAP),
+				makeShaderDefine(L"TRAV_DEFAULT_SEED_DEPTH", traversal::DEFAULT_SEED_DEPTH),
+				makeShaderDefine(L"TRAV_DEFAULT_GROUPS", traversal::DEFAULT_GROUPS),
+				makeShaderDefine(L"TRAV_DEFAULT_NODE_BATCH", traversal::DEFAULT_NODE_BATCH),
+				makeShaderDefine(L"TRAV_DEFAULT_CLUSTER_BATCH", traversal::DEFAULT_CLUSTER_BATCH),
+				makeShaderDefine(L"TRAV_THREADS", traversal::THREADS),
+				makeShaderDefine(L"TRAV_FILL_THREADS", traversal::FILL_THREADS),
+				makeShaderDefine(L"TRAV_TRAVERSE_CONSTS_DWORDS", traversal::TRAVERSE_CONSTS_DWORDS),
+				makeShaderDefine(L"TRAV_QUEUE_FILL_CONSTS_DWORDS", traversal::QUEUE_FILL_CONSTS_DWORDS),
+				makeShaderDefine(L"TRAV_HDR_NODE_WRITE", traversal::HDR_NODE_WRITE),
+				makeShaderDefine(L"TRAV_HDR_NODE_READ", traversal::HDR_NODE_READ),
+				makeShaderDefine(L"TRAV_HDR_NODE_PENDING", traversal::HDR_NODE_PENDING),
+				makeShaderDefine(L"TRAV_HDR_DEFERRED_COUNT", traversal::HDR_DEFERRED_COUNT),
+				makeShaderDefine(L"TRAV_HDR_P1_CLUSTER_WRITE", traversal::HDR_P1_CLUSTER_WRITE),
+				makeShaderDefine(L"TRAV_HDR_P1_CLUSTER_READ", traversal::HDR_P1_CLUSTER_READ),
+				makeShaderDefine(L"TRAV_HDR_P2_CLUSTER_WRITE", traversal::HDR_P2_CLUSTER_WRITE),
+				makeShaderDefine(L"TRAV_HDR_P2_CLUSTER_READ", traversal::HDR_P2_CLUSTER_READ),
+				makeShaderDefine(L"TRAV_HEADER_BYTES", traversal::HEADER_BYTES),
+				makeShaderDefine(L"TRAV_HEADER_DWORDS", traversal::HEADER_DWORDS),
+				makeShaderDefine(L"TRAV_INSTANCE_TABLE_OFFSET", traversal::INSTANCE_TABLE_OFFSET),
+				makeShaderDefine(L"TRAV_GROUP_WORK_OFFSET", traversal::GROUP_WORK_OFFSET),
+				makeShaderDefine(L"TRAV_NODE_QUEUE_OFFSET", traversal::NODE_QUEUE_OFFSET),
+				makeShaderDefine(L"TRAV_P1_CLUSTER_QUEUE_OFFSET", traversal::P1_CLUSTER_QUEUE_OFFSET),
+				makeShaderDefine(L"TRAV_P2_CLUSTER_QUEUE_OFFSET", traversal::P2_CLUSTER_QUEUE_OFFSET),
+				makeShaderDefine(L"TRAV_DEFERRED_OFFSET", traversal::DEFERRED_OFFSET),
+				makeShaderDefine(L"TRAV_BYTES", traversal::BYTES),
+				makeShaderDefine(L"TRAV_FRAME_FILL_DWORDS", traversal::FRAME_FILL_DWORDS),
+				makeShaderDefine(L"TRAV_PASS2_FILL_DWORDS", traversal::PASS2_FILL_DWORDS),
+				makeShaderDefine(L"TRAV_FILL_GROUPS", traversal::FILL_GROUPS),
+				makeShaderDefine(L"MAX_OBJECTS", MAX_OBJECTS),
+				makeShaderDefine(L"MAX_MESHES_LOD", MAX_MESHES_LOD),
+				makeShaderDefine(L"MAX_DAG_BVH_NODES", MAX_DAG_BVH_NODES),
+			};
+#if ENGINE_DEBUG_CULLTEST
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FORCE_FLAT_DAG", culltestcapture::SHADER_FLAG_FORCE_FLAT_DAG));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_NO_DAG_FRUSTUM", culltestcapture::SHADER_FLAG_NO_DAG_FRUSTUM));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_CAPTURE", culltestcapture::SHADER_FLAG_CAPTURE));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FORCE_NODE_DEFER", culltestcapture::SHADER_FLAG_FORCE_NODE_DEFER));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FORCE_NODE_DEFER_ODD", culltestcapture::SHADER_FLAG_FORCE_NODE_DEFER_ODD));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_MAIN_COUNT_OFFSET", culltestcapture::MAIN_COUNT_OFFSET));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_POST_COUNT_OFFSET", culltestcapture::POST_COUNT_OFFSET));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_ENTRY_BYTES", culltestcapture::ENTRY_BYTES));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_MAIN_ENTRIES_OFFSET", culltestcapture::MAIN_ENTRIES_OFFSET));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_POST_ENTRIES_OFFSET", culltestcapture::POST_ENTRIES_OFFSET));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_SURVIVED", culltestcapture::FLAG_SURVIVED));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_HZB_OCCLUDED", culltestcapture::FLAG_HZB_OCCLUDED));
+			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_FRUSTUM_CULLED", culltestcapture::FLAG_FRUSTUM_CULLED));
+#endif // #if ENGINE_DEBUG_CULLTEST
+			return defines;
+		}
+	}
+
+	bool compileShader(const std::wstring& filePath, LPCWSTR entry, LPCWSTR target, DxcBuffer source, Microsoft::WRL::ComPtr<IDxcResult>& pResults)
 	{
 		std::wstring path = filePath + L".cso";
-		LPCWSTR pszArgs[] =
+		std::vector<std::wstring> defineStorage =
+		{
+			std::format(L"MAX_MESHES={}", MAX_MESHES),
+			std::format(L"DAG_BVH_HEADER_BYTES={}", DAG_BVH_HEADER_BYTES),
+			std::format(L"DAG_BVH_QUEUE_CAPACITY={}", DAG_BVH_QUEUE_CAPACITY),
+			std::format(L"DAG_SPHERE_RELATIVE_TOLERANCE={}f", DAG_SPHERE_RELATIVE_TOLERANCE),
+			std::format(L"DAG_SPHERE_ABSOLUTE_TOLERANCE={}f", DAG_SPHERE_ABSOLUTE_TOLERANCE),
+			std::format(L"DAG_NODE_HZB_MARGIN={}f", DAG_NODE_HZB_MARGIN),
+			std::format(L"CULL_STATS={}", ENGINE_DEBUG_BUFFER ? 1 : 0),
+			std::format(L"CULL_TEST={}", ENGINE_DEBUG_CULLTEST ? 1 : 0),
+		};
+		for (const std::wstring& sharedDefine : sharedConstantDefines())
+		{
+			defineStorage.push_back(sharedDefine);
+		}
+		std::vector<LPCWSTR> pszArgs =
 		{
 			path.c_str(),
 			L"-E", entry,
 			L"-T", target,
 			L"-Zs",                      // Enable debug information (slim format)
 		};
+		for (const std::wstring& define : defineStorage)
+		{
+			pszArgs.push_back(L"-D");
+			pszArgs.push_back(define.c_str());
+		}
 
 		HRESULT compileStatus = pCompiler->Compile(
 			&source,                // Source buffer.
-			pszArgs,                // Array of pointers to arguments.
-			_countof(pszArgs),      // Number of arguments.
+			pszArgs.data(),         // Array of pointers to arguments.
+			static_cast<UINT32>(pszArgs.size()), // Number of arguments.
 			pIncludeHandler.Get(),  // User-provided interface to handle #include directives (optional).
 			IID_PPV_ARGS(&pResults) // Compiler output status, buffer, and errors.
 		);
 
-		std::string fileStr = std::string(filePath.begin(), filePath.end());
+		std::string fileStr;
+		fileStr.reserve(filePath.size());
+		for (wchar_t c : filePath)
+		{
+			fileStr += static_cast<char>(c);
+		}
 		if (compileStatus != S_OK)
 		{
 			std::string warning = std::format("Failed to compile shader : {} : {}", fileStr.c_str(), compileStatus);
 			TC_LOG_ERROR(warning.c_str());
+		}
+
+		if (pResults == nullptr)
+		{
+			return false;
 		}
 
 		Microsoft::WRL::ComPtr<IDxcBlobUtf8> pErrors = nullptr;
@@ -66,11 +232,11 @@ namespace shaders
 			TC_LOG_WARNING(warning.c_str());
 		}
 
-		HRESULT hrStatus;
-		pResults->GetStatus(&hrStatus);
-		if (FAILED(hrStatus))
+		HRESULT hrStatus = E_FAIL;
+		const HRESULT statusResult = pResults->GetStatus(&hrStatus);
+		if (compileStatus != S_OK || FAILED(statusResult) || FAILED(hrStatus))
 		{
-			std::string errorMsg = std::format("Failed to compile Shader! : %s", fileStr.c_str());
+			std::string errorMsg = std::format("Failed to compile Shader! : {}", fileStr.c_str());
 			TC_LOG_ERROR(errorMsg.c_str());
 			return false;
 		}
@@ -84,27 +250,59 @@ namespace shaders
 
 		readJsonBuffer(shaderJsons, JSON_FILE_NAME::SHADER_FILE);
 
-		DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&pUtils));
-		DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&pCompiler));
-		pUtils->CreateDefaultIncludeHandler(&pIncludeHandler);
+		const HRESULT utilsResult = DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&pUtils));
+		TC_CONDITIONB(SUCCEEDED(utilsResult), "Failed to create DXC utils");
+		const HRESULT compilerResult = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&pCompiler));
+		TC_CONDITIONB(SUCCEEDED(compilerResult), "Failed to create DXC compiler");
+		const HRESULT includeHandlerResult = pUtils->CreateDefaultIncludeHandler(&pIncludeHandler);
+		TC_CONDITIONB(SUCCEEDED(includeHandlerResult), "Failed to create default include handler");
 
 		shaders.resize(shaderJsons.size());
-		
+
 		for (auto shaderData : shaderJsons)
 		{
+			if (shaderData.shaderIndex >= shaders.size())
+			{
+				TC_LOG_ERROR(std::format("shader.json: shaderIndex {} for {} ({}) is out of range (table size {})", shaderData.shaderIndex, shaderData.shaderFile, shaderData.entryPoint, shaders.size()).c_str());
+				continue;
+			}
+			if (shaders[shaderData.shaderIndex] != nullptr)
+			{
+				TC_LOG_ERROR(std::format("shader.json: shaderIndex {} for {} ({}) is already loaded; duplicate entry skipped", shaderData.shaderIndex, shaderData.shaderFile, shaderData.entryPoint).c_str());
+				continue;
+			}
+
 			std::wstring filePath = std::wstring(shaderData.shaderFile.begin(), shaderData.shaderFile.end());
 			std::wstring entryPoint = std::wstring(shaderData.entryPoint.begin(), shaderData.entryPoint.end());
 			std::wstring target = std::wstring(shaderData.target.begin(), shaderData.target.end());
 
-			DxcBuffer Source;
-			loadShaderSource(Source, filePath.c_str());
+			DxcBuffer Source{};
+			if (!loadShaderSource(Source, filePath.c_str()))
+			{
+				continue;
+			}
 			Microsoft::WRL::ComPtr<IDxcResult> pResults;
-			compileShader(filePath, entryPoint.c_str(), target.c_str(), Source, pResults);
+			if (!compileShader(filePath, entryPoint.c_str(), target.c_str(), Source, pResults))
+			{
+				std::string fileA(filePath.begin(), filePath.end());
+				std::string entryA(entryPoint.begin(), entryPoint.end());
+				std::string errorMsg = std::format("Failed to compile shader: {} ({})", fileA.c_str(), entryA.c_str());
+				TC_LOG_ERROR(errorMsg.c_str());
+				continue;
+			}
 
 			shader* newShader = new shader();
 
 			newShader->setshaderSource(pResults, (shaders::SHADER_TYPE)shaderData.shaderType, shaderData.entryPoint);
-			newShader->decipherHLSL();
+			if (!newShader->decipherHLSL())
+			{
+				const std::string fileA(filePath.begin(), filePath.end());
+				const std::string entryA(entryPoint.begin(), entryPoint.end());
+				const std::string errorMsg = std::format("Failed to decipher shader: {} ({})", fileA.c_str(), entryA.c_str());
+				TC_LOG_ERROR(errorMsg.c_str());
+				delete newShader;
+				continue;
+			}
 
 			shaders[shaderData.shaderIndex] = newShader;
 		}
@@ -116,6 +314,10 @@ namespace shaders
 	{
 		for (uint i = 0; i < shaders.size(); ++i)
 		{
+			if (shaders[i] == nullptr)
+			{
+				continue;
+			}
 			shaders[i]->close();
 			delete shaders[i];
 		}
@@ -125,6 +327,10 @@ namespace shaders
 
 	shader* getShader(const uint index)
 	{
+		if (index >= shaders.size())
+		{
+			return nullptr;
+		}
 		return shaders[index];
 	}
 
@@ -181,7 +387,7 @@ namespace shaders
 				}
 				else
 				{
-					for (const auto& e : std::filesystem::recursive_directory_iterator(entry.path())) (*count)--;
+					for ([[maybe_unused]] const auto& e : std::filesystem::recursive_directory_iterator(entry.path())) (*count)--;
 				}
 			}
 		}
@@ -190,7 +396,7 @@ namespace shaders
 	void guiShaderSourceSetting()
 	{
 		uint32_t count = 0;
-		for (const auto& entry : std::filesystem::recursive_directory_iterator(config::shaderBasePath)) count++;
+		for ([[maybe_unused]] const auto& entry : std::filesystem::recursive_directory_iterator(config::shaderBasePath)) count++;
 
 		static uint selection_mask = 0;
 		static uint prev_selection_mask = 0;
@@ -246,13 +452,17 @@ namespace shaders
 		for (shaderIndex = 0; shaderIndex < shaderNum; ++shaderIndex)
 		{
 			shader* sh = shaders[shaderIndex];
+			if (sh == nullptr)
+			{
+				continue;
+			}
 
 			if (ImGui::TreeNode(sh->getName().c_str()))
 			{
 				if (!sh->bufData.constantContainer.empty())
 				{
 					ImGui::BulletText("Constant");
-					for (auto constant : sh->bufData.constantContainer)
+					for (const auto& constant : sh->bufData.constantContainer)
 					{
 						ImGui::Text(("Name : " + constant.name).c_str());
 						ImGui::Text("size : %d, loc : %d", constant.data, constant.loc);
@@ -262,7 +472,7 @@ namespace shaders
 				if (!sh->bufData.inputContainer.empty())
 				{
 					ImGui::BulletText("Input");
-					for (auto input : sh->bufData.inputContainer)
+					for (const auto& input : sh->bufData.inputContainer)
 					{
 						ImGui::Text(("Name : " + input.name).c_str());
 						ImGui::Text("size : float%d, loc : %d", input.data, input.loc);
@@ -272,7 +482,7 @@ namespace shaders
 				if (!sh->bufData.outputContainer.empty())
 				{
 					ImGui::BulletText("Output");
-					for (auto output : sh->bufData.outputContainer)
+					for (const auto& output : sh->bufData.outputContainer)
 					{
 						ImGui::Text(("Name : " + output.name).c_str());
 						ImGui::Text("size : float%d, loc : %d", output.data, output.loc);
@@ -282,7 +492,7 @@ namespace shaders
 				if (!sh->bufData.samplerContainer.empty())
 				{
 					ImGui::BulletText("Sampler");
-					for (auto sampler : sh->bufData.samplerContainer)
+					for (const auto& sampler : sh->bufData.samplerContainer)
 					{
 						ImGui::Text(("Name : " + sampler.name).c_str());
 						ImGui::Text("loc : %d", sampler.loc);
@@ -292,7 +502,7 @@ namespace shaders
 				if (!sh->bufData.textureContainer.empty())
 				{
 					ImGui::BulletText("Texture");
-					for (auto texture : sh->bufData.textureContainer)
+					for (const auto& texture : sh->bufData.textureContainer)
 					{
 						ImGui::Text(("Name : " + texture.name).c_str());
 						ImGui::Text("loc : %d", texture.loc);
@@ -336,44 +546,48 @@ namespace shaders
 	}
 }
 
-void shader::load(std::wstring filename)
-{
-	Microsoft::WRL::ComPtr<IDxcUtils> pUtils;
-	DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&pUtils));
-
-	Microsoft::WRL::ComPtr<IDxcIncludeHandler> pIncludeHandler;
-	pUtils->CreateDefaultIncludeHandler(&pIncludeHandler);
-
-	pIncludeHandler->LoadSource(filename.c_str(), &shaderSource);
-}
-
 void shader::close()
 {
 	inputs.clear();
 
-	shaderSource->Release();
+	shaderSource.Reset();
 }
 
-void shader::setshaderSource(Microsoft::WRL::ComPtr<IDxcResult> result, shaders::SHADER_TYPE shaderType, std::string shaderName)
+void shader::setshaderSource(const Microsoft::WRL::ComPtr<IDxcResult>& result, shaders::SHADER_TYPE shaderType, std::string shaderName)
 {
 	Microsoft::WRL::ComPtr<IDxcBlobUtf16> pShaderName = nullptr;
 	result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&shaderSource), &pShaderName);
 
 	type = shaderType;
-	name = shaderName;
+	name = std::move(shaderName);
 }
 
-void shader::decipherHLSL()
+bool shader::decipherHLSL()
 {
-	//get desaseembly from program
-	DxcBuffer source;
+	if (shaderSource == nullptr)
+	{
+		TC_LOG_ERROR("decipherHLSL: shader has no compiled object");
+		return false;
+	}
+
+	DxcBuffer source{};
 	source.Ptr = shaderSource->GetBufferPointer();
 	source.Size = shaderSource->GetBufferSize();
 
 	Microsoft::WRL::ComPtr<IDxcResult> pResults;
-	shaders::pCompiler->Disassemble(&source, IID_PPV_ARGS(&pResults));
+	const HRESULT disassembleResult = shaders::pCompiler->Disassemble(&source, IID_PPV_ARGS(&pResults));
+	if (FAILED(disassembleResult) || pResults == nullptr)
+	{
+		TC_LOG_ERROR("decipherHLSL: disassembly failed");
+		return false;
+	}
 	Microsoft::WRL::ComPtr<IDxcBlobUtf8> pText = nullptr;
 	pResults->GetOutput(DXC_OUT_DISASSEMBLY, IID_PPV_ARGS(&pText), nullptr);
+	if (pText == nullptr)
+	{
+		TC_LOG_ERROR("decipherHLSL: disassembly text is missing");
+		return false;
+	}
 	std::string sourceString;
 	sourceString.assign(reinterpret_cast<const char*>(pText->GetBufferPointer()), pText->GetBufferSize());
 
@@ -649,10 +863,6 @@ void shader::decipherHLSL()
 					{
 						cBufferLoc = str.substr(2);
 					}
-					else if(str.find("S") != std::string::npos)
-					{
-						cBufferLoc = str.substr(1);
-					}
 					else
 					{
 						cBufferLoc = str.substr(1);
@@ -821,8 +1031,15 @@ void shader::decipherHLSL()
 
 			while (bufData.constantContainer.size() != cbufferNum)
 			{
-				find = sourceString.find("\n%cb_", find) + 1;
-				
+				find = sourceString.find("\n%cb_", find);
+				if (find == std::string::npos)
+				{
+					std::string errorMsg = std::format("Failed to find cbuffer layout in shader disassembly for cbuffer at location {}", bufData.constantContainer[cbufferNum].loc);
+					TC_LOG_ERROR(errorMsg.c_str());
+					break;
+				}
+				find += 1;
+
 				auto find2 = sourceString.find("\n", find) + 1;
 				std::string line = sourceString.substr(find, find2 - find);
 				find = find2 - 1;
@@ -833,7 +1050,14 @@ void shader::decipherHLSL()
 
 				bufData.constantContainer[cbufferNum].name = Name;
 
-				find2 = line.find("type { ") + 7;
+				find2 = line.find("type { ");
+				if (find2 == std::string::npos)
+				{
+					std::string errorMsg = std::format("Failed to find cbuffer type layout in shader disassembly for cbuffer at location {}", bufData.constantContainer[cbufferNum].loc);
+					TC_LOG_ERROR(errorMsg.c_str());
+					break;
+				}
+				find2 += 7;
 
 				uint size = 0;
 
@@ -1001,6 +1225,8 @@ void shader::decipherHLSL()
 			}
 		}
 	}
+
+	return true;
 }
 
 D3D12_SHADER_BYTECODE shader::getByteCode() const

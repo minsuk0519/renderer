@@ -103,13 +103,13 @@
 		"shaderIndex":16
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
-		"entryPoint":"uploadLocalObj_cs",
+		"entryPoint":"fillCullQueues_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
 		"shaderIndex":17
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
-		"entryPoint":"cullCluster_cs",
+		"entryPoint":"traverse_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
 		"shaderIndex":18
@@ -133,7 +133,7 @@
 		"shaderIndex":21
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
-		"entryPoint":"cullCluster_post_cs",
+		"entryPoint":"traversePost_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
 		"shaderIndex":22
@@ -145,7 +145,7 @@
 		"shaderIndex":23
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
-		"entryPoint":"uploadPostObj_cs",
+		"entryPoint":"traverseSeedPost_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
 		"shaderIndex":24
@@ -197,5 +197,41 @@
 		"target":"ps_6_5",
 		"shaderType":1,
 		"shaderIndex":32
+	},{
+		"shaderFile":"data/shader/source/texpreview.hlsl",
+		"entryPoint":"texPreviewFloat_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":33
+	},{
+		"shaderFile":"data/shader/source/texpreview.hlsl",
+		"entryPoint":"texPreviewUint_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":34
+	},{
+		"shaderFile":"data/shader/source/culling.hlsl",
+		"entryPoint":"instCull_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":35
+	},{
+		"shaderFile":"data/shader/source/culling.hlsl",
+		"entryPoint":"writeRasterArgs_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":36
+	},{
+		"shaderFile":"data/shader/source/culling.hlsl",
+		"entryPoint":"groupCull_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":37
+	},{
+		"shaderFile":"data/shader/source/culling.hlsl",
+		"entryPoint":"traverseSeed_cs",
+		"target":"cs_6_5",
+		"shaderType":2,
+		"shaderIndex":38
 	}
 ]

@@ -1,10 +1,12 @@
 #pragma once
 #include <array>
+#include <climits>
 #include <vector>
 #include <system/defines.hpp>
 #include <render/descriptorheap.hpp>
 #include <render/buffer.hpp>
 #include <render/render_UB.hpp>
+#include <render/render_debug.hpp>
 
 #include <dxgi1_6.h>
 #include <d3d12.h>
@@ -22,9 +24,9 @@ constexpr uint FRAME_COUNT = 2;
 
 struct meshInfo
 {
-	uint lodOffset;
-	uint numLod;
-	uint vertexOffset;
+	uint lodOffset = 0;
+	uint numLod = 0;
+	uint vertexOffset = 0;
 	uint flags = 0;
 };
 
@@ -32,14 +34,14 @@ class renderBuf
 {
 public:
 //put GPU buffer
-	buffer* UVB;
-	buffer* UIB;
+	buffer* UVB = nullptr;
+	buffer* UIB = nullptr;
 };
 
 class renderer
 {
 public:
-	bool init(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter);
+	bool init(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Microsoft::WRL::ComPtr<IDXGIAdapter1>& adapter);
 	void setUp();
 	void draw(float dt);
 	void drawWorld(float dt);
@@ -48,16 +50,27 @@ public:
 	void preDraw(float dt);
 
 	Microsoft::WRL::ComPtr<ID3D12Device2> device;
+
+#if ENGINE_DEBUG_READBACK
+	renderDebug debugSubsystem;
+#endif // ENGINE_DEBUG_READBACK
 private:
-	bool createDevice(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter);
+	bool createDevice(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, const Microsoft::WRL::ComPtr<IDXGIAdapter1>& adapter);
 	bool checkFeatureSupport(DXGI_FEATURE feature);
 	bool createSwapChain();
 	bool createFrameResources();
 	void generateHZB();
+#if ENGINE_DEBUG_CULLTEST
+	void ensureCullTestReadback();
+	void readbackCullTest();
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 private:
 	//created from engine
 	Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+#if ENGINE_DEBUG_RESOURCEVIEW
+	Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+#endif // ENGINE_DEBUG_RESOURCEVIEW
 
 	Microsoft::WRL::ComPtr<IDXGISwapChain4> swapChain;
 
@@ -65,7 +78,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdprepassSignature;
 
 private:
-	framebuffer* swapchainFB[FRAME_COUNT];
+	framebuffer* swapchainFB[FRAME_COUNT]{};
 	framebuffer* gbufferFB = nullptr;
 	framebuffer* visBufferFB = nullptr;
 #if ENGINE_DEBUG_CLEARGBUFFER
@@ -78,21 +91,20 @@ private:
 #if ENGINE_DEBUG_MESH
 	framebuffer* debugFB = nullptr;
 	bool debugFBRequest = false;
-	uint debugFBMeshID;
-	UINT64 debugProjection;
+	uint debugFBMeshID = 0;
+	buffer* debugProjection = nullptr;
 #endif // #if ENGINE_DEBUG_MESH
 
-	buffer* ssaoTex[3];
+	buffer* ssaoTex[3]{};
 
 	buffer* commandBuffer = nullptr;
 	buffer* objectConstBuffer = nullptr;
-	buffer* localClusterOffsetBuffer = nullptr;
 	buffer* localClusterSizeBuffer = nullptr;
-	buffer* occludedClusterBuffer = nullptr;
 	buffer* clusterIndirectionBuffer = nullptr;
 	buffer* debugStatsBuffer = nullptr;
-	buffer* debugStatsReadback = nullptr;
+	buffer* traversalBuffer = nullptr;
 	uint clusterStatsFrameCounter = 0;
+	bool traverseDropsActive = false;
 	buffer* materialPixelCountsBuffer = nullptr;
 	buffer* materialMemoryOffsetBuffer = nullptr;
 	buffer* materialPixelArgsBuffer = nullptr;
@@ -107,10 +119,8 @@ private:
 
 	buffer* hzbDepth = nullptr;
 	uint hzbMipCount = 0;
-	std::vector<descriptor> hzbMipUAV;
-	std::vector<descriptor> hzbMipSRV;
+	std::vector<buffer*> hzbMipBuffer;
 	std::vector<D3D12_RESOURCE_STATES> hzbMipState;
-	descriptor hzbFullSRV;
 	bool hzbReady = false;
 
 #if	ENGINE_DEBUG_BUFFER
@@ -118,9 +128,21 @@ private:
 #endif //#if ENGINE_DEBUG_BUFFER
 	buffer* viewInfoBuffer = nullptr;
 	buffer* materialBuffer = nullptr;
+	buffer* instanceListBuffer = nullptr;
+	buffer* sghFrameBuffer = nullptr;
+	buffer* sghStaticBuffer = nullptr;
+	buffer* sghStateBuffer = nullptr;
+	uint sghUploadedVersion = UINT_MAX;
 	buffer* clusterBoundBuffer = nullptr;
+#if ENGINE_DEBUG_CULLTEST
+	buffer* cullTestReadback = nullptr;
+	bool cullTestReadbackAttempted = false;
+	uint cullTestNodeQueueCapacity = 0;
+	uint cullTestClusterQueueCapacity = 0;
+	uint cullTestDeferredCapacity = 0;
+	uint cullTestVisibleCapacity = 0;
+#endif // #if ENGINE_DEBUG_CULLTEST
 	
-	buffer* cmdConstBuffer = nullptr;
 
 	bool debugCamMode = false;
 
@@ -128,13 +150,13 @@ private:
 	uint curLodOffset = 0;
 	uint curClusterOffset = 0;
 
-	buffer* AABBwireframeBuffer[3];
+	buffer* AABBwireframeBuffer[3]{};
 	buffer* triangleBuffer = nullptr;
 	buffer* sceneTriangleBuffer = nullptr;
 
 	buffer* uploadBuffer = nullptr;
 
-public:
+private:
 	struct cullPassStats
 	{
 		uint clusterCandidates = 0;
@@ -143,6 +165,33 @@ public:
 		uint clusterSurvivors = 0;
 		uint triCandidates = 0;
 		uint triSurvivors = 0;
+		uint visibleDropped = 0;
+	};
+
+	struct dagPassStats
+	{
+		uint bvhInstances = 0;
+		uint seedNodes = 0;
+		uint nodesTested = 0;
+		uint clustersEmitted = 0;
+		uint iterations = 0;
+		uint items = 0;
+		uint emptyPolls = 0;
+		uint groupsWithWork = 0;
+		uint iterationCapHit = 0;
+		uint nodeQueueDropped = 0;
+		uint clusterQueueDropped = 0;
+	};
+
+	struct dagStats
+	{
+		dagPassStats pass1{};
+		dagPassStats pass2{};
+		uint nodesHzbDeferred = 0;
+		uint deferListFull = 0;
+		uint nodesHzbCulled = 0;
+		uint nodesRevived = 0;
+		uint guardRejected = 0;
 	};
 
 	struct cullStats
@@ -152,39 +201,52 @@ public:
 		uint instancesTotal = 0;
 		uint instancesPass1 = 0;
 		uint instancesPass2 = 0;
+		uint groupsVisible = 0;
+		uint groupsTotal = 0;
+		uint leavesVisible = 0;
+		uint sghMembersPass1 = 0;
+		uint sghPass2Candidates = 0;
+		uint sghGroupsDeferred = 0;
 		bool hzbActive = false;
+		dagStats dag{};
 	};
 
 	static constexpr uint CULLSTATS_HISTORY = 120;
 
-private:
 	cullStats cullStatsData;
 	std::array<float, CULLSTATS_HISTORY> clusterSurvivorHistory{};
 	std::array<float, CULLSTATS_HISTORY> triSurvivorHistory{};
 	uint cullStatsHistoryHead = 0;
 
 public:
-	framebuffer* getFrameBuffer() const;
-
 #if ENGINE_DEBUG_MESH
 	framebuffer* getDebugFrameBuffer() const;
-	void debugFrameBufferRequest(uint debugMeshID, UINT64 projPtr);
+	void debugFrameBufferRequest(uint debugMeshID, buffer* projBuffer);
 #endif // #if ENGINE_DEBUG_MESH
 
 	void guiSetting();
-	void guiCullingToggles();
+	void guiGBufferSetting();
+	void guiCullingSetting();
+	void guiHZBSetting();
+	void transitionHZBForGui(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList);
 
+#if ENGINE_DEBUG_RESOURCEVIEW
+	bool getVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP group, UINT64& budget, UINT64& currentUsage) const;
+#endif // ENGINE_DEBUG_RESOURCEVIEW
+
+private:
+	framebuffer* getFrameBuffer() const;
+	void guiCullingToggles();
 	const cullStats& getCullStats() const;
 	const float* getClusterSurvivorHistory() const;
 	const float* getTriSurvivorHistory() const;
 	uint getCullStatsHistoryOffset() const;
-
 	uint getHZBMipCount() const;
 	D3D12_GPU_DESCRIPTOR_HANDLE getHZBMipHandle(uint mip) const;
 	void getHZBMipSize(uint mip, uint& w, uint& h) const;
-	void transitionHZBForGui(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList);
 
-	render::UBManager* ubManager;
+public:
+	render::UBManager* ubManager = nullptr;
 	void uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, meshData* meshdata, uint meshID, uint flags);
 
 	void setVertexBuffer(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint slot, buffer* buf);

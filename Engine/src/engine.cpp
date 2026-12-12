@@ -7,6 +7,9 @@
 #include "render\renderer.hpp"
 #include "system\jsonhelper.hpp"
 #include "world\world.hpp"
+#include "system\eventMarker.hpp"
+#include "system\eventProf.hpp"
+#include "render\cull_debug.hpp"
 
 #include <filesystem>
 #include <shlobj.h>
@@ -115,7 +118,20 @@ bool engine::init(HINSTANCE hInstance, int nCmdShow, LPSTR cmdArgs)
         }
     }
 
-    readJsonBuffer(configFile, JSON_FILE_NAME::CONFIG_FILE);
+    if (!readJsonFile(configFile, JSON_FILE_PATHS[JSON_FILE_NAME::CONFIG_FILE]))
+    {
+        TC_LOG_ERROR("engine::init: data/config.json could not be read; refusing to start");
+        return false;
+    }
+    if (configFile.width == 0 || configFile.height == 0)
+    {
+        TC_LOG_ERROR("engine::init: config width/height must be nonzero");
+        return false;
+    }
+
+#if ENGINE_DEBUG_CPUPROF
+	TC_INIT(prof::initCPUProf());
+#endif // ENGINE_DEBUG_CPUPROF
 
     TC_INIT(e_globWindow.init(hInstance, nCmdShow, configFile.width, configFile.height));
 
@@ -140,13 +156,21 @@ void engine::run()
     MSG msg = {};
     while (msg.message != WM_QUIT)
     {
-        e_globWindow.run();
-
-        while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
         {
-            if (msg.message == WM_QUIT) break;
-            TranslateMessage(&msg);
-            DispatchMessage(&msg);
+            CPU_EVENT("Window Msg");
+            e_globWindow.run();
+
+            while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE))
+            {
+                if (msg.message == WM_QUIT) break;
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+        }
+
+        if (msg.message == WM_QUIT)
+        {
+            break;
         }
 
         //when user press the escape key break the loop
@@ -168,16 +192,45 @@ void engine::run()
 
         float dt = static_cast<float>(deltaTime.count() * 1e-5);
 
-        e_globWorld.update(dt);
+#if ENGINE_DEBUG_CULLTEST
+        culldebug::beginFrame();
+#endif // #if ENGINE_DEBUG_CULLTEST
 
-        e_globRenderer.preDraw(dt);
+        {
+            CPU_EVENT("World Update");
+            e_globWorld.update(dt);
+        }
 
-        e_globRenderer.draw(dt);
+        {
+            CPU_EVENT("PreDraw");
+            e_globRenderer.preDraw(dt);
+        }
+
+        {
+            CPU_EVENT("Draw");
+            e_globRenderer.draw(dt);
+        }
+
+#if ENGINE_DEBUG_CULLTEST
+        culldebug::endFrame();
+#endif // #if ENGINE_DEBUG_CULLTEST
+
+#if ENGINE_DEBUG_CPUPROF
+        prof::endCPUProfFrame();
+#endif // ENGINE_DEBUG_CPUPROF
     }
 }
 
 void engine::close()
 {
+    e_globWorld.close();
+    e_globRenderer.close();
+    e_globWindow.close();
+
+#if ENGINE_DEBUG_CPUPROF
+    prof::closeCPUProf();
+#endif // ENGINE_DEBUG_CPUPROF
+
     writeJsonBuffer(configFile, JSON_FILE_NAME::CONFIG_FILE);
 
     TC_LOG("shutting down engine!");

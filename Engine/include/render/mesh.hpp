@@ -4,6 +4,7 @@
 
 #include <wrl.h>
 #include <d3d12.h>
+#include <array>
 #include <vector>
 
 class mesh;
@@ -43,15 +44,25 @@ namespace msh
 		AXIS_MAX,
 	};
 
+	constexpr std::array<float, AXIS_MAX> CUBE_HALF_EXTENT = { 1.0f, 1.0f, 1.0f };
+	constexpr std::array<float, AXIS_MAX> TERRAIN_HALF_EXTENT = { 256.0f, 128.0f, 256.0f };
+	constexpr const char* DATA_ROOT = "data/";
+	constexpr const char* MODEL_OBJ_PATH[MESH_END] = { nullptr, "asset/model/sphere.obj", "asset/model/bunny.obj", nullptr };
+
 	void guiMeshSetting(bool& meshWindow, uint& meshID);
+
+#if ENGINE_DEBUG_MESH
+	void guiMeshViewSetting(bool openMeshClick, uint meshID);
+	void closeMeshView();
+#endif // #if ENGINE_DEBUG_MESH
 }
 
 struct lodInfos
 {
 	//how many clusters in lod
-	uint clusterNum;
+	uint clusterNum = 0;
 	//number of indices in lods
-	uint totalIndicesCount;
+	uint totalIndicesCount = 0;
 	std::vector<uint> indexSize;
 };
 
@@ -85,9 +96,11 @@ struct meshData
 	uint lodNum = 1;
 	std::vector<lodInfos> lodData;
 
-	bound boundData;
+	bound boundData{};
 
 	std::vector<clusterbounddata> clusterBounds;
+
+	buf::meshDag dag;
 };
 
 class mesh
@@ -107,5 +120,5 @@ public:
 
 	meshData* getData() const;
 
-	void draw(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList);
+	void draw(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList);
 };

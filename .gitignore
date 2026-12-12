@@ -34,10 +34,15 @@
 .vs/
 Debug/
 Release/
+Debug-Validator/
+Release-Validator/
 packages/
 external/*
 !external/include/glaze/
-tools/meshReconstructor/meshReconstructor.pdb
 
 .claude/
 *.md
+/external
+*.bat
+*.flag
+/Tests/external

@@ -73,6 +73,17 @@ struct clusterBound
 #define CLUSTERBOUND_STRUCT_ELEMENT_SIZE    10
 #define CLUSTERBOUND_STRUCT_SIZE    BUFFER_ELEMENT_SIZE * CLUSTERBOUND_STRUCT_ELEMENT_SIZE
 
+struct clusterLodSelect
+{
+    float3 selfCenter;
+    float selfRadius;
+    float3 parentCenter;
+    float parentRadius;
+    float selfError;
+    float parentError;
+};
+#define CLUSTERLODSELECT_STRUCT_ELEMENT_SIZE    10
+
 //viewinfo
 struct viewInfo
 {

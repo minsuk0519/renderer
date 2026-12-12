@@ -3,8 +3,10 @@
 #include <render/pipelinestate.hpp>
 #include <render/camera.hpp>
 #include <render/descriptorheap.hpp>
-#include <render/commandqueue.hpp>
 #include <system/gui.hpp>
+#include <system/config.hpp>
+
+#include <algorithm>
 
 namespace obj
 {
@@ -16,46 +18,34 @@ transform* object::getTransform() const
 	return trans;
 }
 
-bool object::init(const msh::MESH_INDEX meshIdx, const uint psoIndex)
+bool object::allocate()
+{
+	trans = new transform();
+	cbv = e_globBufAllocator.alloc(nullptr, consts::CONST_OBJ_SIZE, 1, buf::GBF_CBV);
+	id = obj::remainID++;
+	return true;
+}
+
+bool object::reset(const msh::MESH_INDEX meshIdx, const uint psoIndex)
 {
 	pso = psoIndex;
-	trans = new transform();
-
 	meshEnumIndex = meshIdx;
 	meshPtr = msh::getMesh(meshIdx);
 
-	cbv = e_globBufAllocator.alloc(nullptr, consts::CONST_OBJ_SIZE, 1, buf::GBF_CBV);
+	metal = 0.5f;
+	roughness = 0.5f;
+	albedo = DirectX::XMFLOAT4{ 1, 1, 1, 1 };
+	lod = 0;
+	useDag = true;
+	name.clear();
 
-	id = obj::remainID++;
-
-	visibility = false;
+	trans->setPosition({ 0, 0, 0 });
+	trans->setScale({ 1, 1, 1 });
+	trans->setRotation({ 0, 0, 0 });
 
 	return true;
 }
 
-
-void object::draw(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList, commandqueue* cmdQueue, bool debugDraw)
-{
-	cmdQueue->sendData(CBV_OBJECT, cbv->getDesc(buf::GBF_CBV)->getHandle());
-
-	//if (debugDraw)
-	//{
-	//	float a[6] = { 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f };
-	//	cmdList->SetGraphicsRoot32BitConstants(2, 6, a, 0);
-	//}
-
-	//meshPtr->setBuffer(cmdList, debugDraw);
-	//meshPtr->draw(cmdList);
-
-	//if (debugDraw)
-	//{
-	//	cmdList->SetGraphicsRoot32BitConstants(2, 6, meshPtr->getData()->AABB, 0);
-
-	//	mesh* AABBMesh = msh::getMesh(msh::MESH_CUBE);
-	//	AABBMesh->setBuffer(cmdList, true);
-	//	AABBMesh->draw(cmdList);
-	//}
-}
 
 void object::update([[maybe_unused]] float dt)
 {
@@ -73,30 +63,26 @@ void object::update([[maybe_unused]] float dt)
 
 void object::submit(void* cbvLoc, uint localID)
 {
-	uint data;
+	uint data = 0;
 
-	data = (localID << 16) | (getMeshIdx() << 3) | lod;
+	uint lodBits = 0;
+	if (meshPtr != nullptr && meshPtr->getData() != nullptr)
+	{
+		const meshData* lodSource = meshPtr->getData();
+		const uint lodNum = lodSource->lodNum;
+		if (useDag && !lodSource->dag.groups.empty())
+		{
+			lodBits = lodNum;
+		}
+		else if (lodNum > 0)
+		{
+			lodBits = (std::min)((std::min)(lod, lodNum - 1), MAX_LODS - 1);
+		}
+	}
+
+	data = (localID << 16) | (getMeshIdx() << 3) | lodBits;
 
 	memcpy(cbvLoc, &data, 4);
-}
-
-void object::sendMat(unsigned char* cbvdata)
-{
-	float* matPointer = trans->getMatPointer();
-
-	float a[] = {
-		albedo.x, albedo.y, albedo.z,
-		metal,
-		roughness,
-	};
-
-	unsigned char* dataLoc;
-		
-	//if(cbvdata == nullptr) dataLoc = cbv->info.cbvDataBegin;
-	//else dataLoc = cbvdata + consts::CONST_OBJ_SIZE_ALLIGNMENT * id;
-
-	//memcpy(dataLoc, matPointer, cbv->info.size);
-	//memcpy(dataLoc + sizeof(float) * 16, &a, cbv->info.size);
 }
 
 void object::uploadViewInfo(unsigned char* dataLoc)
@@ -123,7 +109,7 @@ void object::uploadMaterial(unsigned char* dataLoc)
 
 void object::boundData(unsigned char* data)
 {
-	meshData* mshData = getMesh()->getData();
+	const meshData* mshData = getMesh()->getData();
 
 	float aabbData[6];
 
@@ -131,13 +117,13 @@ void object::boundData(unsigned char* data)
 	float yScale = mshData->boundData.halfExtent[msh::AXIS_Y];
 	float zScale = mshData->boundData.halfExtent[msh::AXIS_Z];
 
-	aabbData[0] = xScale * trans->getScale().m128_f32[0];
-	aabbData[1] = yScale * trans->getScale().m128_f32[1];
-	aabbData[2] = zScale * trans->getScale().m128_f32[2];
+	aabbData[0] = xScale * DirectX::XMVectorGetX(trans->getScale());
+	aabbData[1] = yScale * DirectX::XMVectorGetY(trans->getScale());
+	aabbData[2] = zScale * DirectX::XMVectorGetZ(trans->getScale());
 
-	aabbData[3] = trans->getPosition().m128_f32[0];
-	aabbData[4] = trans->getPosition().m128_f32[1];
-	aabbData[5] = trans->getPosition().m128_f32[2];
+	aabbData[3] = DirectX::XMVectorGetX(trans->getPosition());
+	aabbData[4] = DirectX::XMVectorGetY(trans->getPosition());
+	aabbData[5] = DirectX::XMVectorGetZ(trans->getPosition());
 
 	memcpy(data, aabbData, sizeof(float) * 6);
 }
@@ -145,18 +131,31 @@ void object::boundData(unsigned char* data)
 void object::close()
 {
 	delete trans;
+	trans = nullptr;
 }
 
 void object::guiSetting()
 {
+	gui::editstring("Name##" + std::to_string(id), &name);
+
 	gui::color("Albedo##" + std::to_string(id), &albedo.x);
 	gui::editfloat("Metal##" + std::to_string(id), 1, &metal, 0.0f, 1.0f);
 	gui::editfloat("Roughness##" + std::to_string(id), 1, &roughness, 0.0f, 1.0f);
 
 	gui::editfloat("Position##" + std::to_string(id), 3, trans->getPosPointer(), 0.0f, 0.0f);
 	gui::editfloat("Scale##" + std::to_string(id), 3, trans->getScalePointer(), 0.0f, 0.0f);
+	gui::editfloat("Rotation##" + std::to_string(id), 3, trans->getRotationPointer(), 0.0f, 0.0f);
 
-	const int maxLOD = meshPtr->getData()->lodNum;
+	if (meshPtr == nullptr)
+    {
+        return;
+    }
+
+    const int maxLOD = meshPtr->getData()->lodNum;
+	if (!meshPtr->getData()->dag.groups.empty())
+	{
+		ImGui::Checkbox(("Use DAG##" + std::to_string(id)).c_str(), &useDag);
+	}
 	gui::editintwithrange("ForceLOD##" + std::to_string(id), reinterpret_cast<int *>(&lod), 0, maxLOD - 1);
 
 	meshEnumIndex = meshPtr->getId();
@@ -206,39 +205,42 @@ uint object::getObjID() const
 	return id;
 }
 
-bool object::instanceCulling(DirectX::XMVECTOR* frustum)
+void object::setName(const std::string& n)
 {
-	DirectX::XMVECTOR scale = trans->getScale();
-
-	float xExtent = scale.m128_f32[0] * meshPtr->getData()->boundData.halfExtent[msh::AXIS_X];
-	float yExtent = scale.m128_f32[1] * meshPtr->getData()->boundData.halfExtent[msh::AXIS_Y];
-	float zExtent = scale.m128_f32[2] * meshPtr->getData()->boundData.halfExtent[msh::AXIS_Z];
-
-	float r = std::sqrt(xExtent * xExtent + yExtent * yExtent + zExtent * zExtent);
-
-	DirectX::XMVECTOR objCenter = trans->getPosition();
-	objCenter.m128_f32[3] = 1.0f;
-
-	//bound sphere vs frustum test
-	for (uint i = 0; i < 6; ++i)
-	{
-		bool isIn = DirectX::XMPlaneDot(frustum[i], objCenter).m128_f32[0] <= r;
-
-		if (!isIn)
-		{
-			return false;
-		}
-	}
-
-	return true;
+	name = n;
 }
 
-bool object::wasVisible() const
+const std::string& object::getName() const
 {
-	return visibility;
+	return name;
 }
 
-void object::updateVisibility(bool vis)
+void object::setLOD(uint l)
 {
-	visibility = vis;
+	lod = l;
+}
+
+uint object::getLOD() const
+{
+	return lod;
+}
+
+uint object::getPSO() const
+{
+	return pso;
+}
+
+float object::getMetal() const
+{
+	return metal;
+}
+
+float object::getRoughness() const
+{
+	return roughness;
+}
+
+const DirectX::XMFLOAT4& object::getAlbedo() const
+{
+	return albedo;
 }
