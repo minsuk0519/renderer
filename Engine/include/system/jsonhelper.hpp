@@ -44,6 +44,7 @@ struct psoJson
 	bool depth = false;
 	bool wireframe = false;
 	bool mesh = false;
+	std::optional<uint> taskIndex;
 };
 
 struct memLayoutFieldJson

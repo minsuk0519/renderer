@@ -239,5 +239,11 @@
 		"target":"ms_6_5",
 		"shaderType":3,
 		"shaderIndex":39
+	},{
+		"shaderFile":"data/shader/source/visBuffer.hlsl",
+		"entryPoint":"rasterizer_ts",
+		"target":"as_6_5",
+		"shaderType":4,
+		"shaderIndex":40
 	}
 ]

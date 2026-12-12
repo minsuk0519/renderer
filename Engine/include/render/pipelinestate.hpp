@@ -41,6 +41,7 @@ namespace render
 		bool depth = false;
 #if ENGINE_USE_MS
 		bool mesh = false;
+		uint taskIndex = 0;
 #endif // ENGINE_USE_MS
 	};
 
@@ -74,7 +75,7 @@ public:
 	bool init(std::string psoName, uint VS, uint PS, std::vector<uint> formats, D3D12_CULL_MODE cull, bool wireframe, bool depth);
 	bool initCS(std::string psoName, uint CS);
 #if ENGINE_USE_MS
-	bool initMesh(std::string psoName, uint MS, uint PS, std::vector<uint> formats, bool depth);
+	bool initMesh(std::string psoName, uint AS, uint MS, uint PS, std::vector<uint> formats, bool depth);
 #endif // ENGINE_USE_MS
 
 	void sendGraphicsData(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint loc, D3D12_GPU_DESCRIPTOR_HANDLE descLoc);

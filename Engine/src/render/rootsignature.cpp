@@ -42,15 +42,23 @@ bool rootsignature::initFromShader(const std::vector<uint>& shaderIDs, std::map<
 	compute = cs;
 
 #if ENGINE_USE_MS
-	bool hasMeshStage = false;
+	bool hasMeshShader = false;
+	bool hasTaskStage = false;
 	for (auto id : shaderIDs)
 	{
-		if (shaders::getShader(id)->getType() == shaders::SHADER_MS)
+		const shaders::SHADER_TYPE stageType = shaders::getShader(id)->getType();
+		if (stageType == shaders::SHADER_MS)
 		{
-			hasMeshStage = true;
+			hasMeshShader = true;
+		}
+		if (stageType == shaders::SHADER_AS)
+		{
+			hasTaskStage = true;
 		}
 	}
+	const bool hasMeshStage = hasMeshShader || hasTaskStage;
 	TC_ASSERT(!(cs && hasMeshStage));
+	TC_ASSERT(!hasTaskStage || hasMeshShader);
 #endif // ENGINE_USE_MS
 
 #if ENGINE_USE_MS

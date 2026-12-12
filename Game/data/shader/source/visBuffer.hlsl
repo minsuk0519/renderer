@@ -17,15 +17,10 @@ RWByteAddressBuffer materialMemoryOffset : register(u1);
 RWByteAddressBuffer materialPixelArgs : register(u2);
 RWByteAddressBuffer materialBlockCursor : register(u3);
 RWByteAddressBuffer materialPixelInfo : register(u4);
-//   [0] = materialID   -- consumed as a root constant by the command signature's leading
-//                         D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT desc
-//   [1] = ThreadGroupCountX = ceil(materialPixelCounts[m] / GBUFFER_RECORD_THREAD_NUM)
-//   [2] = ThreadGroupCountY = 1
-//   [3] = ThreadGroupCountZ = 1
 RWByteAddressBuffer materialGbufferArgs : register(u5);
 
-RWTexture2D<float4> gbufferPosition : register(u6);   // world-space, float4(worldPos, 1)
-RWTexture2D<uint>   gbufferNormal   : register(u7);   // encodeOct(world normal); 0 == no geometry
+RWTexture2D<float4> gbufferPosition : register(u6);
+RWTexture2D<uint>   gbufferNormal   : register(u7);
 
 cbuffer cb_gbufferMaterial : register(b0)
 {
@@ -151,7 +146,7 @@ void visBuffer_materialCount_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_Grou
                 matID[j] = INVALID_ID;
             }
         }
-        uint laneHits = (laneMask != 0) ? 1 : 0;   // one RECORD per quad per material, not one per pixel
+        uint laneHits = (laneMask != 0) ? 1 : 0;
 
         uint waveHits = WaveActiveSum(laneHits);
 
@@ -176,7 +171,6 @@ void visBuffer_materialOffset_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_Gro
     materialMemoryOffset.Store(materialIndex * 4, offset);
 }
 
-// material present in its quad. NO early return: the wave reductions need every lane.
 [numthreads(8, 4, 1)]
 void visBuffer_pixelInfo_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -188,15 +182,12 @@ void visBuffer_pixelInfo_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThr
     [unroll]
     for (uint i = 0; i < 4; ++i)
     {
-        // Same sub-pixel mapping as visBuffer_materialCount_cs:77 — validMask bit i
-        // MUST correspond to this offset.
         uint2 p = topLeft + uint2(i & 1, i >> 1);
 
         visBufferSample s;
         matID[i] = visBuffer_traverse(p, s) ? s.objID : INVALID_ID;
     }
 
-    // A quad is full iff all 4 pixels are covered and share one material.
     bool quadFull = (matID[0] == matID[1]) && (matID[0] == matID[2]) && (matID[0] == matID[3])
                  && (matID[0] != INVALID_ID);
     uint quadMat = quadFull ? matID[0] : INVALID_ID;
@@ -205,7 +196,6 @@ void visBuffer_pixelInfo_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThr
     uint waveMax = WaveActiveMax(quadMat);
     bool blockFull = (waveMin == waveMax) && (waveMin != INVALID_ID);
 
-    // ---- full-block path: ONE atomic reserves all 32 records ----
     if (blockFull)
     {
         uint base = materialMemoryOffset.Load(quadMat * 4);
@@ -235,7 +225,6 @@ void visBuffer_pixelInfo_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThr
         uint laneMin = min(min(pm[0], pm[1]), min(pm[2], pm[3]));
         uint m = WaveActiveMin(laneMin);
 
-        // Wave-uniform: every lane breaks on the same iteration.
         if (m == INVALID_ID)
         {
             break;
@@ -248,7 +237,7 @@ void visBuffer_pixelInfo_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThr
             if (pm[j] == m)
             {
                 validMask |= (1u << j);
-                pm[j] = INVALID_ID;              // retire this material's sub-pixels
+                pm[j] = INVALID_ID;
             }
         }
 
@@ -281,7 +270,6 @@ void visBuffer_gbufferArgs_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupT
 
     uint count = materialPixelCounts.Load(materialIndex * 4);
 
-    // count == 0 yields X == 0: a legal, zero-work indirect dispatch.
     uint groupCount = (count + GBUFFER_RECORD_THREAD_NUM - 1) / GBUFFER_RECORD_THREAD_NUM;
 
     materialGbufferArgs.Store4(materialIndex * 16, uint4(materialIndex, groupCount, 1, 1));
@@ -292,9 +280,8 @@ struct gbufferTriangle
 {
     float3 worldPos[3];
     float3 worldNormal[3];
-    float2 screenPos[3];   // pixel space, y-down (viewport convention)
-    float  invW[3];        // 1 / clip.w, retained for perspective correction AND for
-                           // analytic derivative work built on gbufferBary
+    float2 screenPos[3];
+    float  invW[3];
 };
 
 void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint objID,
@@ -353,11 +340,11 @@ void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint 
 
 struct gbufferBary
 {
-    float3 screenBary;   // affine screen-space barycentrics, sum == 1
-    float3 perspBary;    // perspective-correct barycentrics, sum == 1 -- use these to interpolate
-    float3 dBaryDx;      // d(screenBary)/d(pixel.x) -- CONSTANT over the triangle
-    float3 dBaryDy;      // d(screenBary)/d(pixel.y) -- CONSTANT over the triangle
-    bool   valid;        // false if the projected triangle is degenerate
+    float3 screenBary;
+    float3 perspBary;
+    float3 dBaryDx;
+    float3 dBaryDy;
+    bool   valid;
 };
 
 void computeGbufferBary(gbufferTriangle tri, float2 pixelCentre, out gbufferBary bary)
@@ -378,7 +365,6 @@ void computeGbufferBary(gbufferTriangle tri, float2 pixelCentre, out gbufferBary
     bary.screenBary = bary.valid ? float3(1.0f - b1 - b2, b1, b2)
                                  : float3(1.0f, 0.0f, 0.0f);
 
-    // d/d(pixel) of b1 and b2; b0 = 1 - b1 - b2 so its gradient is the negated sum.
     float db1dx =  e2.y * invDet;
     float db1dy = -e2.x * invDet;
     float db2dx = -e1.y * invDet;
@@ -387,7 +373,6 @@ void computeGbufferBary(gbufferTriangle tri, float2 pixelCentre, out gbufferBary
     bary.dBaryDx = float3(-(db1dx + db2dx), db1dx, db2dx);
     bary.dBaryDy = float3(-(db1dy + db2dy), db1dy, db2dy);
 
-    // Perspective correction: weight the affine barycentrics by 1/w and renormalise.
     float3 pw    = bary.screenBary * float3(tri.invW[0], tri.invW[1], tri.invW[2]);
     float  pwSum = pw.x + pw.y + pw.z;
 
@@ -464,8 +449,8 @@ struct visBufferPSInput
 
 struct visBufferPSOutput
 {
-    uint debugID : SV_TARGET0;   // -> gbufferFB FBO[3]
-    uint visID   : SV_TARGET1;   // -> gbufferFB FBO[4]
+    uint debugID : SV_TARGET0;
+    uint visID   : SV_TARGET1;
 };
 
 visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_InstanceID)
@@ -485,7 +470,6 @@ visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_I
 
     if (vertexID < indexSize)
     {
-        // 64 == per-cluster triangle capacity, matching VISID_TRI_BITS == 6.
         uint triStart = visibleTris.Load((clusterSlot * 64 + (vertexID / 3)) * 4);
         uint vertexIndex;
         getVertexIndex(triStart + (vertexID % 3), vertexIndex);
@@ -532,7 +516,6 @@ struct visBufferMSPrimitive
 {
     nointerpolation uint visID : VISID;
     nointerpolation uint clusterSlot : CLUSTERSLOT;
-    bool cull : SV_CullPrimitive;
 };
 
 struct visMeshCluster
@@ -569,19 +552,33 @@ visMeshCluster loadVisMeshCluster(uint dispatchIndex)
     return cluster;
 }
 
-[outputtopology("triangle")]
-[numthreads(MESH_MS_THREADS, 1, 1)]
-void visBuffer_ms(
+struct visMeshPayload
+{
+    uint clusterSlot;
+    uint indexOffset;
+    uint packedID;
+    uint2 triMask;
+};
+
+groupshared visMeshPayload meshPayload;
+groupshared uint gsTriMaskLow;
+groupshared uint gsTriMaskHigh;
+
+[numthreads(MESH_MS_TASK_THREADS, 1, 1)]
+void rasterizer_ts(
     uint3 groupID : SV_GroupID,
-    uint threadID : SV_GroupIndex,
-    out vertices visBufferMSVertex verts[MESH_MS_MAX_VERTICES],
-    out indices uint3 tris[MESH_MS_MAX_PRIMITIVES],
-    out primitives visBufferMSPrimitive prims[MESH_MS_MAX_PRIMITIVES])
+    uint threadID : SV_GroupIndex)
 {
     visMeshCluster cluster = loadVisMeshCluster(groupID.x);
     uint triCount = cluster.valid ? cluster.triangleCount : 0;
 
-    SetMeshOutputCounts(triCount * 3, triCount);
+    if (threadID == 0)
+    {
+        gsTriMaskLow = 0;
+        gsTriMaskHigh = 0;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
 
     bool survives = false;
 
@@ -611,28 +608,102 @@ void visBuffer_ms(
             float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
 
             clip[i] = mul(proj.viewProj, float4(worldPos, 1.0f));
-            verts[threadID * 3 + i].position = clip[i];
         }
 
         survives = clusterTriangleSurvives(clip[0], clip[1], clip[2], triCullEnable);
-
-        tris[threadID] = uint3(threadID * 3, threadID * 3 + 1, threadID * 3 + 2);
-        prims[threadID].visID = encodeVisID(cluster.clusterSlot, threadID);
-        prims[threadID].clusterSlot = cluster.clusterSlot;
-        prims[threadID].cull = !survives;
     }
+
+    if (survives)
+    {
+        uint previousMask;
+        if (threadID < 32)
+        {
+            InterlockedOr(gsTriMaskLow, 1u << threadID, previousMask);
+        }
+        else
+        {
+            InterlockedOr(gsTriMaskHigh, 1u << (threadID - 32), previousMask);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (threadID == 0)
+    {
+        meshPayload.clusterSlot = cluster.clusterSlot;
+        meshPayload.indexOffset = cluster.indexOffset;
+        meshPayload.packedID = cluster.packedID;
+        meshPayload.triMask = uint2(gsTriMaskLow, gsTriMaskHigh);
 
 #if CULL_STATS
-    uint waveCandidates = WaveActiveCountBits(threadID < triCount);
-    uint waveSurvivors = WaveActiveCountBits(survives);
+        uint survivorTotal = countbits(gsTriMaskLow) + countbits(gsTriMaskHigh);
 
-    if (WaveIsFirstLane() && waveCandidates != 0)
-    {
-        uint prevCandidates;
-        meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, waveCandidates, prevCandidates);
-        uint prevSurvivors;
-        meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, waveSurvivors, prevSurvivors);
-    }
+        if (triCount != 0)
+        {
+            uint prevCandidates;
+            meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, triCount, prevCandidates);
+            uint prevSurvivors;
+            meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, survivorTotal, prevSurvivors);
+        }
 #endif // CULL_STATS
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    uint survivorCount = countbits(gsTriMaskLow) + countbits(gsTriMaskHigh);
+
+    DispatchMesh(survivorCount > 0 ? 1 : 0, 1, 1, meshPayload);
+}
+
+[outputtopology("triangle")]
+[numthreads(MESH_MS_THREADS, 1, 1)]
+void visBuffer_ms(
+    uint threadID : SV_GroupIndex,
+    in payload visMeshPayload payload,
+    out vertices visBufferMSVertex verts[MESH_MS_MAX_VERTICES],
+    out indices uint3 tris[MESH_MS_MAX_PRIMITIVES],
+    out primitives visBufferMSPrimitive prims[MESH_MS_MAX_PRIMITIVES])
+{
+    uint survivorCount = payload.clusterSlot < MAX_CLUSTERS ? countbits(payload.triMask.x) + countbits(payload.triMask.y) : 0;
+
+    SetMeshOutputCounts(survivorCount * 3, survivorCount);
+
+    uint word = threadID >> 5;
+    uint bit = threadID & 31;
+    uint maskWord = word == 0 ? payload.triMask.x : payload.triMask.y;
+    bool emit = survivorCount > 0 && ((maskWord >> bit) & 1u) != 0;
+
+    [branch]
+    if (emit)
+    {
+        uint outTri = (word == 0 ? 0 : countbits(payload.triMask.x)) + countbits(maskWord & ((1u << bit) - 1u));
+
+        uint objID, meshIndex, lod;
+        decodePackedID(payload.packedID, objID, meshIndex, lod);
+
+        meshInfo mesh;
+        getMeshInfo(meshIndex, mesh);
+
+        viewInfo view;
+        getViewInfo(objID, view);
+
+        [unroll]
+        for (uint i = 0; i < 3; ++i)
+        {
+            uint vertexIndex;
+            getVertexIndex(payload.indexOffset + threadID * 3 + i, vertexIndex);
+
+            float3 position;
+            getVertex(mesh.vertexOffset + vertexIndex, position);
+
+            float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
+
+            verts[outTri * 3 + i].position = mul(proj.viewProj, float4(worldPos, 1.0f));
+        }
+
+        tris[outTri] = uint3(outTri * 3, outTri * 3 + 1, outTri * 3 + 2);
+        prims[outTri].visID = encodeVisID(payload.clusterSlot, threadID);
+        prims[outTri].clusterSlot = payload.clusterSlot;
+    }
 }
 #endif // ENGINE_USE_MS

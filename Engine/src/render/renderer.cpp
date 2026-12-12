@@ -93,6 +93,7 @@ namespace
 
 #if ENGINE_USE_MS
 	static_assert(traversal::RASTER_MAX_GROUPS <= MESH_DISPATCH_MAX_GROUPS_PER_DIMENSION, "visible clusters are clamped to one DispatchMesh dimension");
+	static_assert(traversal::RASTER_MAX_GROUPS <= MESH_DISPATCH_MAX_GROUPS_TOTAL, "visible clusters are clamped to the DispatchMesh total group limit");
 	static_assert(sizeof(D3D12_DISPATCH_MESH_ARGUMENTS) == 3 * sizeof(uint), "DispatchMesh arguments are read from three consecutive cluster-size slots");
 	static_assert(cullslots::CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT == cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT + 1, "DispatchMesh Y and Z follow the group count slot");
 
@@ -1131,7 +1132,8 @@ void renderer::setMeshShaderPathRequested(bool requested)
 
 bool renderer::resolveFrameMeshPath() const
 {
-	if (!meshShaderAvailable || render::getpipelinestate(render::PSO_VISBUFFERMESH) == nullptr)
+	const pipelinestate* meshPSO = render::getpipelinestate(render::PSO_VISBUFFERMESH);
+	if (!meshShaderAvailable || meshPSO == nullptr || meshPSO->getCmdSignature() == nullptr)
 	{
 		return false;
 	}
@@ -2331,7 +2333,7 @@ void renderer::draw([[maybe_unused]] float dt)
 #if ENGINE_USE_MS
 	if (frameUsesMeshPath && !meshShaderFirstFrameLogged)
 	{
-		TC_LOG_INFO("[MeshShader] first mesh-path frame drawn (DISPATCH_MESH via ExecuteIndirect)");
+		TC_LOG_INFO("[MeshShader] first mesh-path frame drawn (DispatchMesh: task + mesh)");
 		meshShaderFirstFrameLogged = true;
 	}
 #endif // ENGINE_USE_MS

@@ -167,6 +167,7 @@ namespace shaders
 			defines.push_back(makeShaderDefine(L"MESH_MS_THREADS", MESH_MS_THREADS));
 			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_PRIMITIVES", MESH_MS_MAX_PRIMITIVES));
 			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_VERTICES", MESH_MS_MAX_VERTICES));
+			defines.push_back(makeShaderDefine(L"MESH_MS_TASK_THREADS", MESH_MS_TASK_THREADS));
 #endif // ENGINE_USE_MS
 			return defines;
 		}
@@ -278,13 +279,13 @@ namespace shaders
 				continue;
 			}
 
-			if (shaderData.shaderType > shaders::SHADER_MS)
+			if (shaderData.shaderType > shaders::SHADER_AS)
 			{
 				TC_LOG_ERROR(std::format("shader.json: shaderType {} for {} ({}) is not a known shader type", shaderData.shaderType, shaderData.shaderFile, shaderData.entryPoint).c_str());
 				continue;
 			}
 #if !ENGINE_USE_MS
-			if (shaderData.shaderType == shaders::SHADER_MS)
+			if (shaderData.shaderType == shaders::SHADER_MS || shaderData.shaderType == shaders::SHADER_AS)
 			{
 				continue;
 			}
@@ -609,7 +610,7 @@ bool shader::decipherHLSL()
 	std::string sourceString;
 	sourceString.assign(reinterpret_cast<const char*>(pText->GetBufferPointer()), pText->GetBufferSize());
 
-	if (type != shaders::SHADER_CS && type != shaders::SHADER_MS)
+	if (type != shaders::SHADER_CS && type != shaders::SHADER_MS && type != shaders::SHADER_AS)
 	{
 		//input signature
 		{
@@ -912,7 +913,7 @@ bool shader::decipherHLSL()
 					}
 					else
 					{
-						TC_ASSERT(type == shaders::SHADER_CS || type == shaders::SHADER_MS);
+						TC_ASSERT(type == shaders::SHADER_CS || type == shaders::SHADER_MS || type == shaders::SHADER_AS);
 						cBufferLoc = str.substr(1);
 						hlslbuf.loc = std::stoi(cBufferLoc);
 						bufData.outputContainer.push_back(hlslbuf);
@@ -1245,7 +1246,7 @@ bool shader::decipherHLSL()
 	}
 
 #if ENGINE_USE_MS
-	if (type == shaders::SHADER_MS)
+	if (type == shaders::SHADER_MS || type == shaders::SHADER_AS)
 	{
 		std::string srvLocs;
 		for (const shaders::hlslBuf& texture : bufData.textureContainer)

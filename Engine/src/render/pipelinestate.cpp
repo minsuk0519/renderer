@@ -104,13 +104,30 @@ namespace render
 				return false;
 			}
 
+			if (psoData.mesh != psoData.taskIndex.has_value())
+			{
+				TC_LOG_ERROR(std::format("initPSO: PSO '{}' must carry taskIndex if and only if it is a mesh PSO", psoData.psoName).c_str());
+				cleanUpPSO();
+				return false;
+			}
+			if (psoData.taskIndex.has_value())
+			{
+				const shader* taskStage = shaders::getShader(*psoData.taskIndex);
+				if (taskStage == nullptr || taskStage->getType() != shaders::SHADER_AS)
+				{
+					TC_LOG_ERROR(std::format("initPSO: PSO '{}' taskIndex {} is not an amplification shader", psoData.psoName, *psoData.taskIndex).c_str());
+					cleanUpPSO();
+					return false;
+				}
+			}
+
 			pipelinestate* newObject = new pipelinestate();
 
 #if ENGINE_USE_MS
 			bool created = false;
 			if (psoData.mesh)
 			{
-				created = newObject->initMesh(psoData.psoName, psoData.vertexIndex, psoData.pixelIndex, psoData.formats, psoData.depth);
+				created = newObject->initMesh(psoData.psoName, *psoData.taskIndex, psoData.vertexIndex, psoData.pixelIndex, psoData.formats, psoData.depth);
 			}
 			else if (psoData.cs)
 			{
@@ -246,16 +263,17 @@ bool pipelinestate::init(std::string psoName, uint VS, uint PS, std::vector<uint
 }
 
 #if ENGINE_USE_MS
-bool pipelinestate::initMesh(std::string psoName, uint MS, uint PS, std::vector<uint> formats, bool depth)
+bool pipelinestate::initMesh(std::string psoName, uint AS, uint MS, uint PS, std::vector<uint> formats, bool depth)
 {
+	const shader* as = shaders::getShader(AS);
 	const shader* ms = shaders::getShader(MS);
 	const shader* ps = shaders::getShader(PS);
-	if (ms == nullptr || ps == nullptr)
+	if (as == nullptr || ms == nullptr || ps == nullptr)
 	{
-		TC_LOG_ERROR(std::format("PSO '{}': mesh shader {} or pixel shader {} is missing", psoName, MS, PS).c_str());
+		TC_LOG_ERROR(std::format("PSO '{}': amplification shader {}, mesh shader {} or pixel shader {} is missing", psoName, AS, MS, PS).c_str());
 		return false;
 	}
-	TC_CONDITIONB(ms->getType() == shaders::SHADER_MS && ps->getType() == shaders::SHADER_PS, "Mesh PSO needs a mesh shader and a pixel shader");
+	TC_CONDITIONB(as->getType() == shaders::SHADER_AS && ms->getType() == shaders::SHADER_MS && ps->getType() == shaders::SHADER_PS, "Mesh PSO needs an amplification shader, a mesh shader and a pixel shader");
 
 	D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc = {};
 	if (!render::fillRTVFormats(formats, psoDesc))
@@ -266,7 +284,7 @@ bool pipelinestate::initMesh(std::string psoName, uint MS, uint PS, std::vector<
 
 	rootsig = new rootsignature();
 
-	if (!rootsig->initFromShader({ MS, PS }, hlslLoc, false))
+	if (!rootsig->initFromShader({ AS, MS, PS }, hlslLoc, false))
 	{
 		delete rootsig;
 		rootsig = nullptr;
@@ -285,8 +303,10 @@ bool pipelinestate::initMesh(std::string psoName, uint MS, uint PS, std::vector<
 	data.cs = false;
 	data.depth = depth;
 	data.mesh = true;
+	data.taskIndex = AS;
 
 	psoDesc.pRootSignature = rootsig->getrootSignature();
+	psoDesc.AS = as->getByteCode();
 	psoDesc.MS = ms->getByteCode();
 	psoDesc.PS = ps->getByteCode();
 	psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
@@ -474,6 +494,12 @@ void pipelinestate::guiSetting()
 		const std::string vsName = vs != nullptr ? vs->getName() : std::string("<missing>");
 		const std::string psName = ps != nullptr ? ps->getName() : std::string("<missing>");
 #if ENGINE_USE_MS
+		if (data.mesh)
+		{
+			const shader* as = shaders::getShader(data.taskIndex);
+			const std::string asName = as != nullptr ? as->getName() : std::string("<missing>");
+			ImGui::Text(("TaskShader : " + asName).c_str());
+		}
 		ImGui::Text(((data.mesh ? "MeshShader : " : "VertexShader : ") + vsName).c_str());
 #else
 		ImGui::Text(("VertexShader : " + vsName).c_str());

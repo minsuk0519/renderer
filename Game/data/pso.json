@@ -353,6 +353,7 @@
 		"formats":[42,42],
 		"cs":false,
 		"mesh":true,
+		"taskIndex":40,
 		"depth":true,
 		"wireframe":false
 	}
