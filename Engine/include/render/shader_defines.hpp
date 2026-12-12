@@ -386,6 +386,10 @@ static_assert(static_cast<size_t>(culltestcapture::BYTES) <= static_cast<size_t>
 #define UAV_VISBUFFER_NORMAL        GET_HLSL_LOC_UAV(7)
 //b0 per-command material id root constant (set by ExecuteIndirect, never by sendData)
 #define CBV_VISBUFFER_MATERIALID    GET_HLSL_LOC_CBV(0)
+#if ENGINE_USE_MS
+#define UAV_VISBUFFER_MESH_STATS    GET_HLSL_LOC_UAV(8)
+#define CBV_VISBUFFER_RESOLVE       GET_HLSL_LOC_CBV(1)
+#endif // ENGINE_USE_MS
 ////////////////////visBuffer Buffer Ends
 
 ////////////////////utils Buffer Begin
@@ -462,6 +466,7 @@ namespace render
 		PSO_WRITERASTERARGS,
 		PSO_GROUPCULL,
 		PSO_TRAVERSESEED,
+		PSO_VISBUFFERMESH,
 		PSO_END,
 	};
 }

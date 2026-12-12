@@ -163,6 +163,11 @@ namespace shaders
 			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_HZB_OCCLUDED", culltestcapture::FLAG_HZB_OCCLUDED));
 			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_FRUSTUM_CULLED", culltestcapture::FLAG_FRUSTUM_CULLED));
 #endif // #if ENGINE_DEBUG_CULLTEST
+#if ENGINE_USE_MS
+			defines.push_back(makeShaderDefine(L"MESH_MS_THREADS", MESH_MS_THREADS));
+			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_PRIMITIVES", MESH_MS_MAX_PRIMITIVES));
+			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_VERTICES", MESH_MS_MAX_VERTICES));
+#endif // ENGINE_USE_MS
 			return defines;
 		}
 	}
@@ -180,6 +185,7 @@ namespace shaders
 			std::format(L"DAG_NODE_HZB_MARGIN={}f", DAG_NODE_HZB_MARGIN),
 			std::format(L"CULL_STATS={}", ENGINE_DEBUG_BUFFER ? 1 : 0),
 			std::format(L"CULL_TEST={}", ENGINE_DEBUG_CULLTEST ? 1 : 0),
+			std::format(L"ENGINE_USE_MS={}", ENGINE_USE_MS),
 		};
 		for (const std::wstring& sharedDefine : sharedConstantDefines())
 		{
@@ -271,6 +277,18 @@ namespace shaders
 				TC_LOG_ERROR(std::format("shader.json: shaderIndex {} for {} ({}) is already loaded; duplicate entry skipped", shaderData.shaderIndex, shaderData.shaderFile, shaderData.entryPoint).c_str());
 				continue;
 			}
+
+			if (shaderData.shaderType > shaders::SHADER_MS)
+			{
+				TC_LOG_ERROR(std::format("shader.json: shaderType {} for {} ({}) is not a known shader type", shaderData.shaderType, shaderData.shaderFile, shaderData.entryPoint).c_str());
+				continue;
+			}
+#if !ENGINE_USE_MS
+			if (shaderData.shaderType == shaders::SHADER_MS)
+			{
+				continue;
+			}
+#endif // !ENGINE_USE_MS
 
 			std::wstring filePath = std::wstring(shaderData.shaderFile.begin(), shaderData.shaderFile.end());
 			std::wstring entryPoint = std::wstring(shaderData.entryPoint.begin(), shaderData.entryPoint.end());
@@ -591,7 +609,7 @@ bool shader::decipherHLSL()
 	std::string sourceString;
 	sourceString.assign(reinterpret_cast<const char*>(pText->GetBufferPointer()), pText->GetBufferSize());
 
-	if (type != shaders::SHADER_CS)
+	if (type != shaders::SHADER_CS && type != shaders::SHADER_MS)
 	{
 		//input signature
 		{
@@ -894,7 +912,7 @@ bool shader::decipherHLSL()
 					}
 					else
 					{
-						TC_ASSERT(type == shaders::SHADER_CS);
+						TC_ASSERT(type == shaders::SHADER_CS || type == shaders::SHADER_MS);
 						cBufferLoc = str.substr(1);
 						hlslbuf.loc = std::stoi(cBufferLoc);
 						bufData.outputContainer.push_back(hlslbuf);
@@ -1225,6 +1243,28 @@ bool shader::decipherHLSL()
 			}
 		}
 	}
+
+#if ENGINE_USE_MS
+	if (type == shaders::SHADER_MS)
+	{
+		std::string srvLocs;
+		for (const shaders::hlslBuf& texture : bufData.textureContainer)
+		{
+			srvLocs += std::format(" t{}", texture.loc);
+		}
+		std::string cbvLocs;
+		for (const shaders::hlslBuf& constant : bufData.constantContainer)
+		{
+			cbvLocs += std::format(" b{}({})", constant.loc, constant.data);
+		}
+		std::string uavLocs;
+		for (const shaders::hlslBuf& output : bufData.outputContainer)
+		{
+			uavLocs += std::format(" u{}", output.loc);
+		}
+		TC_LOG_INFO(std::format("[MeshShader] reflect {}: srv=[{} ] cbv=[{} ] uav=[{} ]", name, srvLocs, cbvLocs, uavLocs).c_str());
+	}
+#endif // ENGINE_USE_MS
 
 	return true;
 }

@@ -41,6 +41,24 @@ bool rootsignature::initFromShader(const std::vector<uint>& shaderIDs, std::map<
 
 	compute = cs;
 
+#if ENGINE_USE_MS
+	bool hasMeshStage = false;
+	for (auto id : shaderIDs)
+	{
+		if (shaders::getShader(id)->getType() == shaders::SHADER_MS)
+		{
+			hasMeshStage = true;
+		}
+	}
+	TC_ASSERT(!(cs && hasMeshStage));
+#endif // ENGINE_USE_MS
+
+#if ENGINE_USE_MS
+	const bool collectsUAVs = cs || hasMeshStage;
+#else
+	const bool collectsUAVs = cs;
+#endif // ENGINE_USE_MS
+
 	std::array<std::map<uint, dataInfo>, render::D3D12_RANGE_TYPE_SIZE> typeMaps;
 
 	for (auto id : shaderIDs)
@@ -81,7 +99,7 @@ bool rootsignature::initFromShader(const std::vector<uint>& shaderIDs, std::map<
 			typeMaps[D3D12_DESCRIPTOR_RANGE_TYPE_SRV][texture.loc].hlslLocation = hlslLoc;
 		}
 
-		if (cs)
+		if (collectsUAVs)
 		{
 			for (const auto& uav : pShader->bufData.outputContainer)
 			{
@@ -151,8 +169,14 @@ bool rootsignature::initFromShader(const std::vector<uint>& shaderIDs, std::map<
 		}
 	}
 
+#if ENGINE_USE_MS
+	const D3D12_ROOT_SIGNATURE_FLAGS inputAssemblerFlag = hasMeshStage ? D3D12_ROOT_SIGNATURE_FLAG_NONE : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+#else
+	const D3D12_ROOT_SIGNATURE_FLAGS inputAssemblerFlag = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+#endif // ENGINE_USE_MS
+
 	const D3D12_ROOT_SIGNATURE_FLAGS rootSignatureFlags =
-		D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+		inputAssemblerFlag |
 		D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
 		D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
 		D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;

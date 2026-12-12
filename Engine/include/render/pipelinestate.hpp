@@ -13,6 +13,9 @@
 class pipelinestate;
 class commandqueue;
 class rootsignature;
+#if ENGINE_USE_MS
+struct D3DX12_MESH_SHADER_PIPELINE_STATE_DESC;
+#endif // ENGINE_USE_MS
 
 namespace render
 {
@@ -24,6 +27,9 @@ namespace render
 	void guiPSOSetting();
 
 	bool fillRTVFormats(const std::vector<uint>& formats, D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
+#if ENGINE_USE_MS
+	bool fillRTVFormats(const std::vector<uint>& formats, D3DX12_MESH_SHADER_PIPELINE_STATE_DESC& desc);
+#endif // ENGINE_USE_MS
 
 	struct psoData
 	{
@@ -33,6 +39,9 @@ namespace render
 		std::vector<uint> formats;
 		bool cs = false;
 		bool depth = false;
+#if ENGINE_USE_MS
+		bool mesh = false;
+#endif // ENGINE_USE_MS
 	};
 
 	struct cmdSigData
@@ -55,12 +64,18 @@ private:
 	
 	render::psoData data;
 	bool isCompute = false;
+#if ENGINE_USE_MS
+	bool isMesh = false;
+#endif // ENGINE_USE_MS
 
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> cmdSignature;
 
 public:
 	bool init(std::string psoName, uint VS, uint PS, std::vector<uint> formats, D3D12_CULL_MODE cull, bool wireframe, bool depth);
 	bool initCS(std::string psoName, uint CS);
+#if ENGINE_USE_MS
+	bool initMesh(std::string psoName, uint MS, uint PS, std::vector<uint> formats, bool depth);
+#endif // ENGINE_USE_MS
 
 	void sendGraphicsData(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint loc, D3D12_GPU_DESCRIPTOR_HANDLE descLoc);
 	void sendConstantData(const Microsoft::WRL::ComPtr< ID3D12GraphicsCommandList>& cmdList, uint loc, uint dataSize, void* data);

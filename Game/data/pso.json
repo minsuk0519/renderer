@@ -345,5 +345,15 @@
 		"cs":true,
 		"depth":false,
 		"wireframe":false
+	},{
+		"psoIndex":34,
+		"psoName":"VisBufferMesh",
+		"vertexIndex":39,
+		"pixelIndex":32,
+		"formats":[42,42],
+		"cs":false,
+		"mesh":true,
+		"depth":true,
+		"wireframe":false
 	}
 ]

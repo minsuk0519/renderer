@@ -78,6 +78,9 @@ namespace renderGuiSetting
 	int traverseClusterBatch = static_cast<int>(traversal::DEFAULT_CLUSTER_BATCH);
 	bool clusterCullEnabled = true;
 	bool triCullEnabled = true;
+#if ENGINE_USE_MS
+	bool meshShaderPath = false;
+#endif // ENGINE_USE_MS
 	float dagPixelError = DAG_DEFAULT_PIXEL_ERROR;
 }
 
@@ -87,6 +90,38 @@ namespace
 	constexpr uint CLUSTER_SIZE_RASTER_DISPATCH_ARGS_BYTE_OFFSET = cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT * sizeof(uint);
 
 	static_assert(traversal::RASTER_MAX_GROUPS == D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, "visible clusters are clamped to one dispatch dimension");
+
+#if ENGINE_USE_MS
+	static_assert(traversal::RASTER_MAX_GROUPS <= MESH_DISPATCH_MAX_GROUPS_PER_DIMENSION, "visible clusters are clamped to one DispatchMesh dimension");
+	static_assert(sizeof(D3D12_DISPATCH_MESH_ARGUMENTS) == 3 * sizeof(uint), "DispatchMesh arguments are read from three consecutive cluster-size slots");
+	static_assert(cullslots::CLUSTER_SIZE_RASTER_ARGS_YZ_SLOT == cullslots::CLUSTER_SIZE_DRAW_COUNT_SLOT + 1, "DispatchMesh Y and Z follow the group count slot");
+
+	std::string loadedD3D12CorePath()
+	{
+		const HMODULE coreModule = GetModuleHandleW(L"D3D12Core.dll");
+		if (coreModule == nullptr)
+		{
+			return "<not loaded>";
+		}
+
+		wchar_t pathBuffer[MAX_PATH] = {};
+		const DWORD pathLength = GetModuleFileNameW(coreModule, pathBuffer, MAX_PATH);
+		if (pathLength == 0 || pathLength >= MAX_PATH)
+		{
+			return "<unknown>";
+		}
+
+		const int byteCount = WideCharToMultiByte(CP_UTF8, 0, pathBuffer, static_cast<int>(pathLength), nullptr, 0, nullptr, nullptr);
+		if (byteCount <= 0)
+		{
+			return "<unknown>";
+		}
+
+		std::string utf8Path(static_cast<size_t>(byteCount), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, pathBuffer, static_cast<int>(pathLength), utf8Path.data(), byteCount, nullptr, nullptr);
+		return utf8Path;
+	}
+#endif // ENGINE_USE_MS
 
 	struct traversalParams
 	{
@@ -516,6 +551,28 @@ bool renderer::createDevice(Microsoft::WRL::ComPtr<IDXGIFactory4> dxFactory, con
 
 	TC_CONDITIONB(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device)) == S_OK, "Failed to create device");
 
+#if ENGINE_USE_MS
+	{
+		D3D12_FEATURE_DATA_SHADER_MODEL shaderModelData = { D3D_SHADER_MODEL_6_5 };
+		const HRESULT shaderModelResult = device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModelData, sizeof(shaderModelData));
+		TC_CONDITION(SUCCEEDED(shaderModelResult), "[MeshShader] CheckFeatureSupport(SHADER_MODEL) failed; mesh shaders unavailable");
+
+		D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7Data = {};
+		const HRESULT options7Result = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7Data, sizeof(options7Data));
+		TC_CONDITION(SUCCEEDED(options7Result), "[MeshShader] CheckFeatureSupport(OPTIONS7) failed; mesh shaders unavailable");
+
+		const bool queriesSucceeded = SUCCEEDED(shaderModelResult) && SUCCEEDED(options7Result);
+		const uint highestShaderModel = SUCCEEDED(shaderModelResult) ? static_cast<uint>(shaderModelData.HighestShaderModel) : 0u;
+		meshShaderTier = SUCCEEDED(options7Result) ? static_cast<uint>(options7Data.MeshShaderTier) : 0u;
+		meshShaderAvailable = queriesSucceeded
+			&& highestShaderModel >= static_cast<uint>(D3D_SHADER_MODEL_6_5)
+			&& meshShaderTier >= static_cast<uint>(D3D12_MESH_SHADER_TIER_1);
+
+		TC_LOG_INFO(std::format("[MeshShader] runtime={} shaderModel=0x{:x} meshShaderTier={} available={}",
+			loadedD3D12CorePath(), highestShaderModel, meshShaderTier, meshShaderAvailable ? 1 : 0).c_str());
+	}
+#endif // ENGINE_USE_MS
+
 #if defined(_DEBUG)
 	Microsoft::WRL::ComPtr<ID3D12InfoQueue> pInfoQueue;
 	if (SUCCEEDED(device.As(&pInfoQueue)))
@@ -718,6 +775,18 @@ bool renderer::createFrameResources()
 		render::getpipelinestate(render::PSO_VISBUFFERGBUFFER)->setCommandSignature(sigData[3]);
 	}
 
+#if ENGINE_USE_MS
+	pipelinestate* meshPSO = render::getpipelinestate(render::PSO_VISBUFFERMESH);
+	if (meshPSO != nullptr)
+	{
+		meshPSO->setCommandSignature({});
+		if (meshPSO->getCmdSignature() != nullptr)
+		{
+			TC_LOG_INFO("[MeshShader] DISPATCH_MESH command signature created");
+		}
+	}
+#endif // ENGINE_USE_MS
+
 	return true;
 }
 
@@ -910,9 +979,218 @@ void renderer::readbackCullTest()
 
 	cullTestReadback->unmapReadbackBuffer();
 
+#if ENGINE_USE_MS
+	if (culldebug::getSwitches().captureVisBuffer)
+	{
+		readbackCullTestVisBuffer(capture);
+	}
+#endif // ENGINE_USE_MS
+
 	culldebug::submitCapture(capture);
 }
+
+#if ENGINE_USE_MS
+void renderer::readbackCullTestVisBuffer(culldebug::frameCapture& capture)
+{
+	const uint width = e_globWindow.width();
+	const uint height = e_globWindow.height();
+	if (width == 0 || height == 0)
+	{
+		TC_LOG_ERROR("[CullTest] vis-buffer readback skipped: window size is zero");
+		return;
+	}
+
+	constexpr uint MAX_CAPTURED_SLOTS = 2 * traversal::RASTER_MAX_GROUPS;
+	constexpr uint CLUSTER_ARGS_ENTRY_BYTES = 3 * sizeof(uint);
+	constexpr uint VISIBLE_TRIS_ENTRY_BYTES = THREADS_NUM_CLUSTERS * sizeof(uint);
+	constexpr uint PLACEMENT_ALIGNMENT = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+	constexpr auto alignPlacement = [](uint offset)
+	{
+		return (offset + PLACEMENT_ALIGNMENT - 1u) & ~(PLACEMENT_ALIGNMENT - 1u);
+	};
+
+	ID3D12Resource* visResource = gbufferFB->getFBOResource(4);
+	ID3D12Resource* depthResource = hzbDepth->getResource();
+	const D3D12_RESOURCE_DESC visDesc = visResource->GetDesc();
+	const D3D12_RESOURCE_DESC depthDesc = depthResource->GetDesc();
+
+	const uint visOffset = 0;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT visFootprint = {};
+	UINT visRowCount = 0;
+	UINT64 visRowBytes = 0;
+	UINT64 visTotalBytes = 0;
+	device->GetCopyableFootprints(&visDesc, 0, 1, visOffset, &visFootprint, &visRowCount, &visRowBytes, &visTotalBytes);
+
+	const uint depthOffset = alignPlacement(visOffset + static_cast<uint>(visTotalBytes));
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT depthFootprint = {};
+	UINT depthRowCount = 0;
+	UINT64 depthRowBytes = 0;
+	UINT64 depthTotalBytes = 0;
+	device->GetCopyableFootprints(&depthDesc, 0, 1, depthOffset, &depthFootprint, &depthRowCount, &depthRowBytes, &depthTotalBytes);
+
+	const uint clusterArgsOffset = alignPlacement(depthOffset + static_cast<uint>(depthTotalBytes));
+	const uint visibleTrisOffset = alignPlacement(clusterArgsOffset + MAX_CAPTURED_SLOTS * CLUSTER_ARGS_ENTRY_BYTES);
+	const uint readbackBytes = visibleTrisOffset + MAX_CAPTURED_SLOTS * VISIBLE_TRIS_ENTRY_BYTES;
+
+	TC_ASSERT(visRowCount == height && depthRowCount == height);
+	TC_ASSERT(visRowBytes == static_cast<UINT64>(width) * sizeof(uint) && depthRowBytes == static_cast<UINT64>(width) * sizeof(float));
+
+	if (!cullTestVisReadbackAttempted)
+	{
+		cullTestVisReadbackAttempted = true;
+		cullTestVisReadback = e_globBufAllocator.alloc(nullptr, readbackBytes, 1, 0, buf::RESOURCE_READBACK, DXGI_FORMAT_UNKNOWN, 0, 0, 1, {}, nullptr, 0, 0, "cull test vis-buffer readback");
+		TC_CONDITION(cullTestVisReadback != nullptr, "[CullTest] failed to create the vis-buffer readback buffer");
+	}
+	if (cullTestVisReadback == nullptr)
+	{
+		return;
+	}
+
+	const uint survivorSlots = capture.clusterSize[cullslots::CLUSTER_SIZE_SURVIVOR_SLOT];
+	const uint capturedSlots = (std::min)(survivorSlots, MAX_CAPTURED_SLOTS);
+	TC_CONDITION(capturedSlots == survivorSlots, "[CullTest] vis-buffer readback clamped the survivor slot count");
+
+	commandqueue* graphicQueue = render::getCmdQueue(render::QUEUE_GRAPHIC);
+	graphicQueue->bindPSO(render::PSO_VISBUFFER);
+	auto copyCmdList = graphicQueue->getCmdList();
+	{
+		GPU_EVENT(copyCmdList.Get(), "Copy VisBuffer Readback");
+
+		ID3D12Resource* readbackResource = cullTestVisReadback->getResource();
+
+		const CD3DX12_RESOURCE_BARRIER visToCopySource = CD3DX12_RESOURCE_BARRIER::Transition(visResource, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		const CD3DX12_RESOURCE_BARRIER depthToCopySource = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, hzbMipState[0], D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+		const CD3DX12_RESOURCE_BARRIER toCopySourceBarriers[2] = { visToCopySource, depthToCopySource };
+		copyCmdList->ResourceBarrier(2, toCopySourceBarriers);
+
+		const CD3DX12_TEXTURE_COPY_LOCATION visSource(visResource, 0);
+		const CD3DX12_TEXTURE_COPY_LOCATION visDestination(readbackResource, visFootprint);
+		copyCmdList->CopyTextureRegion(&visDestination, 0, 0, 0, &visSource, nullptr);
+
+		const CD3DX12_TEXTURE_COPY_LOCATION depthSource(depthResource, 0);
+		const CD3DX12_TEXTURE_COPY_LOCATION depthDestination(readbackResource, depthFootprint);
+		copyCmdList->CopyTextureRegion(&depthDestination, 0, 0, 0, &depthSource, nullptr);
+
+		const CD3DX12_RESOURCE_BARRIER visFromCopySource = CD3DX12_RESOURCE_BARRIER::Transition(visResource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+		const CD3DX12_RESOURCE_BARRIER depthFromCopySource = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_COPY_SOURCE, hzbMipState[0], 0);
+		const CD3DX12_RESOURCE_BARRIER fromCopySourceBarriers[2] = { visFromCopySource, depthFromCopySource };
+		copyCmdList->ResourceBarrier(2, fromCopySourceBarriers);
+
+		if (capturedSlots > 0)
+		{
+			copyBufferForReadback(copyCmdList.Get(), cullTestVisReadback, clusterArgsOffset, ubManager->vertexIDBuffer, 0, capturedSlots * CLUSTER_ARGS_ENTRY_BYTES);
+			copyBufferForReadback(copyCmdList.Get(), cullTestVisReadback, visibleTrisOffset, visibleTriBuffer, 0, capturedSlots * VISIBLE_TRIS_ENTRY_BYTES);
+		}
+	}
+
+	graphicQueue->execute({ copyCmdList });
+	graphicQueue->flush();
+
+	unsigned char* readbackData = nullptr;
+	if (!cullTestVisReadback->mapReadbackBuffer(&readbackData, readbackBytes))
+	{
+		TC_LOG_ERROR("[CullTest] failed to map the vis-buffer readback buffer");
+		return;
+	}
+
+	culldebug::visBufferCapture& visCapture = capture.visBuffer;
+	visCapture.width = width;
+	visCapture.height = height;
+	visCapture.meshPathRan = cullTestFrameUsedMeshPath;
+	visCapture.visID.resize(static_cast<size_t>(width) * height);
+	visCapture.depth.resize(static_cast<size_t>(width) * height);
+	for (uint row = 0; row < height; ++row)
+	{
+		memcpy(&visCapture.visID[static_cast<size_t>(row) * width], readbackData + visFootprint.Offset + static_cast<size_t>(row) * visFootprint.Footprint.RowPitch, static_cast<size_t>(width) * sizeof(uint));
+		memcpy(&visCapture.depth[static_cast<size_t>(row) * width], readbackData + depthFootprint.Offset + static_cast<size_t>(row) * depthFootprint.Footprint.RowPitch, static_cast<size_t>(width) * sizeof(float));
+	}
+	copyTripleList(visCapture.clusterArgs, readbackData + clusterArgsOffset, capturedSlots);
+	copyUintList(visCapture.visibleTris, readbackData + visibleTrisOffset, capturedSlots * THREADS_NUM_CLUSTERS);
+
+	cullTestVisReadback->unmapReadbackBuffer();
+}
+#endif // ENGINE_USE_MS
 #endif // #if ENGINE_DEBUG_CULLTEST
+
+#if ENGINE_USE_MS
+bool renderer::isMeshShaderAvailable() const
+{
+	return meshShaderAvailable;
+}
+
+void renderer::setMeshShaderPathRequested(bool requested)
+{
+	renderGuiSetting::meshShaderPath = requested;
+
+	if (requested && !meshShaderAvailable && !meshShaderUnavailableLogged)
+	{
+		TC_LOG_INFO("[MeshShader] requested but unavailable; vertex path used");
+		meshShaderUnavailableLogged = true;
+	}
+}
+
+bool renderer::resolveFrameMeshPath() const
+{
+	if (!meshShaderAvailable || render::getpipelinestate(render::PSO_VISBUFFERMESH) == nullptr)
+	{
+		return false;
+	}
+
+#if ENGINE_DEBUG_DEBUGCAM
+	if (e_globWorld.getMainCam()->viewportType != cam::VIEWPORT_FULL)
+	{
+		return false;
+	}
+#endif // #if ENGINE_DEBUG_DEBUGCAM
+
+	bool requested = renderGuiSetting::meshShaderPath;
+#if ENGINE_DEBUG_CULLTEST
+	const culldebug::geometryPath forcedPath = culldebug::getSwitches().forcePath;
+	if (forcedPath == culldebug::geometryPath::vertex)
+	{
+		requested = false;
+	}
+	else if (forcedPath == culldebug::geometryPath::mesh)
+	{
+		requested = true;
+	}
+#endif // #if ENGINE_DEBUG_CULLTEST
+
+	return requested;
+}
+
+void renderer::recordVisBufferMeshDispatch(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList)
+{
+	const pipelinestate* meshPSO = render::getpipelinestate(render::PSO_VISBUFFERMESH);
+	TC_ASSERT(meshPSO != nullptr);
+	TC_ASSERT(meshPSO->getCmdSignature() != nullptr);
+	if (meshPSO == nullptr || meshPSO->getCmdSignature() == nullptr)
+	{
+		return;
+	}
+
+	commandqueue* graphicQueue = render::getCmdQueue(render::QUEUE_GRAPHIC);
+
+	graphicQueue->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
+
+	uint screenSize[2] = { e_globWindow.width(), e_globWindow.height() };
+	graphicQueue->sendData(CBV_SCREEN, 2, screenSize);
+
+	uint triCullFlag = renderGuiSetting::triCullEnabled ? 1u : 0u;
+	graphicQueue->sendData(CBV_RASTER_DEBUG, 1, &triCullFlag);
+
+#if ENGINE_DEBUG_BUFFER
+	graphicQueue->sendDataIfReferenced(UAV_VISBUFFER_MESH_STATS, debugStatsBuffer, buf::GBF_UAV);
+#endif // #if ENGINE_DEBUG_BUFFER
+
+	cmdList->ExecuteIndirect(meshPSO->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_RASTER_DISPATCH_ARGS_BYTE_OFFSET, nullptr, 0);
+}
+#endif // ENGINE_USE_MS
 
 void renderer::guiCullingToggles()
 {
@@ -924,6 +1202,11 @@ void renderer::guiCullingToggles()
 	ImGui::SliderInt("Traverse Cluster Batch", &renderGuiSetting::traverseClusterBatch, 1, static_cast<int>(traversal::MAX_BATCH));
 	ImGui::Checkbox("Cluster Culling", &renderGuiSetting::clusterCullEnabled);
 	ImGui::Checkbox("Triangle Culling", &renderGuiSetting::triCullEnabled);
+#if ENGINE_USE_MS
+	ImGui::BeginDisabled(!meshShaderAvailable);
+	ImGui::Checkbox("Mesh Shader Path", &renderGuiSetting::meshShaderPath);
+	ImGui::EndDisabled();
+#endif // ENGINE_USE_MS
 	gui::editfloat("DAG Error (px)", 1, &renderGuiSetting::dagPixelError, 0.0f, 64.0f);
 #if ENGINE_DEBUG_CULLTEST
 	ImGui::Checkbox("Force flat DAG scan", &culldebug::editSwitches().forceFlatDag);
@@ -1467,6 +1750,15 @@ void renderer::draw([[maybe_unused]] float dt)
 	const bool nodeHzbPass1 = hzbCullEnable && nodeHzbSwitchOn;
 	const bool nodeHzbPass2 = postHzbEnable && nodeHzbSwitchOn;
 	const traversalParams traverseParams = resolveTraversalParams();
+#if ENGINE_USE_MS
+	const bool frameUsesMeshPath = resolveFrameMeshPath();
+	const render::PSO_INDEX visBufferDrawPSO = frameUsesMeshPath ? render::PSO_VISBUFFERMESH : render::PSO_VISBUFFER;
+#if ENGINE_DEBUG_CULLTEST
+	cullTestFrameUsedMeshPath = frameUsesMeshPath;
+#endif // #if ENGINE_DEBUG_CULLTEST
+#else
+	const render::PSO_INDEX visBufferDrawPSO = render::PSO_VISBUFFER;
+#endif // ENGINE_USE_MS
 #if ENGINE_DEBUG_CULLTEST
 	cullTestNodeQueueCapacity = traverseParams.nodeCapacity;
 	cullTestClusterQueueCapacity = traverseParams.clusterCapacity;
@@ -1704,6 +1996,9 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
 	}
 
+#if ENGINE_USE_MS
+	if (!frameUsesMeshPath)
+#endif // ENGINE_USE_MS
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
@@ -1775,7 +2070,7 @@ void renderer::draw([[maybe_unused]] float dt)
 
 	auto cmdList = render::getCmdQueue(render::QUEUE_GRAPHIC)->getCmdList();
 
-	render::getCmdQueue(render::QUEUE_GRAPHIC)->bindPSO(render::PSO_VISBUFFER);
+	render::getCmdQueue(render::QUEUE_GRAPHIC)->bindPSO(visBufferDrawPSO);
 
 #if ENGINE_DEBUG_CLEARGBUFFER
 	{
@@ -1789,6 +2084,15 @@ void renderer::draw([[maybe_unused]] float dt)
 
 	e_globWorld.setupCam(cmdList, true, true);
 
+#if ENGINE_USE_MS
+	if (frameUsesMeshPath)
+	{
+		GPU_EVENT(cmdList.Get(), "Draw GBuffer (Mesh)");
+
+		recordVisBufferMeshDispatch(cmdList);
+	}
+	else
+#endif // ENGINE_USE_MS
 	{
 		GPU_EVENT(cmdList.Get(), "Draw GBuffer");
 
@@ -1946,6 +2250,9 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
 	}
 
+#if ENGINE_USE_MS
+	if (!frameUsesMeshPath)
+#endif // ENGINE_USE_MS
 	{
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
@@ -1980,13 +2287,58 @@ void renderer::draw([[maybe_unused]] float dt)
 		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
+	}
+
+	{
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->bindPSO(visBufferDrawPSO);
+
+		visBufferFB->openFB(cmdList, false);
+
+		e_globWorld.setupCam(cmdList, true, true);
+
+#if ENGINE_USE_MS
+		if (frameUsesMeshPath)
+		{
+			GPU_EVENT(cmdList.Get(), "Draw GBuffer (Mesh, Post)");
+
+			recordVisBufferMeshDispatch(cmdList);
+		}
+		else
+#endif // ENGINE_USE_MS
+		{
+			GPU_EVENT(cmdList.Get(), "Draw GBuffer (Post)");
+
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
+
+			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET, nullptr, 0);
+		}
+
+		visBufferFB->closeFB(cmdList);
+
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->execute({ cmdList });
+
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->flush();
+	}
+
+	generateHZB();
+
+#if ENGINE_USE_MS
+	if (frameUsesMeshPath && !meshShaderFirstFrameLogged)
+	{
+		TC_LOG_INFO("[MeshShader] first mesh-path frame drawn (DISPATCH_MESH via ExecuteIndirect)");
+		meshShaderFirstFrameLogged = true;
+	}
+#endif // ENGINE_USE_MS
 
 #if ENGINE_DEBUG_STATS
-		// End-of-frame debug-stats readback: at this point [0..7] hold pass-2's
-		// live counters and [8..15] hold pass-1's snapshot taken by
-		// prepPostArgs_cs earlier this frame. The compute list was already
-		// Close()'d by the execute() above, so it must be reopened via
-		// bindPSO before recording anything else into it.
+	{
+		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
 		buffer* statsReadback = debugSubsystem.getDebugReadBackBuffer();
 		if (statsReadback != nullptr)
@@ -2185,7 +2537,6 @@ void renderer::draw([[maybe_unused]] float dt)
 		}
 
 		++clusterStatsFrameCounter;
-#endif // ENGINE_DEBUG_STATS
 
 #if ENGINE_DEBUG_CULLTEST
 		if (culldebug::getSwitches().capture)
@@ -2194,36 +2545,7 @@ void renderer::draw([[maybe_unused]] float dt)
 		}
 #endif // #if ENGINE_DEBUG_CULLTEST
 	}
-
-	{
-		render::getCmdQueue(render::QUEUE_GRAPHIC)->bindPSO(render::PSO_VISBUFFER);
-
-		visBufferFB->openFB(cmdList, false);
-
-		e_globWorld.setupCam(cmdList, true, true);
-
-		{
-			GPU_EVENT(cmdList.Get(), "Draw GBuffer (Post)");
-
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
-
-			cmdList->ExecuteIndirect(render::getpipelinestate(render::PSO_VISBUFFER)->getCmdSignature(), 1, localClusterSizeBuffer->getResource(), CLUSTER_SIZE_DRAW_ARGS_BYTE_OFFSET, nullptr, 0);
-		}
-
-		visBufferFB->closeFB(cmdList);
-
-		render::getCmdQueue(render::QUEUE_GRAPHIC)->execute({ cmdList });
-
-		render::getCmdQueue(render::QUEUE_GRAPHIC)->flush();
-	}
-
-	generateHZB();
+#endif // ENGINE_DEBUG_STATS
 
 	// ===== VisBuffer Material Pixel Counting =====
 	{
@@ -2342,6 +2664,11 @@ void renderer::draw([[maybe_unused]] float dt)
 		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_VISBUFFERGBUFFER);
+
+#if ENGINE_USE_MS
+		uint resolveMeshPath = frameUsesMeshPath ? 1u : 0u;
+		render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_VISBUFFER_RESOLVE, 1, &resolveMeshPath);
+#endif // ENGINE_USE_MS
 
 		{
 			GPU_EVENT(computeCmdList.Get(), "VisBufferGbuffer");

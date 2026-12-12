@@ -31,6 +31,18 @@ constexpr uint MAX_VERTICES = 16777216;
 static_assert(MAX_CLUSTERS <= (1u << 18), "visID encoding allots 18 bits to clusterSlot");
 static_assert(THREADS_NUM_CLUSTERS <= (1u << 6), "visID encoding allots 6 bits to localTri");
 
+#if ENGINE_USE_MS
+constexpr uint MESH_MS_THREADS = 64;
+constexpr uint MESH_MS_MAX_PRIMITIVES = 64;
+constexpr uint MESH_MS_MAX_VERTICES = 3 * MESH_MS_MAX_PRIMITIVES;
+constexpr uint MESH_DISPATCH_MAX_GROUPS_PER_DIMENSION = 65535; // D3D12 DispatchMesh limit per grid dimension
+
+static_assert(MESH_MS_MAX_VERTICES == 192 && MESH_MS_MAX_PRIMITIVES == 64 && MESH_MS_THREADS == 64, "mesh shader output sizing must match the 64-triangle cluster layout");
+static_assert(MESH_MS_MAX_VERTICES <= 256 && MESH_MS_MAX_PRIMITIVES <= 256 && MESH_MS_THREADS <= 128, "D3D12 mesh shader output and thread limits");
+static_assert(MESH_MS_MAX_PRIMITIVES == THREADS_NUM_CLUSTERS, "one mesh shader primitive per cluster triangle slot");
+static_assert(MESH_MS_THREADS >= MESH_MS_MAX_PRIMITIVES, "one mesh shader thread per primitive");
+#endif // ENGINE_USE_MS
+
 constexpr uint MAX_MESHES = 16;
 constexpr uint MAX_MESHES_LOD = 128;
 constexpr uint MAX_MESHES_CLUSTERS = 8096;

@@ -1,16 +1,27 @@
 #pragma once
 
 #include <string>
+#include <optional>
 
 #include <glaze/glaze.hpp>
 
 #include "defines.hpp"
 #include "logger.hpp"
 
+#if ENGINE_USE_MS
+struct configRendererJson
+{
+	bool meshShaderPath = false;
+};
+#endif // ENGINE_USE_MS
+
 struct configJson
 {
 	uint width;
 	uint height;
+#if ENGINE_USE_MS
+	std::optional<configRendererJson> renderer;
+#endif // ENGINE_USE_MS
 };
 
 struct shaderJson
@@ -32,6 +43,7 @@ struct psoJson
 	bool cs = false;
 	bool depth = false;
 	bool wireframe = false;
+	bool mesh = false;
 };
 
 struct memLayoutFieldJson

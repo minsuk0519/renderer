@@ -19,6 +19,12 @@ namespace render
 {
 	class UBManager;
 }
+#if ENGINE_DEBUG_CULLTEST
+namespace culldebug
+{
+	struct frameCapture;
+}
+#endif // #if ENGINE_DEBUG_CULLTEST
 
 constexpr uint FRAME_COUNT = 2;
 
@@ -63,7 +69,14 @@ private:
 #if ENGINE_DEBUG_CULLTEST
 	void ensureCullTestReadback();
 	void readbackCullTest();
+#if ENGINE_USE_MS
+	void readbackCullTestVisBuffer(culldebug::frameCapture& capture);
+#endif // ENGINE_USE_MS
 #endif // #if ENGINE_DEBUG_CULLTEST
+#if ENGINE_USE_MS
+	bool resolveFrameMeshPath() const;
+	void recordVisBufferMeshDispatch(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList);
+#endif // ENGINE_USE_MS
 
 private:
 	//created from engine
@@ -141,7 +154,18 @@ private:
 	uint cullTestClusterQueueCapacity = 0;
 	uint cullTestDeferredCapacity = 0;
 	uint cullTestVisibleCapacity = 0;
+#if ENGINE_USE_MS
+	bool cullTestFrameUsedMeshPath = false;
+	buffer* cullTestVisReadback = nullptr;
+	bool cullTestVisReadbackAttempted = false;
+#endif // ENGINE_USE_MS
 #endif // #if ENGINE_DEBUG_CULLTEST
+#if ENGINE_USE_MS
+	bool meshShaderAvailable = false;
+	uint meshShaderTier = 0;
+	bool meshShaderFirstFrameLogged = false;
+	bool meshShaderUnavailableLogged = false;
+#endif // ENGINE_USE_MS
 	
 
 	bool debugCamMode = false;
@@ -229,6 +253,10 @@ public:
 	void guiCullingSetting();
 	void guiHZBSetting();
 	void transitionHZBForGui(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList);
+#if ENGINE_USE_MS
+	bool isMeshShaderAvailable() const;
+	void setMeshShaderPathRequested(bool requested);
+#endif // ENGINE_USE_MS
 
 #if ENGINE_DEBUG_RESOURCEVIEW
 	bool getVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP group, UINT64& budget, UINT64& currentUsage) const;

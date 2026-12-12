@@ -1,6 +1,9 @@
 #include "include\common.hlsli"
 #include "include\packing.hlsli"
 #include "include\math.hlsli"
+#if ENGINE_USE_MS
+#include "include\tricull.hlsli"
+#endif // ENGINE_USE_MS
 
 #define GBUFFER_RECORD_THREAD_NUM 32
 
@@ -28,6 +31,22 @@ cbuffer cb_gbufferMaterial : register(b0)
 {
     uint gbufferMaterialID;
 }
+
+#if ENGINE_USE_MS
+cbuffer cb_visResolve : register(b1)
+{
+    uint visResolveMeshPath;
+};
+
+cbuffer cb_rasterDebug : register(b2)
+{
+    uint triCullEnable;
+};
+
+#if CULL_STATS
+RWByteAddressBuffer meshDebugStats : register(u8);
+#endif // CULL_STATS
+#endif // ENGINE_USE_MS
 
 struct visBufferSample
 {
@@ -287,7 +306,19 @@ void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint 
     viewInfo view;
     getViewInfo(objID, view);
 
+#if ENGINE_USE_MS
+    uint triStart = 0;
+    if (visResolveMeshPath != 0)
+    {
+        triStart = clusterArgs.Load(clusterSlot * 12) + localTri * 3;
+    }
+    else
+    {
+        triStart = visibleTris.Load((clusterSlot * 64 + localTri) * 4);
+    }
+#else
     uint triStart = visibleTris.Load((clusterSlot * 64 + localTri) * 4);
+#endif // ENGINE_USE_MS
 
     [unroll]
     for (uint c = 0; c < 3; ++c)
@@ -490,3 +521,118 @@ visBufferPSOutput visBuffer_ps(visBufferPSInput input)
 
     return result;
 }
+
+#if ENGINE_USE_MS
+struct visBufferMSVertex
+{
+    float4 position : SV_POSITION;
+};
+
+struct visBufferMSPrimitive
+{
+    nointerpolation uint visID : VISID;
+    nointerpolation uint clusterSlot : CLUSTERSLOT;
+    bool cull : SV_CullPrimitive;
+};
+
+struct visMeshCluster
+{
+    uint clusterSlot;
+    uint indexOffset;
+    uint triangleCount;
+    uint packedID;
+    bool valid;
+};
+
+visMeshCluster loadVisMeshCluster(uint dispatchIndex)
+{
+    visMeshCluster cluster;
+    cluster.clusterSlot = 0;
+    cluster.indexOffset = 0;
+    cluster.triangleCount = 0;
+    cluster.packedID = 0;
+    cluster.valid = false;
+
+    uint slot = clusterIndirection.Load(dispatchIndex * 4);
+
+    if (slot < MAX_CLUSTERS)
+    {
+        uint3 rec = clusterArgs.Load3(slot * 12);
+
+        cluster.valid = true;
+        cluster.clusterSlot = slot;
+        cluster.indexOffset = rec.x;
+        cluster.triangleCount = min(min(rec.y, MESH_MS_MAX_VERTICES) / 3, MESH_MS_MAX_PRIMITIVES);
+        cluster.packedID = rec.z;
+    }
+
+    return cluster;
+}
+
+[outputtopology("triangle")]
+[numthreads(MESH_MS_THREADS, 1, 1)]
+void visBuffer_ms(
+    uint3 groupID : SV_GroupID,
+    uint threadID : SV_GroupIndex,
+    out vertices visBufferMSVertex verts[MESH_MS_MAX_VERTICES],
+    out indices uint3 tris[MESH_MS_MAX_PRIMITIVES],
+    out primitives visBufferMSPrimitive prims[MESH_MS_MAX_PRIMITIVES])
+{
+    visMeshCluster cluster = loadVisMeshCluster(groupID.x);
+    uint triCount = cluster.valid ? cluster.triangleCount : 0;
+
+    SetMeshOutputCounts(triCount * 3, triCount);
+
+    bool survives = false;
+
+    [branch]
+    if (threadID < triCount)
+    {
+        uint objID, meshIndex, lod;
+        decodePackedID(cluster.packedID, objID, meshIndex, lod);
+
+        meshInfo mesh;
+        getMeshInfo(meshIndex, mesh);
+
+        viewInfo view;
+        getViewInfo(objID, view);
+
+        float4 clip[3];
+
+        [unroll]
+        for (uint i = 0; i < 3; ++i)
+        {
+            uint vertexIndex;
+            getVertexIndex(cluster.indexOffset + threadID * 3 + i, vertexIndex);
+
+            float3 position;
+            getVertex(mesh.vertexOffset + vertexIndex, position);
+
+            float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
+
+            clip[i] = mul(proj.viewProj, float4(worldPos, 1.0f));
+            verts[threadID * 3 + i].position = clip[i];
+        }
+
+        survives = clusterTriangleSurvives(clip[0], clip[1], clip[2], triCullEnable);
+
+        tris[threadID] = uint3(threadID * 3, threadID * 3 + 1, threadID * 3 + 2);
+        prims[threadID].visID = encodeVisID(cluster.clusterSlot, threadID);
+        prims[threadID].clusterSlot = cluster.clusterSlot;
+        prims[threadID].cull = !survives;
+    }
+
+#if CULL_STATS
+    uint waveCandidates = WaveActiveCountBits(threadID < triCount);
+    uint waveSurvivors = WaveActiveCountBits(survives);
+
+    if (WaveIsFirstLane() && waveCandidates != 0)
+    {
+        uint prevCandidates;
+        meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, waveCandidates, prevCandidates);
+        uint prevSurvivors;
+        meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, waveSurvivors, prevSurvivors);
+    }
+#endif // CULL_STATS
+}
+#endif // ENGINE_USE_MS
