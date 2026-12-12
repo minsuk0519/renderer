@@ -17,6 +17,15 @@ namespace culldebug
 		odd
 	};
 
+#if ENGINE_USE_MS
+	enum class geometryPath : uint_8
+	{
+		automatic,
+		vertex,
+		mesh
+	};
+#endif // ENGINE_USE_MS
+
 	struct switches
 	{
 		bool forceFlatDag = false;
@@ -34,7 +43,24 @@ namespace culldebug
 		uint groups = 0;
 		uint nodeBatch = 0;
 		uint clusterBatch = 0;
+#if ENGINE_USE_MS
+		geometryPath forcePath = geometryPath::automatic;
+		bool captureVisBuffer = false;
+#endif // ENGINE_USE_MS
 	};
+
+#if ENGINE_USE_MS
+	struct visBufferCapture
+	{
+		uint width = 0;
+		uint height = 0;
+		bool meshPathRan = false;
+		std::vector<uint> visID;
+		std::vector<float> depth;
+		std::vector<std::array<uint, 3>> clusterArgs;
+		std::vector<uint> visibleTris;
+	};
+#endif // ENGINE_USE_MS
 
 	struct frameCapture
 	{
@@ -52,6 +78,9 @@ namespace culldebug
 		uint clusterQueueCapacity = 0;
 		uint deferredCapacity = 0;
 		uint visibleCapacity = 0;
+#if ENGINE_USE_MS
+		visBufferCapture visBuffer;
+#endif // ENGINE_USE_MS
 	};
 
 	struct frameHooks

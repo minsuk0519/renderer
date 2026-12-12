@@ -15,8 +15,14 @@
 #include <Windows.h>
 #include <DirectXMath.h>
 
+#if ENGINE_USE_MS
+#include <render/pipelinestate.hpp>
+#include <render/renderer.hpp>
+#endif // ENGINE_USE_MS
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -72,6 +78,7 @@ namespace culltest
 		constexpr const char* BASELINE_FILE_ENV = "CULLTEST_BASELINE_FILE";
 		constexpr const char* BASELINE_WRITE_MODE = "baseline-write";
 		constexpr const char* BASELINE_COMPARE_MODE = "baseline-compare";
+		constexpr const char* MESH_EQUIVALENCE_MODE = "mesh-equivalence";
 		constexpr uint BASELINE_SETTLE_FRAMES = 8;
 		constexpr std::array<const char*, 2> BASELINE_VARIANT_NAMES = { "production", "nodeHzbOff" };
 		constexpr std::array<uint, 3> COMPARE_SEED_DEPTHS = { 0, 1, 2 };
@@ -180,6 +187,10 @@ namespace culltest
 			std::vector<traversalConfig> compareConfigs;
 			compareAccumulator compare;
 			std::vector<discardSpec> discardSpecs;
+			std::vector<cameraPose> meshPoses;
+			size_t meshRunsEvaluated = 0;
+			size_t meshRunsPassed = 0;
+			bool meshBunnyAndTerrainPassed = false;
 		};
 
 		harnessState& harness()
@@ -2025,6 +2036,429 @@ namespace culltest
 			scheduleCompareStep(0);
 		}
 
+#if ENGINE_USE_MS
+		constexpr uint MESHEQ_SETTLE_FRAMES = 5;
+		constexpr size_t MESHEQ_MIN_COVERED_PIXELS = 1000;
+		constexpr size_t MESHEQ_TIE_LIMIT_DIVISOR = 1000;
+		constexpr uint VISID_TRI_BITS = 6;
+		constexpr uint VISID_TRI_MASK = (1u << VISID_TRI_BITS) - 1u;
+		constexpr uint VISID_CLUSTER_MASK = (1u << 18) - 1u;
+		constexpr uint CLUSTER_INDEX_CAPACITY = 3 * THREADS_NUM_CLUSTERS;
+		constexpr uint PACKED_OBJECT_SHIFT = 16;
+		constexpr std::array<const char*, 2> MESHEQ_VARIANT_NAMES = { "production", "hzbOff" };
+		constexpr DirectX::XMFLOAT3 MESHEQ_OVERVIEW_OFFSET = { 0.0f, 1.0f, 2.5f };
+
+		struct meshPixelKey
+		{
+			uint packedID = 0;
+			uint indexOffset = 0;
+			uint triangle = 0;
+
+			bool operator==(const meshPixelKey&) const = default;
+		};
+
+		struct meshEquivalenceTally
+		{
+			size_t coveredVertex = 0;
+			size_t coveredMesh = 0;
+			size_t covered = 0;
+			size_t coverageMismatch = 0;
+			size_t mismatches = 0;
+			size_t ties = 0;
+			size_t badVisibleTri = 0;
+			size_t badMeshTri = 0;
+			uint maxSameKeyUlp = 0;
+			std::vector<uint> coveredObjects;
+		};
+
+		uint meshTriangleCount(uint indexCount)
+		{
+			return (std::min)((std::min)(indexCount, CLUSTER_INDEX_CAPACITY) / 3, THREADS_NUM_CLUSTERS);
+		}
+
+		uint visIDSlot(uint visID)
+		{
+			return (visID >> VISID_TRI_BITS) & VISID_CLUSTER_MASK;
+		}
+
+		bool vertexPathPixelKey(const culldebug::visBufferCapture& vis, uint visID, meshPixelKey& key)
+		{
+			const uint slot = visIDSlot(visID);
+			const uint compactedTri = visID & VISID_TRI_MASK;
+			if (slot >= vis.clusterArgs.size())
+			{
+				return false;
+			}
+			const std::array<uint, 3>& args = vis.clusterArgs[slot];
+			const size_t entry = static_cast<size_t>(slot) * THREADS_NUM_CLUSTERS + compactedTri;
+			if (compactedTri >= args[1] / 3 || entry >= vis.visibleTris.size())
+			{
+				return false;
+			}
+			const uint firstIndex = vis.visibleTris[entry];
+			if (firstIndex < args[0])
+			{
+				return false;
+			}
+			const uint indexDelta = firstIndex - args[0];
+			if (indexDelta % 3 != 0 || indexDelta / 3 >= THREADS_NUM_CLUSTERS)
+			{
+				return false;
+			}
+			key = { args[2], args[0], indexDelta / 3 };
+			return true;
+		}
+
+		bool meshPathPixelKey(const culldebug::visBufferCapture& vis, uint visID, meshPixelKey& key)
+		{
+			const uint slot = visIDSlot(visID);
+			const uint triangle = visID & VISID_TRI_MASK;
+			if (slot >= vis.clusterArgs.size())
+			{
+				return false;
+			}
+			const std::array<uint, 3>& args = vis.clusterArgs[slot];
+			if (triangle >= meshTriangleCount(args[1]))
+			{
+				return false;
+			}
+			key = { args[2], args[0], triangle };
+			return true;
+		}
+
+		std::vector<uint64_t> clusterIdentities(const culldebug::visBufferCapture& vis)
+		{
+			std::vector<uint64_t> keys;
+			keys.reserve(vis.clusterArgs.size());
+			for (const std::array<uint, 3>& args : vis.clusterArgs)
+			{
+				keys.push_back(pairKey(args[2], args[0]));
+			}
+			std::sort(keys.begin(), keys.end());
+			return keys;
+		}
+
+		std::array<uint, 4> triangleStats(const frameCapture& capture)
+		{
+			return { capture.stats[SNAPSHOT + cullslots::STAT_TRI_CANDIDATE_SLOT], capture.stats[SNAPSHOT + cullslots::STAT_TRI_SURVIVOR_SLOT],
+				capture.stats[cullslots::STAT_TRI_CANDIDATE_SLOT], capture.stats[cullslots::STAT_TRI_SURVIVOR_SLOT] };
+		}
+
+		uint64_t compactedTriangleSum(const culldebug::visBufferCapture& vis)
+		{
+			uint64_t sum = 0;
+			for (const std::array<uint, 3>& args : vis.clusterArgs)
+			{
+				sum += args[1] / 3;
+			}
+			return sum;
+		}
+
+		uint64_t meshTriangleSum(const culldebug::visBufferCapture& vis)
+		{
+			uint64_t sum = 0;
+			for (const std::array<uint, 3>& args : vis.clusterArgs)
+			{
+				sum += meshTriangleCount(args[1]);
+			}
+			return sum;
+		}
+
+		bool visBufferComplete(const culldebug::visBufferCapture& vis)
+		{
+			const size_t pixels = static_cast<size_t>(vis.width) * vis.height;
+			return pixels != 0 && vis.visID.size() == pixels && vis.depth.size() == pixels
+				&& vis.visibleTris.size() == vis.clusterArgs.size() * THREADS_NUM_CLUSTERS;
+		}
+
+		size_t coveredPixels(const culldebug::visBufferCapture& vis)
+		{
+			return static_cast<size_t>(std::count_if(vis.depth.begin(), vis.depth.end(), [](float depth) { return depth > 0.0f; }));
+		}
+
+		uint ulpDistance(float a, float b)
+		{
+			const uint bitsA = std::bit_cast<uint>(a);
+			const uint bitsB = std::bit_cast<uint>(b);
+			return bitsA > bitsB ? bitsA - bitsB : bitsB - bitsA;
+		}
+
+		meshEquivalenceTally comparePixels(const culldebug::visBufferCapture& vertexVis, const culldebug::visBufferCapture& meshVis)
+		{
+			meshEquivalenceTally tally;
+			tally.coveredVertex = coveredPixels(vertexVis);
+			tally.coveredMesh = coveredPixels(meshVis);
+			for (size_t pixel = 0; pixel < vertexVis.depth.size(); ++pixel)
+			{
+				const float vertexDepth = vertexVis.depth[pixel];
+				const float meshDepth = meshVis.depth[pixel];
+				const bool vertexCovered = vertexDepth > 0.0f;
+				const bool meshCovered = meshDepth > 0.0f;
+				if (vertexCovered != meshCovered)
+				{
+					++tally.coverageMismatch;
+					continue;
+				}
+				if (!vertexCovered)
+				{
+					continue;
+				}
+				++tally.covered;
+
+				meshPixelKey vertexKey;
+				meshPixelKey meshKey;
+				const bool vertexKeyOk = vertexPathPixelKey(vertexVis, vertexVis.visID[pixel], vertexKey);
+				const bool meshKeyOk = meshPathPixelKey(meshVis, meshVis.visID[pixel], meshKey);
+				if (!vertexKeyOk)
+				{
+					++tally.badVisibleTri;
+				}
+				if (!meshKeyOk)
+				{
+					++tally.badMeshTri;
+				}
+				if (!vertexKeyOk || !meshKeyOk)
+				{
+					continue;
+				}
+				tally.coveredObjects.push_back(meshKey.packedID >> PACKED_OBJECT_SHIFT);
+
+				if (vertexKey == meshKey)
+				{
+					tally.maxSameKeyUlp = (std::max)(tally.maxSameKeyUlp, ulpDistance(vertexDepth, meshDepth));
+				}
+				else if (std::bit_cast<uint>(vertexDepth) == std::bit_cast<uint>(meshDepth))
+				{
+					++tally.ties;
+				}
+				else
+				{
+					++tally.mismatches;
+				}
+			}
+			tally.coveredObjects = uniqueSorted(std::move(tally.coveredObjects));
+			return tally;
+		}
+
+		bool objectUsesMesh(uint objectIndex, uint meshIndex)
+		{
+			const object* objects = e_globWorld.getObjects();
+			if (objects == nullptr || objectIndex >= e_globWorld.objectNum)
+			{
+				return false;
+			}
+			return objects[objectIndex].getMeshIdx() == meshIndex;
+		}
+
+		bool coversTerrain(const std::vector<uint>& objects)
+		{
+			return std::any_of(objects.begin(), objects.end(), [](uint objectIndex) { return objectUsesMesh(objectIndex, msh::MESH_TERRAIN); });
+		}
+
+		bool coversBunny(const std::vector<uint>& objects)
+		{
+			return harness().roles.hasTarget && containsId(objects, harness().roles.target);
+		}
+
+		std::string formatTriangleStats(const std::array<uint, 4>& values)
+		{
+			return std::format("p1={}/{} p2={}/{}", values[0], values[1], values[2], values[3]);
+		}
+
+		RESULT evaluateMeshEquivalence(size_t variant, const frameCapture& vertexRun, const frameCapture& meshRun, std::string& details, std::string& reasons)
+		{
+			const culldebug::visBufferCapture& vertexVis = vertexRun.visBuffer;
+			const culldebug::visBufferCapture& meshVis = meshRun.visBuffer;
+			details = std::format("size={}x{} meshPathRan={}/{} survivors={}/{}", meshVis.width, meshVis.height,
+				vertexVis.meshPathRan ? 1 : 0, meshVis.meshPathRan ? 1 : 0, vertexVis.clusterArgs.size(), meshVis.clusterArgs.size());
+
+			if (!visBufferComplete(vertexVis) || !visBufferComplete(meshVis) || vertexVis.width != meshVis.width || vertexVis.height != meshVis.height)
+			{
+				reasons += " visBufferNotCaptured";
+				return RESULT_SETUP_ERROR;
+			}
+			if (!meshVis.meshPathRan)
+			{
+				reasons += " meshPathDidNotRun";
+				return RESULT_SETUP_NOT_MET;
+			}
+			if (vertexVis.meshPathRan)
+			{
+				reasons += " vertexCaptureRanMeshPath";
+				return RESULT_SETUP_NOT_MET;
+			}
+			if (meshRun.stats[SNAPSHOT + cullslots::STAT_TRI_CANDIDATE_SLOT] == 0)
+			{
+				reasons += " meshTriangleStatsZero";
+				return RESULT_SETUP_NOT_MET;
+			}
+			if (traversalDropTotal(vertexRun) != 0 || traversalDropTotal(meshRun) != 0)
+			{
+				reasons += " drops";
+				return RESULT_SETUP_NOT_MET;
+			}
+
+			const meshEquivalenceTally tally = comparePixels(vertexVis, meshVis);
+			const std::array<uint, 4> vertexTris = triangleStats(vertexRun);
+			const std::array<uint, 4> meshTris = triangleStats(meshRun);
+			const bool bunny = coversBunny(tally.coveredObjects);
+			const bool terrain = coversTerrain(tally.coveredObjects);
+			details += std::format(" covered={} coveredVertex={} coveredMesh={} coverageMismatch={} mismatches={} ties={} maxSameKeyUlp={} badVisibleTri={} badMeshTri={} tris[vertex {} mesh {}] objects={} bunny={} terrain={}",
+				tally.covered, tally.coveredVertex, tally.coveredMesh, tally.coverageMismatch, tally.mismatches, tally.ties, tally.maxSameKeyUlp,
+				tally.badVisibleTri, tally.badMeshTri, formatTriangleStats(vertexTris), formatTriangleStats(meshTris), tally.coveredObjects.size(), bunny ? 1 : 0, terrain ? 1 : 0);
+
+			if (tally.coveredVertex < MESHEQ_MIN_COVERED_PIXELS || tally.coveredMesh < MESHEQ_MIN_COVERED_PIXELS)
+			{
+				reasons += " lowCoverage";
+				return RESULT_SETUP_NOT_MET;
+			}
+
+			const bool survivorsSame = clusterIdentities(vertexVis) == clusterIdentities(meshVis)
+				&& sortedPassKeys(vertexRun.mainDrawn, true) == sortedPassKeys(meshRun.mainDrawn, true)
+				&& sortedPassKeys(vertexRun.postDrawn, true) == sortedPassKeys(meshRun.postDrawn, true);
+			if (!survivorsSame)
+			{
+				const bool hzbOffVariant = variant == 1;
+				reasons += hzbOffVariant ? " survivorsDifferWithoutHzb" : " survivorsDiffer";
+				return hzbOffVariant ? RESULT_FAIL : RESULT_SETUP_NOT_MET;
+			}
+
+			bool ok = true;
+			ok = traversalInvariantsHold(vertexRun, "vertex", reasons) && ok;
+			ok = traversalInvariantsHold(meshRun, "mesh", reasons) && ok;
+			requireCheck(tally.coverageMismatch == 0, "coverageMismatch", ok, reasons);
+			requireCheck(tally.mismatches == 0, "keyMismatchAtDifferentDepth", ok, reasons);
+			requireCheck(tally.ties * MESHEQ_TIE_LIMIT_DIVISOR <= tally.covered, "tiesAboveOnePerMille", ok, reasons);
+			requireCheck(tally.badVisibleTri == 0, "badVisibleTri", ok, reasons);
+			requireCheck(tally.badMeshTri == 0, "badMeshTri", ok, reasons);
+			requireCheck(vertexTris == meshTris, "triangleStatsDiffer", ok, reasons);
+			requireCheck(compactedTriangleSum(vertexVis) == static_cast<uint64_t>(vertexTris[1]) + vertexTris[3], "vertexCompactedArgsNotSurvivorStat", ok, reasons);
+			requireCheck(meshTriangleSum(meshVis) == static_cast<uint64_t>(meshTris[0]) + meshTris[2], "meshArgsNotCandidateStat", ok, reasons);
+			requireCheck(meshTris[1] <= meshTris[0] && meshTris[3] <= meshTris[2], "survivorsAboveCandidates", ok, reasons);
+
+			if (ok && bunny && terrain)
+			{
+				harness().meshBunnyAndTerrainPassed = true;
+			}
+			return ok ? RESULT_PASS : RESULT_FAIL;
+		}
+
+		std::vector<framePlan> meshEquivalenceFrames(const cameraPose& pose, size_t variant)
+		{
+			std::vector<framePlan> frames;
+			const switches base = variant == 0 ? switches{} : hzbOff();
+			for (const culldebug::geometryPath path : { culldebug::geometryPath::vertex, culldebug::geometryPath::mesh })
+			{
+				switches settle = base;
+				settle.forcePath = path;
+				for (uint i = 0; i < MESHEQ_SETTLE_FRAMES; ++i)
+				{
+					frames.push_back({ pose, settle });
+				}
+				switches captured = capturing(settle);
+				captured.captureVisBuffer = true;
+				frames.push_back({ pose, captured });
+			}
+			return frames;
+		}
+
+		void finishMeshEquivalence()
+		{
+			const harnessState& state = harness();
+			const std::string head = std::format("MESHEQ SUMMARY runs={} passed={} bunnyAndTerrainPassed={}", state.meshRunsEvaluated, state.meshRunsPassed,
+				state.meshBunnyAndTerrainPassed ? 1 : 0);
+			if (state.meshRunsEvaluated == 0 || state.meshRunsPassed != state.meshRunsEvaluated)
+			{
+				reportResult(head + " reason=notEveryPoseAndVariantPassed", RESULT_SETUP_ERROR);
+				return;
+			}
+			if (!state.meshBunnyAndTerrainPassed)
+			{
+				reportResult(head + " reason=noPassingPoseCoversBunnyAndTerrain", RESULT_SETUP_ERROR);
+				return;
+			}
+			logLine(head);
+		}
+
+		void scheduleMeshEquivalenceStep(size_t step)
+		{
+			const size_t poseCount = harness().meshPoses.size();
+			if (step >= poseCount * MESHEQ_VARIANT_NAMES.size())
+			{
+				finishMeshEquivalence();
+				return;
+			}
+			const size_t poseIndex = step / MESHEQ_VARIANT_NAMES.size();
+			const size_t variant = step % MESHEQ_VARIANT_NAMES.size();
+			scheduleRun(meshEquivalenceFrames(harness().meshPoses[poseIndex], variant), [step, poseIndex, variant](const std::vector<frameCapture>& captures, bool poseOk)
+				{
+					const std::string head = std::format("MESHEQ pose={} variant={}", poseIndex, MESHEQ_VARIANT_NAMES[variant]);
+					++harness().meshRunsEvaluated;
+					if (!poseOk || captures.size() != 2)
+					{
+						reportResult(std::format("{} poseOk={} captures={}", head, poseOk ? 1 : 0, captures.size()), RESULT_SETUP_ERROR);
+					}
+					else
+					{
+						std::string details;
+						std::string reasons;
+						const RESULT result = evaluateMeshEquivalence(variant, captures[0], captures[1], details, reasons);
+						if (result == RESULT_PASS)
+						{
+							++harness().meshRunsPassed;
+						}
+						reportResult(std::format("{} {}{}", head, details, reasonsSuffix(reasons)), result);
+					}
+					scheduleMeshEquivalenceStep(step + 1);
+				});
+		}
+
+		void collectMeshEquivalencePoses()
+		{
+			std::vector<cameraPose>& poses = harness().meshPoses;
+			poses.clear();
+			for (const float poseZ : T1_POSE_Z)
+			{
+				poses.push_back(t1Pose(poseZ));
+			}
+			if (rolesResolved())
+			{
+				poses.push_back(t2aPair(T2A_DISTANCES.front()).b);
+			}
+			if (harness().roles.hasTarget)
+			{
+				const DirectX::XMFLOAT3& target = harness().roles.targetPosition;
+				const DirectX::XMFLOAT3 overview = { target.x + MESHEQ_OVERVIEW_OFFSET.x, target.y + MESHEQ_OVERVIEW_OFFSET.y, target.z + MESHEQ_OVERVIEW_OFFSET.z };
+				poses.push_back({ overview, directionBetween(overview, target) });
+			}
+		}
+
+		void startMeshEquivalence()
+		{
+			if (!e_globRenderer.isMeshShaderAvailable())
+			{
+				reportResult("MESHEQ reason=meshShaderUnavailable", RESULT_SETUP_NOT_MET);
+				return;
+			}
+			if (render::getpipelinestate(render::PSO_VISBUFFERMESH) == nullptr)
+			{
+				reportResult("MESHEQ reason=meshPipelineStateMissing", RESULT_SETUP_NOT_MET);
+				return;
+			}
+			harness().meshRunsEvaluated = 0;
+			harness().meshRunsPassed = 0;
+			harness().meshBunnyAndTerrainPassed = false;
+			collectMeshEquivalencePoses();
+			logLine(std::format("MESHEQ poses={} variants={} rolesResolved={}", harness().meshPoses.size(), MESHEQ_VARIANT_NAMES.size(), rolesResolved() ? 1 : 0));
+			scheduleMeshEquivalenceStep(0);
+		}
+#else
+		void startMeshEquivalence()
+		{
+			reportResult("MESHEQ reason=engineBuiltWithoutMeshShaders", RESULT_SETUP_NOT_MET);
+		}
+#endif // ENGINE_USE_MS
+
 		void startSelectedMode()
 		{
 			const std::string& modeName = harness().modeName;
@@ -2042,6 +2476,11 @@ namespace culltest
 			if (modeName == BASELINE_COMPARE_MODE)
 			{
 				startBaselineCompare();
+				return;
+			}
+			if (modeName == MESH_EQUIVALENCE_MODE)
+			{
+				startMeshEquivalence();
 				return;
 			}
 			reportResult(std::format("MODE unsupported={}", modeName), RESULT_SETUP_ERROR);
