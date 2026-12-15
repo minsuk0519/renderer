@@ -3,6 +3,7 @@
 #include "include\math.hlsli"
 #if ENGINE_USE_MS
 #include "include\tricull.hlsli"
+#include "include\culling.hlsli"
 #endif // ENGINE_USE_MS
 
 #define GBUFFER_RECORD_THREAD_NUM 32
@@ -280,8 +281,7 @@ struct gbufferTriangle
 {
     float3 worldPos[3];
     float3 worldNormal[3];
-    float2 screenPos[3];
-    float  invW[3];
+    float4 clipPos[3];
 };
 
 void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint objID,
@@ -321,62 +321,34 @@ void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint 
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, localPos);
         tri.worldPos[c] = worldPos;
 
-        float3 scaledNorm;
-        scaledNorm.x = localNorm.x * view.scale.x;
-        scaledNorm.y = localNorm.y * view.scale.y;
-        scaledNorm.z = localNorm.z * view.scale.z;
-        tri.worldNormal[c] = normalize(quatRotate(view.rotation, scaledNorm));
+        tri.worldNormal[c] = normalize(quatRotate(view.rotation, localNorm / view.scale));
 
-        float4 clipPos = mul(proj.viewProj, float4(worldPos, 1.0f));
-
-        tri.invW[c] = 1.0f / max(clipPos.w, 1e-6f);
-
-        float3 ndc = clipPos.xyz * tri.invW[c];
-
-        tri.screenPos[c] = float2((ndc.x * 0.5f + 0.5f) * (float)screenWidth,
-                                  (0.5f - ndc.y * 0.5f) * (float)screenHeight);
+        tri.clipPos[c] = mul(proj.viewProj, float4(worldPos, 1.0f));
     }
 }
 
 struct gbufferBary
 {
-    float3 screenBary;
     float3 perspBary;
-    float3 dBaryDx;
-    float3 dBaryDy;
     bool   valid;
 };
 
 void computeGbufferBary(gbufferTriangle tri, float2 pixelCentre, out gbufferBary bary)
 {
-    float2 e1 = tri.screenPos[1] - tri.screenPos[0];
-    float2 e2 = tri.screenPos[2] - tri.screenPos[0];
-    float2 ep = pixelCentre      - tri.screenPos[0];
+    float2 ndc = float2(pixelCentre.x / (float)screenWidth * 2.0f - 1.0f,
+                        1.0f - pixelCentre.y / (float)screenHeight * 2.0f);
 
-    float det = e1.x * e2.y - e2.x * e1.y;
+    float2 d0 = tri.clipPos[0].xy - ndc * tri.clipPos[0].w;
+    float2 d1 = tri.clipPos[1].xy - ndc * tri.clipPos[1].w;
+    float2 d2 = tri.clipPos[2].xy - ndc * tri.clipPos[2].w;
 
-    bary.valid = abs(det) > 1e-9f;
+    float3 edges = float3(d1.x * d2.y - d2.x * d1.y,
+                          d2.x * d0.y - d0.x * d2.y,
+                          d0.x * d1.y - d1.x * d0.y);
+    float edgeSum = edges.x + edges.y + edges.z;
 
-    float invDet = bary.valid ? (1.0f / det) : 0.0f;
-
-    float b1 = (ep.x * e2.y - e2.x * ep.y) * invDet;
-    float b2 = (e1.x * ep.y - ep.x * e1.y) * invDet;
-
-    bary.screenBary = bary.valid ? float3(1.0f - b1 - b2, b1, b2)
-                                 : float3(1.0f, 0.0f, 0.0f);
-
-    float db1dx =  e2.y * invDet;
-    float db1dy = -e2.x * invDet;
-    float db2dx = -e1.y * invDet;
-    float db2dy =  e1.x * invDet;
-
-    bary.dBaryDx = float3(-(db1dx + db2dx), db1dx, db2dx);
-    bary.dBaryDy = float3(-(db1dy + db2dy), db1dy, db2dy);
-
-    float3 pw    = bary.screenBary * float3(tri.invW[0], tri.invW[1], tri.invW[2]);
-    float  pwSum = pw.x + pw.y + pw.z;
-
-    bary.perspBary = (abs(pwSum) > 1e-12f) ? (pw / pwSum) : bary.screenBary;
+    bary.valid = abs(edgeSum) > 0.0f;
+    bary.perspBary = bary.valid ? edges / edgeSum : float3(1.0f, 0.0f, 0.0f);
 }
 
 [numthreads(GBUFFER_RECORD_THREAD_NUM, 1, 1)]
@@ -440,11 +412,20 @@ void visBuffer_gbuffer_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThrea
         gbufferNormal[pixel]   = encodeOct(normalize(worldNormal));
     }
 }
-struct visBufferPSInput
+struct visBufferVertex
 {
     float4 position : SV_POSITION;
+};
+
+struct visBufferPrimitive
+{
     nointerpolation uint visID : VISID;
-    nointerpolation uint clusterSlot : CLUSTERSLOT;
+};
+
+struct visBufferPSInput
+{
+    visBufferVertex vert;
+    visBufferPrimitive prim;
 };
 
 struct visBufferPSOutput
@@ -482,15 +463,13 @@ visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_I
 
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
 
-        result.position    = mul(proj.viewProj, float4(worldPos, 1.0f));
-        result.visID       = encodeVisID(clusterSlot, vertexID / 3);
-        result.clusterSlot = clusterSlot;
+        result.vert.position = mul(proj.viewProj, float4(worldPos, 1.0f));
+        result.prim.visID    = encodeVisID(clusterSlot, vertexID / 3);
     }
     else
     {
-        result.position    = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        result.visID       = 0;
-        result.clusterSlot = 0;
+        result.vert.position = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        result.prim.visID    = 0;
     }
 
     return result;
@@ -500,58 +479,16 @@ visBufferPSOutput visBuffer_ps(visBufferPSInput input)
 {
     visBufferPSOutput result;
 
-    result.debugID = input.clusterSlot + 1;
-    result.visID   = input.visID;
+    uint clusterSlot, localTri;
+    decodeVisID(input.prim.visID, clusterSlot, localTri);
+
+    result.debugID = clusterSlot + 1;
+    result.visID   = input.prim.visID;
 
     return result;
 }
 
 #if ENGINE_USE_MS
-struct visBufferMSVertex
-{
-    float4 position : SV_POSITION;
-};
-
-struct visBufferMSPrimitive
-{
-    nointerpolation uint visID : VISID;
-    nointerpolation uint clusterSlot : CLUSTERSLOT;
-};
-
-struct visMeshCluster
-{
-    uint clusterSlot;
-    uint indexOffset;
-    uint triangleCount;
-    uint packedID;
-    bool valid;
-};
-
-visMeshCluster loadVisMeshCluster(uint dispatchIndex)
-{
-    visMeshCluster cluster;
-    cluster.clusterSlot = 0;
-    cluster.indexOffset = 0;
-    cluster.triangleCount = 0;
-    cluster.packedID = 0;
-    cluster.valid = false;
-
-    uint slot = clusterIndirection.Load(dispatchIndex * 4);
-
-    if (slot < MAX_CLUSTERS)
-    {
-        uint3 rec = clusterArgs.Load3(slot * 12);
-
-        cluster.valid = true;
-        cluster.clusterSlot = slot;
-        cluster.indexOffset = rec.x;
-        cluster.triangleCount = min(min(rec.y, MESH_MS_MAX_VERTICES) / 3, MESH_MS_MAX_PRIMITIVES);
-        cluster.packedID = rec.z;
-    }
-
-    return cluster;
-}
-
 struct visMeshPayload
 {
     uint clusterSlot;
@@ -569,8 +506,15 @@ void rasterizer_ts(
     uint3 groupID : SV_GroupID,
     uint threadID : SV_GroupIndex)
 {
-    visMeshCluster cluster = loadVisMeshCluster(groupID.x);
-    uint triCount = cluster.valid ? cluster.triangleCount : 0;
+    uint clusterSlot = clusterIndirection.Load(groupID.x * 4);
+
+    uint3 rec = uint3(0, 0, 0);
+    if (clusterSlot < MAX_CLUSTERS)
+    {
+        rec = clusterArgs.Load3(clusterSlot * 12);
+    }
+
+    uint triCount = clusterTriangleCount(rec);
 
     if (threadID == 0)
     {
@@ -580,38 +524,7 @@ void rasterizer_ts(
 
     GroupMemoryBarrierWithGroupSync();
 
-    bool survives = false;
-
-    [branch]
-    if (threadID < triCount)
-    {
-        uint objID, meshIndex, lod;
-        decodePackedID(cluster.packedID, objID, meshIndex, lod);
-
-        meshInfo mesh;
-        getMeshInfo(meshIndex, mesh);
-
-        viewInfo view;
-        getViewInfo(objID, view);
-
-        float4 clip[3];
-
-        [unroll]
-        for (uint i = 0; i < 3; ++i)
-        {
-            uint vertexIndex;
-            getVertexIndex(cluster.indexOffset + threadID * 3 + i, vertexIndex);
-
-            float3 position;
-            getVertex(mesh.vertexOffset + vertexIndex, position);
-
-            float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
-
-            clip[i] = mul(proj.viewProj, float4(worldPos, 1.0f));
-        }
-
-        survives = clusterTriangleSurvives(clip[0], clip[1], clip[2], triCullEnable);
-    }
+    bool survives = clusterTriangleVisible(rec, threadID, triCullEnable);
 
     if (survives)
     {
@@ -630,9 +543,9 @@ void rasterizer_ts(
 
     if (threadID == 0)
     {
-        meshPayload.clusterSlot = cluster.clusterSlot;
-        meshPayload.indexOffset = cluster.indexOffset;
-        meshPayload.packedID = cluster.packedID;
+        meshPayload.clusterSlot = clusterSlot;
+        meshPayload.indexOffset = rec.x;
+        meshPayload.packedID = rec.z;
         meshPayload.triMask = uint2(gsTriMaskLow, gsTriMaskHigh);
 
 #if CULL_STATS
@@ -660,9 +573,9 @@ void rasterizer_ts(
 void visBuffer_ms(
     uint threadID : SV_GroupIndex,
     in payload visMeshPayload payload,
-    out vertices visBufferMSVertex verts[MESH_MS_MAX_VERTICES],
+    out vertices visBufferVertex verts[MESH_MS_MAX_VERTICES],
     out indices uint3 tris[MESH_MS_MAX_PRIMITIVES],
-    out primitives visBufferMSPrimitive prims[MESH_MS_MAX_PRIMITIVES])
+    out primitives visBufferPrimitive prims[MESH_MS_MAX_PRIMITIVES])
 {
     uint survivorCount = payload.clusterSlot < MAX_CLUSTERS ? countbits(payload.triMask.x) + countbits(payload.triMask.y) : 0;
 
@@ -678,32 +591,17 @@ void visBuffer_ms(
     {
         uint outTri = (word == 0 ? 0 : countbits(payload.triMask.x)) + countbits(maskWord & ((1u << bit) - 1u));
 
-        uint objID, meshIndex, lod;
-        decodePackedID(payload.packedID, objID, meshIndex, lod);
-
-        meshInfo mesh;
-        getMeshInfo(meshIndex, mesh);
-
-        viewInfo view;
-        getViewInfo(objID, view);
+        float4 clip[3];
+        getClusterTriangleClip(payload.packedID, payload.indexOffset + threadID * 3, clip);
 
         [unroll]
         for (uint i = 0; i < 3; ++i)
         {
-            uint vertexIndex;
-            getVertexIndex(payload.indexOffset + threadID * 3 + i, vertexIndex);
-
-            float3 position;
-            getVertex(mesh.vertexOffset + vertexIndex, position);
-
-            float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
-
-            verts[outTri * 3 + i].position = mul(proj.viewProj, float4(worldPos, 1.0f));
+            verts[outTri * 3 + i].position = clip[i];
         }
 
         tris[outTri] = uint3(outTri * 3, outTri * 3 + 1, outTri * 3 + 2);
         prims[outTri].visID = encodeVisID(payload.clusterSlot, threadID);
-        prims[outTri].clusterSlot = payload.clusterSlot;
     }
 }
 #endif // ENGINE_USE_MS
