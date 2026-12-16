@@ -119,6 +119,7 @@
     <ClInclude Include="include\render\pipelinestate.hpp" />
     <ClInclude Include="include\render\renderer.hpp" />
     <ClInclude Include="include\render\render_UB.hpp" />
+    <ClInclude Include="include\render\meshlet.hpp" />
     <ClInclude Include="include\render\render_debug.hpp" />
     <ClInclude Include="include\render\cull_debug.hpp" />
     <ClInclude Include="include\render\render_eventResource.hpp" />
@@ -168,6 +169,7 @@
     <ClCompile Include="src\render\pipelinestate.cpp" />
     <ClCompile Include="src\render\renderer.cpp" />
     <ClCompile Include="src\render\render_UB.cpp" />
+    <ClCompile Include="src\render\meshlet.cpp" />
     <ClCompile Include="src\render\rootsignature.cpp" />
     <ClCompile Include="src\render\shader.cpp" />
     <ClCompile Include="src\render\transform.cpp" />

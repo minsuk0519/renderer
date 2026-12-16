@@ -128,6 +128,9 @@
     <ClInclude Include="include\render\render_UB.hpp">
       <Filter>render</Filter>
     </ClInclude>
+    <ClInclude Include="include\render\meshlet.hpp">
+      <Filter>render</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\engine.cpp" />
@@ -231,6 +234,9 @@
       <Filter>system</Filter>
     </ClCompile>
     <ClCompile Include="src\render\render_UB.cpp">
+      <Filter>render</Filter>
+    </ClCompile>
+    <ClCompile Include="src\render\meshlet.cpp">
       <Filter>render</Filter>
     </ClCompile>
   </ItemGroup>

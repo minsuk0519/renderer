@@ -3,6 +3,7 @@
 #include <render/renderer.hpp>
 #include <render/framebuffer.hpp>
 #include <render/shader_defines.hpp>
+#include <system/logger.hpp>
 
 #include <array>
 #include <cmath>
@@ -165,16 +166,60 @@ namespace msh
         return true;
 	}
 
-    meshData* setUpTerrain(uint iNum)
+    std::vector<uint> terrainGridIndices()
+    {
+        constexpr uint TILE_SQUARES = 8;
+        constexpr uint TILES_PER_AXIS = TERRAIN_GRID_SQUARES / TILE_SQUARES;
+        const size_t indexCount = static_cast<size_t>(TERRAIN_GRID_SQUARES) * TERRAIN_GRID_SQUARES * 6;
+        std::vector<uint> indices(indexCount, 0u);
+
+        const auto gridIndex = [](const uint u, const uint v) -> uint
+        {
+            return u + v * TERRAIN_GRID_VERTICES;
+        };
+
+        for (uint gy = 0; gy < TILES_PER_AXIS; ++gy)
+        {
+            for (uint gx = 0; gx < TILES_PER_AXIS; ++gx)
+            {
+                for (uint ty = 0; ty < TILE_SQUARES; ++ty)
+                {
+                    for (uint tx = 0; tx < TILE_SQUARES; ++tx)
+                    {
+                        const uint square = tx + ty * TILE_SQUARES + TILE_SQUARES * TILE_SQUARES * gx + gy * TERRAIN_GRID_SQUARES * TILE_SQUARES;
+                        const uint u = gx * TILE_SQUARES + tx;
+                        const uint v = gy * TILE_SQUARES + ty;
+                        const size_t first = static_cast<size_t>(square) * 6;
+                        TC_ASSERT(first + 5 < indices.size());
+
+                        indices[first + 0] = gridIndex(u, v);
+                        indices[first + 1] = gridIndex(u, v + 1);
+                        indices[first + 2] = gridIndex(u + 1, v);
+                        indices[first + 3] = gridIndex(u + 1, v);
+                        indices[first + 4] = gridIndex(u, v + 1);
+                        indices[first + 5] = gridIndex(u + 1, v + 1);
+                    }
+                }
+            }
+        }
+        return indices;
+    }
+
+    meshData* setUpTerrain()
     {
         mesh* newData = new mesh(MESH_TERRAIN);
         meshData* newMeshData = new meshData();
 
+        const std::vector<uint> indices = terrainGridIndices();
+        const uint indexCount = static_cast<uint>(indices.size());
+        TC_ASSERT(indexCount % TERRAIN_CLUSTER_INDEX_COUNT == 0);
+        const uint clusterCount = indexCount / TERRAIN_CLUSTER_INDEX_COUNT;
+
         newMeshData->lodNum = 1;
-        newMeshData->lodData.push_back(lodInfos(8192, iNum));
-        for (uint i = 0; i < 8192; ++i)
+        newMeshData->lodData.push_back(lodInfos(clusterCount, indexCount));
+        for (uint i = 0; i < clusterCount; ++i)
         {
-            newMeshData->lodData[0].indexSize.push_back(192);
+            newMeshData->lodData[0].indexSize.push_back(TERRAIN_CLUSTER_INDEX_COUNT);
         }
 
         newMeshData->boundData.halfExtent[msh::AXIS_X] = TERRAIN_HALF_EXTENT[AXIS_X];
@@ -182,6 +227,8 @@ namespace msh
         newMeshData->boundData.halfExtent[msh::AXIS_Z] = TERRAIN_HALF_EXTENT[AXIS_Z];
 
         newMeshData->boundData.radius = 256.0f;
+
+        meshlet::encodeMeshStreams(*newMeshData, indices, TERRAIN_GRID_VERTICES * TERRAIN_GRID_VERTICES, newMeshData->meshlets);
 
         newData->init(newMeshData);
 
@@ -403,8 +450,9 @@ meshData* mesh::getData() const
 //TODO : move this to renderer
 void mesh::draw(const Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList)
 {
-    if (data)
+    if (data == nullptr || data->lodData.empty() || data->lodData[0].clusterNum == 0)
     {
-        cmdList->DrawInstanced(data->lodData[0].totalIndicesCount, 1, 0, 0);
+        return;
     }
+    cmdList->DrawInstanced(3 * THREADS_NUM_CLUSTERS, data->lodData[0].clusterNum, 0, 0);
 }

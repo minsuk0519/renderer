@@ -18,7 +18,6 @@ constexpr uint BUFFER_ID_INVALID = 0xFFFFFFFFu;
 
 
 #define UVB_MAX_SIZE		402653184
-#define UIB_MAX_SIZE		251658240
 #define VERTEXID_MAX_SIZE	402653184
 
 #define DRAW_PASS_NUM	2
@@ -51,6 +50,11 @@ static_assert(MESH_MS_MAX_PRIMITIVES <= 64, "the survivor triangle mask is 64 bi
 constexpr uint MAX_MESHES = 16;
 constexpr uint MAX_MESHES_LOD = 128;
 constexpr uint MAX_MESHES_CLUSTERS = 8096;
+
+constexpr uint COPYING_GPU_BUFFER_SIZE = 262144 * 8;
+constexpr uint MESHLET_HEADER_MAX_SIZE = MAX_OBJECTS * MAX_MESHES_CLUSTERS * 16;
+constexpr uint MESHLET_VERTEX_TABLE_MAX_SIZE = 125829120;
+constexpr uint MESHLET_TRIANGLE_MAX_SIZE = 62914560;
 
 constexpr uint MAX_LODS = 8;
 

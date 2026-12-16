@@ -20,6 +20,7 @@
 #include <utility>
 #include <cstddef>
 #include <limits>
+#include <span>
 #include <string_view>
 
 #include <d3d12.h>
@@ -1200,9 +1201,6 @@ namespace buf
         {
             norm = nullptr;
         }
-        buffer* idx = e_globBufAllocator.alloc(reinterpret_cast<char*>(indices.data()), static_cast<uint>(sizeof(uint) * indices.size()), 1,
-            GBF_NONE, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
-
         //TODO : not support now
         //meshdata->idxLine = createIndexBuffer(result.shapes[0].lines.indices.data(), static_cast<uint>(sizeof(uint) * result.shapes[0].lines.indices.size()));
 
@@ -1211,7 +1209,9 @@ namespace buf
             return;
         }
 
-        e_globRenderer.uploadMeshToUB(vbs, norm, idx, meshdata, id, 0);
+        meshlet::encodeMeshStreams(*meshdata, indices, static_cast<uint>(result.attributes.positions.size() / 3), meshdata->meshlets);
+
+        e_globRenderer.uploadMeshToUB(vbs, norm, meshdata, id, 0);
     }
 
     void uploadLoadedMesh(meshData* meshdata, float* p, float* n, uint* i, uint vNum, uint iNum, uint id)
@@ -1220,10 +1220,10 @@ namespace buf
             buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
         buffer* norm = e_globBufAllocator.alloc(reinterpret_cast<char*>(n), static_cast<uint>(sizeof(float) * 3 * vNum), 3,
             buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
-        buffer* idx = e_globBufAllocator.alloc(reinterpret_cast<char*>(i), static_cast<uint>(sizeof(uint) * iNum), 1,
-            buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
 
-        e_globRenderer.uploadMeshToUB(vbs, norm, idx, meshdata, id, 0);
+        meshlet::encodeMeshStreams(*meshdata, std::span<const uint>(i, iNum), vNum, meshdata->meshlets);
+
+        e_globRenderer.uploadMeshToUB(vbs, norm, meshdata, id, 0);
     }
 
     buffer* loadTextureFromFile(const std::wstring& filename, bool mip)
