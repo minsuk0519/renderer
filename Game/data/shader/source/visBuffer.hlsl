@@ -29,11 +29,6 @@ cbuffer cb_gbufferMaterial : register(b0)
 }
 
 #if ENGINE_USE_MS
-cbuffer cb_visResolve : register(b1)
-{
-    uint visResolveMeshPath;
-};
-
 cbuffer cb_rasterDebug : register(b2)
 {
     uint triCullEnable;
@@ -293,30 +288,18 @@ void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint 
     viewInfo view;
     getViewInfo(objID, view);
 
-#if ENGINE_USE_MS
-    uint triStart = 0;
-    if (visResolveMeshPath != 0)
-    {
-        triStart = clusterArgs.Load(clusterSlot * 12) + localTri * 3;
-    }
-    else
-    {
-        triStart = visibleTris.Load((clusterSlot * 64 + localTri) * 4);
-    }
-#else
-    uint triStart = visibleTris.Load((clusterSlot * 64 + localTri) * 4);
-#endif // ENGINE_USE_MS
+    meshletHeader header = loadMeshletHeader(meshletHeaders, clusterArgs.Load(clusterSlot * 12));
+    uint3 corners = loadMeshletTriangle(meshletTriangles, header, localTri);
 
     [unroll]
     for (uint c = 0; c < 3; ++c)
     {
-        uint vertexIndex;
-        getVertexIndex(triStart + c, vertexIndex);
+        uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, corners[c]);
 
         float3 localPos;
-        getVertex(mesh.vertexOffset + vertexIndex, localPos);
+        getVertex(mesh.vertexOffset + sourceVertex, localPos);
         float3 localNorm;
-        getNormal(mesh.vertexOffset + vertexIndex, localNorm);
+        getNormal(mesh.vertexOffset + sourceVertex, localNorm);
 
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, localPos);
         tri.worldPos[c] = worldPos;
@@ -440,8 +423,8 @@ visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_I
 
     uint clusterSlot = clusterIndirection.Load(clusterID * 4);
 
-    uint indexSize = clusterArgs.Load((clusterSlot * 3 + 1) * 4);
-    uint packedID  = clusterArgs.Load((clusterSlot * 3 + 2) * 4);
+    uint3 rec = clusterArgs.Load3(clusterSlot * 12);
+    uint packedID = rec.z;
 
     uint objID, meshIndex, lod;
     decodePackedID(packedID, objID, meshIndex, lod);
@@ -449,14 +432,15 @@ visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_I
     meshInfo mesh;
     getMeshInfo(meshIndex, mesh);
 
-    if (vertexID < indexSize)
+    if (vertexID < rec.y * 3)
     {
-        uint triStart = visibleTris.Load((clusterSlot * 64 + (vertexID / 3)) * 4);
-        uint vertexIndex;
-        getVertexIndex(triStart + (vertexID % 3), vertexIndex);
+        uint localTri = visibleTris.Load((clusterSlot * 64 + (vertexID / 3)) * 4);
+        meshletHeader header = loadMeshletHeader(meshletHeaders, rec.x);
+        uint3 corners = loadMeshletTriangle(meshletTriangles, header, localTri);
+        uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, corners[vertexID % 3]);
 
         float3 position;
-        getVertex(mesh.vertexOffset + vertexIndex, position);
+        getVertex(mesh.vertexOffset + sourceVertex, position);
 
         viewInfo view;
         getViewInfo(objID, view);
@@ -464,7 +448,7 @@ visBufferPSInput visBuffer_vs(uint vertexID : SV_VertexID, uint clusterID : SV_I
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
 
         result.vert.position = mul(proj.viewProj, float4(worldPos, 1.0f));
-        result.prim.visID    = encodeVisID(clusterSlot, vertexID / 3);
+        result.prim.visID    = encodeVisID(clusterSlot, localTri);
     }
     else
     {
@@ -492,7 +476,7 @@ visBufferPSOutput visBuffer_ps(visBufferPSInput input)
 struct visMeshPayload
 {
     uint clusterSlot;
-    uint indexOffset;
+    uint globalClusterIndex;
     uint packedID;
     uint2 triMask;
 };
@@ -544,7 +528,7 @@ void rasterizer_ts(
     if (threadID == 0)
     {
         meshPayload.clusterSlot = clusterSlot;
-        meshPayload.indexOffset = rec.x;
+        meshPayload.globalClusterIndex = rec.x;
         meshPayload.packedID = rec.z;
         meshPayload.triMask = uint2(gsTriMaskLow, gsTriMaskHigh);
 
@@ -591,8 +575,10 @@ void visBuffer_ms(
     {
         uint outTri = (word == 0 ? 0 : countbits(payload.triMask.x)) + countbits(maskWord & ((1u << bit) - 1u));
 
+        meshletHeader header = loadMeshletHeader(meshletHeaders, payload.globalClusterIndex);
+
         float4 clip[3];
-        getClusterTriangleClip(payload.packedID, payload.indexOffset + threadID * 3, clip);
+        getClusterTriangleClip(payload.packedID, header, threadID, clip);
 
         [unroll]
         for (uint i = 0; i < 3; ++i)

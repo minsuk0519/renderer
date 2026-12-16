@@ -8,15 +8,16 @@ RWByteAddressBuffer outDebugData : register(u63);
 
 ///srv 63 - 48 will be occupied for global buffers
 ByteAddressBuffer UVB : register(t63);
-ByteAddressBuffer UIB : register(t62);
+ByteAddressBuffer meshletTriangles : register(t62);
 
 ByteAddressBuffer meshInfos : register(t61);
 ByteAddressBuffer lodInfos : register(t60);
-ByteAddressBuffer clusterInfos : register(t59);
+ByteAddressBuffer meshletHeaders : register(t59);
 ByteAddressBuffer clusterBounds : register(t58);
 ByteAddressBuffer viewInfos : register(t57);
 ByteAddressBuffer materialInfos : register(t56);
 ByteAddressBuffer clusterLodSelects : register(t55);
+ByteAddressBuffer meshletVertices : register(t53);
 ByteAddressBuffer dagBvh : register(t54);
 
 cbuffer cb_cmdBuf : register(b63)

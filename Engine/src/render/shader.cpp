@@ -4,6 +4,7 @@
 #include <system/gui.hpp>
 #include <system/config.hpp>
 #include <render/shader_defines.hpp>
+#include <render/meshlet.hpp>
 
 #include <d3d12shader.h>
 #include <d3dx12.h>
@@ -163,6 +164,10 @@ namespace shaders
 			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_HZB_OCCLUDED", culltestcapture::FLAG_HZB_OCCLUDED));
 			defines.push_back(makeShaderDefine(L"CULL_TEST_FLAG_FRUSTUM_CULLED", culltestcapture::FLAG_FRUSTUM_CULLED));
 #endif // #if ENGINE_DEBUG_CULLTEST
+			defines.push_back(makeShaderDefine(L"MESHLET_DELTA_BITS", meshlet::DELTA_BITS));
+			defines.push_back(makeShaderDefine(L"MESHLET_BASE_BITS", meshlet::BASE_BITS));
+			defines.push_back(makeShaderDefine(L"MESHLET_TRIANGLE_BITS", meshlet::TRIANGLE_BITS));
+			defines.push_back(makeShaderDefine(L"MESHLET_TRIANGLES_PER_DWORD", meshlet::TRIANGLES_PER_DWORD));
 #if ENGINE_USE_MS
 			defines.push_back(makeShaderDefine(L"MESH_MS_THREADS", MESH_MS_THREADS));
 			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_PRIMITIVES", MESH_MS_MAX_PRIMITIVES));

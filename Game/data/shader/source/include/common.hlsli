@@ -1,9 +1,5 @@
 #include "globalbuffers.hlsli"
-
-void getVertexIndex(uint index, out uint ID)
-{
-    ID = UIB.Load(index * BUFFER_ELEMENT_SIZE);
-}
+#include "include\meshlet.hlsli"
 
 void getVertex(uint index, out float3 vertex)
 {
@@ -73,22 +69,6 @@ void getLODInfo(uint index, out lodInfo result)
     result.clusterCount = data.x;
     result.clusterOffset = data.y;
     result.indexSize = data.z;
-}
-
-void getClusterInfoFromBuffer(ByteAddressBuffer buffer, uint index, out clusterInfo result)
-{
-    uint3 data = buffer.Load3(CLUSTERINFO_STRUCT_SIZE * index);
-
-    result.indexSize = data.x;
-    result.indexOffset = data.y;
-}
-
-void getClusterInfo(uint index, out clusterInfo result)
-{
-    uint3 data = clusterInfos.Load3(CLUSTERINFO_STRUCT_SIZE * index);
-
-    result.indexSize = data.x;
-    result.indexOffset = data.y;
 }
 
 void getClusterBoundFromBuffer(ByteAddressBuffer buffer, uint index, out clusterBound result)

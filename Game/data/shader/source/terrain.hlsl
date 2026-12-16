@@ -2,7 +2,6 @@
 
 RWByteAddressBuffer vertOut : register(u0);
 RWByteAddressBuffer normOut : register(u1);
-RWByteAddressBuffer indexOut : register(u2);
 
 ByteAddressBuffer noiseMap : register(t0);
 
@@ -100,21 +99,4 @@ void genTerrainVert_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadI
 
 		normOut.Store3(index * 4 * 3, asuint(normalize(accumNorm)));
 	} 
-}
-
-[numthreads(THREADS_X, THREADS_Y, 1)]
-void genTerrainIndex_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint threadID : SV_GroupIndex )
-{
-	uint squareIndex = gtid.x + gtid.y * THREADS_X + THREADS_X * THREADS_Y * groupID.x + groupID.y * (NOISE_WIDTH - 1) * THREADS_Y;
-
-	uint baseU = groupID.x * (THREADS_X) + gtid.x;
-	uint baseV = groupID.y * (THREADS_Y) + gtid.y;
-
-	uint index = getIndex(baseU, baseV);
-	uint indexBottomRight = getIndex(baseU + 1, baseV + 1);
-	uint indexBottomLeft = getIndex(baseU, baseV + 1);
-	uint indexTopRight = getIndex(baseU + 1, baseV);
-
-	indexOut.Store3(((squareIndex) * 2 + 0) * 4 * 3, uint3(index, indexBottomLeft, indexTopRight));
-	indexOut.Store3(((squareIndex) * 2 + 1) * 4 * 3, uint3(indexTopRight, indexBottomLeft, indexBottomRight));
 }

@@ -29,27 +29,32 @@ cbuffer cb_wireframeMeshID : register(b0)
     uint meshIndex;
 };
 
-PSInput wireframeMeshView_vs(uint vertexID : SV_VertexID)
+PSInput wireframeMeshView_vs(uint vertexID : SV_VertexID, uint clusterID : SV_InstanceID)
 {
     PSInput result;
 
     meshInfo mesh;
     getMeshInfo(meshIndex, mesh);
 
-    //lod 0 clusterindex 0
     lodInfo lod;
     getLODInfo(mesh.lodOffset, lod);
 
-    clusterInfo clusters;
-    getClusterInfo(lod.clusterOffset, clusters);
+    meshletHeader header = loadMeshletHeader(meshletHeaders, lod.clusterOffset + clusterID);
+    uint triangleVertexCount = header.triangleCount * 3;
+    if (triangleVertexCount == 0)
+    {
+        result.position = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return result;
+    }
 
     uint vertexOffset = mesh.vertexOffset;
 
-    uint vertexIndex;
-    getVertexIndex(clusters.indexOffset + vertexID, vertexIndex);
+    uint v = min(vertexID, triangleVertexCount - 1);
+    uint3 corners = loadMeshletTriangle(meshletTriangles, header, v / 3);
+    uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, corners[v % 3]);
 
     float3 position;
-    getVertex(vertexOffset + vertexIndex, position);
+    getVertex(vertexOffset + sourceVertex, position);
 
     //this is tricks, we will use camPos as aabb size
     float3 pos = float3(position.x / proj.camPos.x, position.y / proj.camPos.y, position.z / proj.camPos.z);

@@ -833,9 +833,6 @@ void cullClusterLane(bool valid, uint entry, bool isPost)
     uint clusterOffset = lod.clusterOffset;
     uint objID = instanceID;
 
-    uint indexSize = 0;
-    uint indexOffset = 0;
-
     clusterBound clusterbound;
     getClusterBound(clusterOffset + clusterIndex, clusterbound);
     float3 sphereCenter = clusterbound.sphereCenter;
@@ -1005,14 +1002,12 @@ void cullClusterLane(bool valid, uint entry, bool isPost)
 
     if(stored)
     {
-        clusterInfo clusters;
-        getClusterInfo(clusterOffset + clusterIndex, clusters);
-        indexSize = clusters.indexSize;
-        indexOffset = clusters.indexOffset;
+        uint globalClusterIndex = clusterOffset + clusterIndex;
+        meshletHeader header = loadMeshletHeader(meshletHeaders, globalClusterIndex);
 
         if(offset < MAX_CLUSTERS)
         {
-            outClusterArgs.Store3(offset * 4 * 3, uint3(indexOffset, indexSize, packedID));
+            outClusterArgs.Store3(offset * 4 * 3, uint3(globalClusterIndex, header.triangleCount, packedID));
             clusterIndirection.Store(localIndex * 4, offset);
         }
         else
@@ -1269,7 +1264,6 @@ void rasterizer_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
     }
 
     bool visible = clusterTriangleVisible(rec, threadID, triCullEnable);
-    uint firstIndex = rec.x + threadID * 3;
 
     //hardcoded 32: target hardware is wave32 (see gsWaveCounts comment)
     uint waveIndex = threadID.x / 32;
@@ -1285,22 +1279,22 @@ void rasterizer_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 
     GroupMemoryBarrierWithGroupSync();
 
-    uint indexTotal = gsWaveCounts[0] + gsWaveCounts[1];
+    uint visibleTotal = gsWaveCounts[0] + gsWaveCounts[1];
     uint slot = (waveIndex == 0 ? 0 : gsWaveCounts[0]) + waveLocalOffset;
 
     if (visible)
     {
-        outVisibleTris.Store((clusterSlot * CLUSTER_THREAD_NUM + slot) * 4, firstIndex);
+        outVisibleTris.Store((clusterSlot * CLUSTER_THREAD_NUM + slot) * 4, threadID);
     }
 
     if (threadID.x == 0 && groupID.x < drawCount)
     {
-        outClusterArgs.Store((clusterSlot * 3 + 1) * 4, indexTotal * 3);
+        outClusterArgs.Store((clusterSlot * 3 + 1) * 4, visibleTotal);
 
         uint prevTriCandidates;
         debugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, clusterTriangleCount(rec), prevTriCandidates);
         uint prevTriSurvivors;
-        debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, indexTotal, prevTriSurvivors);
+        debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, visibleTotal, prevTriSurvivors);
     }
 
     if(threadID.x == 0 && groupID.x == 0)

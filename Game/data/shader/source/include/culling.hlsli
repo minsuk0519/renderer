@@ -2,10 +2,10 @@
 
 uint clusterTriangleCount(uint3 clusterRecord)
 {
-    return min(clusterRecord.y / 3, CLUSTER_THREAD_NUM);
+    return min(clusterRecord.y, CLUSTER_THREAD_NUM);
 }
 
-void getClusterTriangleClip(uint packedID, uint firstIndex, out float4 clip[3])
+void getClusterTriangleClip(uint packedID, meshletHeader header, uint localTri, out float4 clip[3])
 {
     uint objID, meshIndex, lod;
     decodePackedID(packedID, objID, meshIndex, lod);
@@ -16,14 +16,15 @@ void getClusterTriangleClip(uint packedID, uint firstIndex, out float4 clip[3])
     viewInfo view;
     getViewInfo(objID, view);
 
+    uint3 corners = loadMeshletTriangle(meshletTriangles, header, localTri);
+
     [unroll]
     for (uint i = 0; i < 3; ++i)
     {
-        uint vertexIndex;
-        getVertexIndex(firstIndex + i, vertexIndex);
+        uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, corners[i]);
 
         float3 position;
-        getVertex(mesh.vertexOffset + vertexIndex, position);
+        getVertex(mesh.vertexOffset + sourceVertex, position);
 
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
 
@@ -38,8 +39,10 @@ bool clusterTriangleVisible(uint3 clusterRecord, uint localTri, uint cullEnable)
     [branch]
     if (localTri < clusterTriangleCount(clusterRecord))
     {
+        meshletHeader header = loadMeshletHeader(meshletHeaders, clusterRecord.x);
+
         float4 clip[3];
-        getClusterTriangleClip(clusterRecord.z, clusterRecord.x + localTri * 3, clip);
+        getClusterTriangleClip(clusterRecord.z, header, localTri, clip);
 
         visible = clusterTriangleSurvives(clip[0], clip[1], clip[2], cullEnable);
     }

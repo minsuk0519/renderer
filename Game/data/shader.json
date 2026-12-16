@@ -66,184 +66,166 @@
 		"shaderType":2,
 		"shaderIndex":10
 	},{
-		"shaderFile":"data/shader/source/unified.hlsl",
-		"entryPoint":"unified_cs",
-		"target":"cs_6_5",
-		"shaderType":2,
-		"shaderIndex":11
-	},{
-		"shaderFile":"data/shader/source/cmdBuffer.hlsl",
-		"entryPoint":"genCmdBuf_cs",
-		"target":"cs_6_5",
-		"shaderType":2,
-		"shaderIndex":12
-	},{
 		"shaderFile":"data/shader/source/gbuffer.hlsl",
 		"entryPoint":"gbufferIndirect_vs",
 		"target":"vs_6_5",
 		"shaderType":0,
-		"shaderIndex":13
+		"shaderIndex":11
 	},{
 		"shaderFile":"data/shader/source/wireframe.hlsl",
 		"entryPoint":"wireframeAABB_vs",
 		"target":"vs_6_5",
 		"shaderType":0,
-		"shaderIndex":14
+		"shaderIndex":12
 	},{
 		"shaderFile":"data/shader/source/wireframe.hlsl",
 		"entryPoint":"wireframeAABB_ps",
 		"target":"ps_6_5",
 		"shaderType":1,
-		"shaderIndex":15
-	},{
-		"shaderFile":"data/shader/source/terrain.hlsl",
-		"entryPoint":"genTerrainIndex_cs",
-		"target":"cs_6_5",
-		"shaderType":2,
-		"shaderIndex":16
+		"shaderIndex":13
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"fillCullQueues_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":17
+		"shaderIndex":14
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"traverse_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":18
+		"shaderIndex":15
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"initCluster_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":19
+		"shaderIndex":16
 	},{
 		"shaderFile":"data/shader/source/mipmap.hlsl",
 		"entryPoint":"genHZB_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":20
+		"shaderIndex":17
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"rasterizer_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":21
+		"shaderIndex":18
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"traversePost_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":22
+		"shaderIndex":19
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"prepPostArgs_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":23
+		"shaderIndex":20
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"traverseSeedPost_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":24
+		"shaderIndex":21
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_initMaterialCount_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":25
+		"shaderIndex":22
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_materialCount_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":26
+		"shaderIndex":23
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_materialOffset_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":27
+		"shaderIndex":24
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_pixelInfo_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":28
+		"shaderIndex":25
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_gbufferArgs_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":29
+		"shaderIndex":26
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_gbuffer_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":30
+		"shaderIndex":27
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_vs",
 		"target":"vs_6_5",
 		"shaderType":0,
-		"shaderIndex":31
+		"shaderIndex":28
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_ps",
 		"target":"ps_6_5",
 		"shaderType":1,
-		"shaderIndex":32
+		"shaderIndex":29
 	},{
 		"shaderFile":"data/shader/source/texpreview.hlsl",
 		"entryPoint":"texPreviewFloat_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":33
+		"shaderIndex":30
 	},{
 		"shaderFile":"data/shader/source/texpreview.hlsl",
 		"entryPoint":"texPreviewUint_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":34
+		"shaderIndex":31
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"instCull_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":35
+		"shaderIndex":32
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"writeRasterArgs_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":36
+		"shaderIndex":33
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"groupCull_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":37
+		"shaderIndex":34
 	},{
 		"shaderFile":"data/shader/source/culling.hlsl",
 		"entryPoint":"traverseSeed_cs",
 		"target":"cs_6_5",
 		"shaderType":2,
-		"shaderIndex":38
+		"shaderIndex":35
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"visBuffer_ms",
 		"target":"ms_6_5",
 		"shaderType":3,
-		"shaderIndex":39
+		"shaderIndex":36
 	},{
 		"shaderFile":"data/shader/source/visBuffer.hlsl",
 		"entryPoint":"rasterizer_ts",
 		"target":"as_6_5",
 		"shaderType":4,
-		"shaderIndex":40
+		"shaderIndex":37
 	}
 ]
