@@ -29,6 +29,11 @@ namespace
 
     const std::filesystem::path TRICULL_SHADER = "data/shader/source/include/tricull.hlsli";
     const std::filesystem::path CULLING_SHADER = "data/shader/source/culling.hlsl";
+    const std::filesystem::path CULLING_INCLUDE = "data/shader/source/include/culling.hlsli";
+    const std::filesystem::path MESHLET_INCLUDE = "data/shader/source/include/meshlet.hlsli";
+    const std::filesystem::path COMMON_INCLUDE = "data/shader/source/include/common.hlsli";
+    const std::filesystem::path GBUFFER_SHADER = "data/shader/source/gbuffer.hlsl";
+    const std::filesystem::path WIREFRAME_SHADER = "data/shader/source/wireframe.hlsl";
     const std::filesystem::path VISBUFFER_SHADER = "data/shader/source/visBuffer.hlsl";
     const std::filesystem::path PACKING_SHADER = "data/shader/source/include/packing.hlsli";
     const std::filesystem::path SHADER_SOURCE = "../Engine/src/render/shader.cpp";
@@ -37,6 +42,10 @@ namespace
     constexpr uint CLUSTER_INDEX_CAPACITY = 3 * THREADS_NUM_CLUSTERS;
     constexpr uint VISID_TRI_BITS = 6;
     constexpr uint VISID_CLUSTER_BITS = 18;
+    constexpr uint TRI_MASK_BITS = 64;
+    constexpr uint TRI_MASK_WORD_BITS = 32;
+    constexpr uint MESH_GROUP_THREADS = THREADS_NUM_CLUSTERS;
+    static_assert(MESH_GROUP_THREADS <= TRI_MASK_BITS, "the survivor mask holds one bit per task thread");
 
     constexpr std::string_view TRICULL_BODY =
         "boolclusterTriangleSurvives(float4clip0,float4clip1,float4clip2,uintcullEnable){"
@@ -395,18 +404,27 @@ namespace
         return clusterTriangleSurvives(triangle.clip(), cullEnable, triangle.width, triangle.height);
     }
 
-    uint meshTriangleCount(uint indexCount)
+    uint clusterTriangleCount(uint recordTriangles)
     {
-        return (std::min)((std::min)(indexCount, CLUSTER_INDEX_CAPACITY) / 3, CLUSTER_TRIANGLES);
+        return (std::min)(recordTriangles, CLUSTER_TRIANGLES);
     }
 
-    uint rasterizerValidTriangles(uint indexCount)
+    uint meshTriangleCount(uint recordTriangles)
     {
-        const uint indexSize = (std::min)(indexCount, CLUSTER_INDEX_CAPACITY);
+        return clusterTriangleCount(recordTriangles);
+    }
+
+    bool laneInCluster(uint recordTriangles, uint localTri)
+    {
+        return localTri < clusterTriangleCount(recordTriangles);
+    }
+
+    uint rasterizerValidTriangles(uint recordTriangles)
+    {
         uint valid = 0;
         for (uint t = 0; t < CLUSTER_TRIANGLES; ++t)
         {
-            if (t * 3 + 2 < indexSize)
+            if (laneInCluster(recordTriangles, t))
             {
                 ++valid;
             }
@@ -414,19 +432,17 @@ namespace
         return valid;
     }
 
-    uint rasterizerCandidateStat(uint indexCount)
+    uint rasterizerCandidateStat(uint recordTriangles)
     {
-        return (std::min)(indexCount, CLUSTER_INDEX_CAPACITY) / 3;
+        return clusterTriangleCount(recordTriangles);
     }
 
-    uint rasterizerSurvivorStat(uint indexCount, uint64_t surviveMask)
+    uint rasterizerSurvivorStat(uint recordTriangles, uint64_t surviveMask)
     {
-        const uint indexSize = (std::min)(indexCount, CLUSTER_INDEX_CAPACITY);
         uint survivors = 0;
         for (uint t = 0; t < CLUSTER_TRIANGLES; ++t)
         {
-            const bool valid = t * 3 + 2 < indexSize;
-            if (valid && ((surviveMask >> t) & 1u) != 0)
+            if (laneInCluster(recordTriangles, t) && ((surviveMask >> t) & 1u) != 0)
             {
                 ++survivors;
             }
@@ -434,39 +450,282 @@ namespace
         return survivors;
     }
 
-    struct waveStatSum
+    std::vector<uint> rasterizerCompactedOrder(uint recordTriangles, uint64_t surviveMask)
     {
-        uint candidates = 0;
-        uint survivors = 0;
-    };
-
-    waveStatSum meshShaderWaveStats(uint indexCount, uint64_t surviveMask, uint waveSize)
-    {
-        const uint triCount = meshTriangleCount(indexCount);
-        waveStatSum sum;
-        for (uint waveBase = 0; waveBase < CLUSTER_TRIANGLES; waveBase += waveSize)
+        std::vector<uint> visibleTris;
+        for (uint t = 0; t < CLUSTER_TRIANGLES; ++t)
         {
-            uint waveCandidates = 0;
-            uint waveSurvivors = 0;
-            for (uint lane = waveBase; lane < (std::min)(waveBase + waveSize, CLUSTER_TRIANGLES); ++lane)
+            if (laneInCluster(recordTriangles, t) && ((surviveMask >> t) & 1u) != 0)
             {
-                const bool candidate = lane < triCount;
-                const bool survives = candidate && ((surviveMask >> lane) & 1u) != 0;
-                waveCandidates += candidate ? 1u : 0u;
-                waveSurvivors += survives ? 1u : 0u;
-            }
-            if (waveCandidates != 0)
-            {
-                sum.candidates += waveCandidates;
-                sum.survivors += waveSurvivors;
+                visibleTris.push_back(t);
             }
         }
-        return sum;
+        return visibleTris;
     }
 
     uint encodeVisID(uint clusterSlot, uint localTri)
     {
         return ((clusterSlot & 0x3FFFFu) << 6) | (localTri & 0x3Fu);
+    }
+
+    uint countBits(uint value)
+    {
+        return static_cast<uint>(std::popcount(static_cast<uint32_t>(value)));
+    }
+
+    struct meshPayloadModel
+    {
+        uint clusterSlot = 0;
+        uint globalClusterIndex = 0;
+        uint packedID = 0;
+        uint maskLow = 0;
+        uint maskHigh = 0;
+
+        bool operator==(const meshPayloadModel&) const = default;
+    };
+
+    struct taskGroupModel
+    {
+        meshPayloadModel payload;
+        uint candidateStat = 0;
+        uint survivorStat = 0;
+        uint meshGroups = 0;
+
+        bool operator==(const taskGroupModel&) const = default;
+    };
+
+    struct taskClusterInput
+    {
+        uint clusterSlot = 0;
+        uint globalClusterIndex = 0;
+        uint triangleCount = 0;
+        uint packedID = 0;
+    };
+
+    std::vector<uint> ascendingThreadOrder()
+    {
+        std::vector<uint> order(MESH_GROUP_THREADS);
+        for (uint i = 0; i < MESH_GROUP_THREADS; ++i)
+        {
+            order[i] = i;
+        }
+        return order;
+    }
+
+    taskGroupModel runTaskGroup(const taskClusterInput& input, uint64_t surviveMask, const std::vector<uint>& threadCompletionOrder)
+    {
+        const bool valid = input.clusterSlot < MAX_CLUSTERS;
+        const uint recX = valid ? input.globalClusterIndex : 0;
+        const uint recY = valid ? input.triangleCount : 0;
+        const uint recZ = valid ? input.packedID : 0;
+        const uint triCount = clusterTriangleCount(recY);
+        uint gsTriMaskLow = 0;
+        uint gsTriMaskHigh = 0;
+        for (const uint threadID : threadCompletionOrder)
+        {
+            const bool survives = laneInCluster(recY, threadID) && ((surviveMask >> threadID) & 1u) != 0;
+            if (!survives)
+            {
+                continue;
+            }
+            if (threadID < TRI_MASK_WORD_BITS)
+            {
+                gsTriMaskLow |= 1u << threadID;
+            }
+            else
+            {
+                gsTriMaskHigh |= 1u << (threadID - TRI_MASK_WORD_BITS);
+            }
+        }
+        taskGroupModel group;
+        group.payload.clusterSlot = input.clusterSlot;
+        group.payload.globalClusterIndex = recX;
+        group.payload.packedID = recZ;
+        group.payload.maskLow = gsTriMaskLow;
+        group.payload.maskHigh = gsTriMaskHigh;
+        if (triCount != 0)
+        {
+            group.candidateStat = triCount;
+            group.survivorStat = countBits(gsTriMaskLow) + countBits(gsTriMaskHigh);
+        }
+        const uint survivorCount = countBits(gsTriMaskLow) + countBits(gsTriMaskHigh);
+        group.meshGroups = survivorCount > 0 ? 1u : 0u;
+        return group;
+    }
+
+    struct meshPrimitiveModel
+    {
+        uint outTri = 0;
+        uint sourceTri = 0;
+        uint visID = 0;
+        uint headerCluster = 0;
+        uint headerTri = 0;
+    };
+
+    struct meshGroupModel
+    {
+        uint vertexCount = 0;
+        uint primitiveCount = 0;
+        std::vector<meshPrimitiveModel> written;
+    };
+
+    meshGroupModel runMeshGroup(const meshPayloadModel& payload)
+    {
+        const uint survivorCount = payload.clusterSlot < MAX_CLUSTERS ? countBits(payload.maskLow) + countBits(payload.maskHigh) : 0;
+        meshGroupModel group;
+        group.vertexCount = survivorCount * 3;
+        group.primitiveCount = survivorCount;
+        for (uint threadID = 0; threadID < MESH_GROUP_THREADS; ++threadID)
+        {
+            const uint word = threadID >> 5;
+            const uint bit = threadID & 31;
+            const uint maskWord = word == 0 ? payload.maskLow : payload.maskHigh;
+            const bool emit = survivorCount > 0 && ((maskWord >> bit) & 1u) != 0;
+            if (!emit)
+            {
+                continue;
+            }
+            const uint outTri = (word == 0 ? 0 : countBits(payload.maskLow)) + countBits(maskWord & ((1u << bit) - 1u));
+            group.written.push_back({ outTri, threadID, encodeVisID(payload.clusterSlot, threadID), payload.globalClusterIndex, threadID });
+        }
+        return group;
+    }
+
+    uint64_t fullMask(const meshPayloadModel& payload)
+    {
+        return (static_cast<uint64_t>(payload.maskHigh) << TRI_MASK_WORD_BITS) | payload.maskLow;
+    }
+
+    std::string compactionViolation(const meshGroupModel& group, const std::vector<uint>& rasterizerOrder, uint clusterSlot, uint globalClusterIndex)
+    {
+        if (group.written.size() != group.primitiveCount)
+        {
+            return std::format("written {} != primitive count {}", group.written.size(), group.primitiveCount);
+        }
+        if (group.vertexCount != group.primitiveCount * 3 || group.primitiveCount > CLUSTER_TRIANGLES || group.vertexCount > CLUSTER_INDEX_CAPACITY)
+        {
+            return std::format("output counts {} vertices / {} primitives out of range", group.vertexCount, group.primitiveCount);
+        }
+        if (rasterizerOrder.size() != group.primitiveCount)
+        {
+            return std::format("mesh emits {} primitives but the rasterizer keeps {}", group.primitiveCount, rasterizerOrder.size());
+        }
+        std::vector<uint> seen(group.primitiveCount, 0);
+        for (size_t i = 0; i < group.written.size(); ++i)
+        {
+            const meshPrimitiveModel& primitive = group.written[i];
+            if (primitive.outTri >= group.primitiveCount)
+            {
+                return std::format("thread {} writes primitive {} past count {}", primitive.sourceTri, primitive.outTri, group.primitiveCount);
+            }
+            if (primitive.outTri * 3 + 2 >= group.vertexCount)
+            {
+                return std::format("thread {} writes vertex {} past count {}", primitive.sourceTri, primitive.outTri * 3 + 2, group.vertexCount);
+            }
+            seen[primitive.outTri] += 1;
+            if (i > 0 && group.written[i - 1].outTri >= primitive.outTri)
+            {
+                return std::format("ascending threads {} and {} map to non-ascending primitives {} and {}", group.written[i - 1].sourceTri, primitive.sourceTri, group.written[i - 1].outTri, primitive.outTri);
+            }
+            if (rasterizerOrder[primitive.outTri] != primitive.sourceTri)
+            {
+                return std::format("primitive {} holds triangle {} but the rasterizer stores triangle {} there", primitive.outTri, primitive.sourceTri, rasterizerOrder[primitive.outTri]);
+            }
+            const uint decodedSlot = (primitive.visID >> VISID_TRI_BITS) & 0x3FFFFu;
+            const uint decodedTri = primitive.visID & 0x3Fu;
+            if (decodedSlot != clusterSlot || decodedTri != primitive.sourceTri)
+            {
+                return std::format("primitive {} visID decodes to ({}, {}) instead of ({}, {})", primitive.outTri, decodedSlot, decodedTri, clusterSlot, primitive.sourceTri);
+            }
+            if (primitive.headerCluster != globalClusterIndex || primitive.headerTri != decodedTri)
+            {
+                return std::format("primitive {} rasterizes meshlet ({}, {}) but the resolve decodes meshlet ({}, {})", primitive.outTri, primitive.headerCluster, primitive.headerTri, globalClusterIndex, decodedTri);
+            }
+        }
+        for (uint k = 0; k < group.primitiveCount; ++k)
+        {
+            if (seen[k] != 1)
+            {
+                return std::format("primitive {} written {} times", k, seen[k]);
+            }
+        }
+        return {};
+    }
+
+    taskClusterInput generateTaskCluster()
+    {
+        taskClusterInput input;
+        input.clusterSlot = *rc::gen::inRange(0u, MAX_CLUSTERS);
+        input.globalClusterIndex = *rc::gen::oneOf(rc::gen::inRange(0u, 1u << 22), rc::gen::arbitrary<uint>());
+        input.triangleCount = *rc::gen::oneOf(rc::gen::inRange(0u, 70u), rc::gen::arbitrary<uint>());
+        input.packedID = *rc::gen::arbitrary<uint>();
+        return input;
+    }
+
+    std::vector<uint> generateThreadOrder()
+    {
+        std::vector<uint> order = ascendingThreadOrder();
+        for (size_t i = order.size(); i > 1; --i)
+        {
+            const size_t j = *rc::gen::inRange<size_t>(0, i);
+            std::swap(order[i - 1], order[j]);
+        }
+        return order;
+    }
+
+    size_t positionAfter(const std::string& text, std::string_view needle, size_t from)
+    {
+        if (from == std::string::npos)
+        {
+            return std::string::npos;
+        }
+        const size_t at = text.find(needle, from);
+        return at == std::string::npos ? std::string::npos : at + needle.size();
+    }
+
+    std::string firstStepOutOfOrder(const std::string& text, const std::vector<std::string_view>& steps)
+    {
+        size_t cursor = 0;
+        for (const std::string_view step : steps)
+        {
+            cursor = positionAfter(text, step, cursor);
+            if (cursor == std::string::npos)
+            {
+                return std::string(step);
+            }
+        }
+        return {};
+    }
+
+    int braceDepthAt(const std::string& body, size_t position)
+    {
+        int depth = 0;
+        for (size_t i = 0; i < position && i < body.size(); ++i)
+        {
+            if (body[i] == '{')
+            {
+                ++depth;
+            }
+            else if (body[i] == '}')
+            {
+                --depth;
+            }
+        }
+        return depth;
+    }
+
+    bool everyOccurrenceAtTopLevel(const std::string& body, std::string_view needle)
+    {
+        size_t at = body.find(needle);
+        while (at != std::string::npos)
+        {
+            if (braceDepthAt(body, at) != 0)
+            {
+                return false;
+            }
+            at = body.find(needle, at + needle.size());
+        }
+        return true;
     }
 
     void decodeVisID(uint v, uint& clusterSlot, uint& localTri)
@@ -484,6 +743,32 @@ namespace
         }
         const size_t open = normalized.find("){", at);
         return open == std::string::npos ? std::string::npos : open + 2;
+    }
+
+    std::string functionBody(const std::string& normalized, std::string_view signature)
+    {
+        const size_t begin = bodyStartOf(normalized, signature);
+        if (begin == std::string::npos)
+        {
+            return {};
+        }
+        int depth = 1;
+        for (size_t i = begin; i < normalized.size(); ++i)
+        {
+            if (normalized[i] == '{')
+            {
+                ++depth;
+            }
+            else if (normalized[i] == '}')
+            {
+                --depth;
+                if (depth == 0)
+                {
+                    return normalized.substr(begin, i - begin);
+                }
+            }
+        }
+        return {};
     }
 }
 
@@ -504,33 +789,62 @@ TEST(meshCull_invariant_both_paths_call_the_one_shared_triangle_cull)
 {
     const std::string culling = readNormalized(CULLING_SHADER);
     const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
-    if (culling.empty() || visBuffer.empty())
+    const std::string shared = readNormalized(CULLING_INCLUDE);
+    if (culling.empty() || visBuffer.empty() || shared.empty())
     {
         return;
     }
     expectCount(culling, CULLING_SHADER, "#include\"include\\tricull.hlsli\"", 1);
     expectCount(visBuffer, VISBUFFER_SHADER, "#include\"include\\tricull.hlsli\"", 1);
-    expectCount(culling, CULLING_SHADER, "visible=clusterTriangleSurvives(clip[0],clip[1],clip[2],triCullEnable);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "survives=clusterTriangleSurvives(clip[0],clip[1],clip[2],triCullEnable);", 1);
-    expectCount(culling, CULLING_SHADER, "clusterTriangleSurvives(", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "clusterTriangleSurvives(", 1);
+    expectCount(culling, CULLING_SHADER, "#include\"include\\culling.hlsli\"", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "#include\"include\\culling.hlsli\"", 1);
+    expectCount(shared, CULLING_INCLUDE, "visible=clusterTriangleSurvives(clip[0],clip[1],clip[2],cullEnable);", 1);
+    expectCount(shared, CULLING_INCLUDE, "clusterTriangleSurvives(", 1);
+    expectCount(culling, CULLING_SHADER, "clusterTriangleSurvives(", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "clusterTriangleSurvives(", 0);
+    expectCount(culling, CULLING_SHADER, "boolvisible=clusterTriangleVisible(rec,threadID,triCullEnable);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "boolsurvives=clusterTriangleVisible(rec,threadID,triCullEnable);", 1);
+    expectCount(culling, CULLING_SHADER, "clusterTriangleVisible(", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "clusterTriangleVisible(", 1);
+    expectCount(shared, CULLING_INCLUDE, "boolclusterTriangleVisible(uint3clusterRecord,uintlocalTri,uintcullEnable){", 1);
     expectCount(culling, CULLING_SHADER, "area2", 0);
     expectCount(visBuffer, VISBUFFER_SHADER, "area2", 0);
+    expectCount(shared, CULLING_INCLUDE, "area2", 0);
     expectCount(culling, CULLING_SHADER, "nearPlaneInvalid", 0);
     expectCount(culling, CULLING_SHADER, "setSideFlag(", 9);
 }
 
 TEST(meshCull_invariant_both_paths_build_clip_positions_with_the_same_expression)
 {
-    const std::string culling = readNormalized(CULLING_SHADER);
     const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
-    if (culling.empty() || visBuffer.empty())
+    const std::string shared = readNormalized(CULLING_INCLUDE);
+    if (visBuffer.empty() || shared.empty())
     {
         return;
     }
-    expectCount(culling, CULLING_SHADER, "float3worldPos=transformToWorld(scale,rotation,translate,pos);clip[i]=mul(proj.viewProj,float4(worldPos,1.0f));", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);clip[i]=mul(proj.viewProj,float4(worldPos,1.0f));verts[threadID*3+i].position=clip[i];", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);result.position=mul(proj.viewProj,float4(worldPos,1.0f));", 1);
+    const std::string clipBody = functionBody(shared, "voidgetClusterTriangleClip(");
+    const std::vector<std::string_view> clipSteps = {
+        "decodePackedID(packedID,objID,meshIndex,lod);",
+        "uint3corners=loadMeshletTriangle(meshletTriangles,header,localTri);",
+        "uintsourceVertex=loadMeshletSourceVertex(meshletVertices,header,corners[i]);",
+        "getVertex(mesh.vertexOffset+sourceVertex,position);",
+        "float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);clip[i]=mul(proj.viewProj,float4(worldPos,1.0f));",
+    };
+    const std::string clipOutOfOrder = firstStepOutOfOrder(clipBody, clipSteps);
+    if (!clipOutOfOrder.empty())
+    {
+        MESH_CULL_FAIL(std::format("getClusterTriangleClip: step '{}' is missing or out of order", clipOutOfOrder));
+    }
+    expectCount(shared, CULLING_INCLUDE, "voidgetClusterTriangleClip(uintpackedID,meshletHeaderheader,uintlocalTri,outfloat4clip[3]){", 1);
+    expectCount(shared, CULLING_INCLUDE, "meshletHeaderheader=loadMeshletHeader(meshletHeaders,clusterRecord.x);float4clip[3];getClusterTriangleClip(clusterRecord.z,header,localTri,clip);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshletHeaderheader=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);float4clip[3];getClusterTriangleClip(payload.packedID,header,threadID,clip);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "verts[outTri*3+i].position=clip[i];", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);result.vert.position=mul(proj.viewProj,float4(worldPos,1.0f));", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "getVertex(mesh.vertexOffset+sourceVertex,position);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "getVertexIndex", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "indexOffset", 0);
+    expectCount(shared, CULLING_INCLUDE, "getVertexIndex", 0);
+    expectCount(shared, CULLING_INCLUDE, "indexOffset", 0);
 }
 
 TEST(meshCull_invariant_tricull_header_is_self_contained_and_avoids_reserved_names)
@@ -544,7 +858,7 @@ TEST(meshCull_invariant_tricull_header_is_self_contained_and_avoids_reserved_nam
     const std::string code = withoutComments(raw);
     EXPECT_TRUE(code.find("#include") == std::string::npos);
     EXPECT_TRUE(code.find("setSideFlag") == std::string::npos);
-    for (const std::filesystem::path& path : { TRICULL_SHADER, VISBUFFER_SHADER })
+    for (const std::filesystem::path& path : { TRICULL_SHADER, VISBUFFER_SHADER, CULLING_INCLUDE, CULLING_SHADER, MESHLET_INCLUDE, COMMON_INCLUDE, GBUFFER_SHADER, WIREFRAME_SHADER })
     {
         for (const std::string& identifier : identifiersOf(withoutComments(readText(path))))
         {
@@ -693,71 +1007,79 @@ TEST(meshCull_p6_degenerate_lattice_triangles_never_survive_with_cull_enabled)
     EXPECT_PROPERTY("a zero-area triangle is never kept when triangle culling is on", property);
 }
 
-TEST(meshCull_invariant_index_clamp_text_is_shared_by_both_paths)
+TEST(meshCull_invariant_triangle_count_clamp_text_is_shared_by_both_paths)
 {
     const std::string culling = readNormalized(CULLING_SHADER);
     const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
-    if (culling.empty() || visBuffer.empty())
+    const std::string shared = readNormalized(CULLING_INCLUDE);
+    if (culling.empty() || visBuffer.empty() || shared.empty())
     {
         return;
     }
-    expectCount(culling, CULLING_SHADER, "#defineCLUSTER_THREAD_NUM64", 1);
-    expectCount(culling, CULLING_SHADER, "uintindexSize=min(rec.y,CLUSTER_THREAD_NUM*3);", 1);
-    expectCount(culling, CULLING_SHADER, "valid=valid&&(t*3+2<indexSize);", 1);
-    expectCount(culling, CULLING_SHADER, "debugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT*4,indexSize/3,prevTriCandidates);", 1);
-    expectCount(culling, CULLING_SHADER, "debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT*4,indexTotal,prevTriSurvivors);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "if(slot<MAX_CLUSTERS){uint3rec=clusterArgs.Load3(slot*12);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "cluster.triangleCount=min(min(rec.y,MESH_MS_MAX_VERTICES)/3,MESH_MS_MAX_PRIMITIVES);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "uinttriCount=cluster.valid?cluster.triangleCount:0;", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "boolsurvives=false;", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "uintwaveCandidates=WaveActiveCountBits(threadID<triCount);uintwaveSurvivors=WaveActiveCountBits(survives);if(WaveIsFirstLane()&&waveCandidates!=0){", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT*4,waveCandidates,prevCandidates);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT*4,waveSurvivors,prevSurvivors);", 1);
+    expectCount(shared, CULLING_INCLUDE, "#defineCLUSTER_THREAD_NUM64", 1);
+    expectCount(culling, CULLING_SHADER, "#defineCLUSTER_THREAD_NUM", 0);
+    expectCount(shared, CULLING_INCLUDE, "uintclusterTriangleCount(uint3clusterRecord){returnmin(clusterRecord.y,CLUSTER_THREAD_NUM);}", 1);
+    expectCount(shared, CULLING_INCLUDE, "[branch]if(localTri<clusterTriangleCount(clusterRecord)){", 1);
+    expectCount(culling, CULLING_SHADER, "uint3rec=uint3(0,0,0);if(inDraw){clusterSlot=clusterIndirection.Load(groupID.x*4);rec=outClusterArgs.Load3(clusterSlot*4*3);}", 1);
+    expectCount(culling, CULLING_SHADER, "debugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT*4,clusterTriangleCount(rec),prevTriCandidates);", 1);
+    expectCount(culling, CULLING_SHADER, "debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT*4,visibleTotal,prevTriSurvivors);", 1);
+    expectCount(culling, CULLING_SHADER, "indexSize", 0);
+    expectCount(culling, CULLING_SHADER, "indexTotal", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "uint3rec=uint3(0,0,0);if(clusterSlot<MAX_CLUSTERS){rec=clusterArgs.Load3(clusterSlot*12);}", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "uinttriCount=clusterTriangleCount(rec);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "uintsurvivorTotal=countbits(gsTriMaskLow)+countbits(gsTriMaskHigh);if(triCount!=0){", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT*4,triCount,prevCandidates);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT*4,survivorTotal,prevSurvivors);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(", 2);
 
 #if ENGINE_USE_MS
     EXPECT_EQ(MESH_MS_MAX_VERTICES, CLUSTER_INDEX_CAPACITY);
     EXPECT_EQ(MESH_MS_MAX_PRIMITIVES, CLUSTER_TRIANGLES);
     EXPECT_TRUE(MESH_MS_THREADS >= MESH_MS_MAX_PRIMITIVES);
+    EXPECT_EQ(MESH_MS_TASK_THREADS, CLUSTER_TRIANGLES);
+    EXPECT_TRUE(MESH_MS_TASK_THREADS <= 128u);
+    EXPECT_TRUE(MESH_MS_THREADS <= TRI_MASK_BITS);
+    EXPECT_TRUE(MESH_MS_TASK_THREADS <= TRI_MASK_BITS);
 #endif // ENGINE_USE_MS
 }
 
-TEST(meshCull_boundary_index_count_clamp_at_192)
+TEST(meshCull_boundary_triangle_count_clamp_at_64)
 {
     struct clampCase
     {
-        uint indexCount;
+        uint recordTriangles;
         uint triangles;
     };
     const clampCase cases[] = {
-        { 0u, 0u }, { 1u, 0u }, { 2u, 0u }, { 3u, 1u }, { 4u, 1u }, { 5u, 1u }, { 6u, 2u },
-        { 189u, 63u }, { 190u, 63u }, { 191u, 63u }, { 192u, 64u }, { 193u, 64u }, { 195u, 64u },
+        { 0u, 0u }, { 1u, 1u }, { 2u, 2u }, { 63u, 63u }, { 64u, 64u }, { 65u, 64u }, { 192u, 64u },
         { 65535u, 64u }, { 0x7FFFFFFFu, 64u }, { (std::numeric_limits<uint>::max)(), 64u },
     };
     for (const clampCase& c : cases)
     {
-        EXPECT_EQ(meshTriangleCount(c.indexCount), c.triangles);
-        EXPECT_EQ(rasterizerValidTriangles(c.indexCount), c.triangles);
-        EXPECT_EQ(rasterizerCandidateStat(c.indexCount), c.triangles);
+        EXPECT_EQ(meshTriangleCount(c.recordTriangles), c.triangles);
+        EXPECT_EQ(rasterizerValidTriangles(c.recordTriangles), c.triangles);
+        EXPECT_EQ(rasterizerCandidateStat(c.recordTriangles), c.triangles);
     }
 }
 
-TEST(meshCull_p1_mesh_and_rasterizer_agree_on_triangle_count_for_any_index_count)
+TEST(meshCull_p1_mesh_and_rasterizer_agree_on_triangle_count_for_any_record_count)
 {
     const auto property = [] {
-        const uint indexCount = *rc::gen::arbitrary<uint>();
-        const uint mesh = meshTriangleCount(indexCount);
+        const uint recordTriangles = *rc::gen::arbitrary<uint>();
+        const uint mesh = meshTriangleCount(recordTriangles);
         RC_ASSERT(mesh <= CLUSTER_TRIANGLES);
-        RC_ASSERT(mesh == rasterizerValidTriangles(indexCount));
-        RC_ASSERT(mesh == rasterizerCandidateStat(indexCount));
+        RC_ASSERT(mesh <= recordTriangles);
+        RC_ASSERT(mesh == rasterizerValidTriangles(recordTriangles));
+        RC_ASSERT(mesh == rasterizerCandidateStat(recordTriangles));
         if (mesh > 0)
         {
-            RC_ASSERT((mesh - 1) * 3 + 2 < (std::min)(indexCount, CLUSTER_INDEX_CAPACITY));
+            RC_ASSERT(mesh - 1 < (std::min)(recordTriangles, CLUSTER_TRIANGLES));
         }
     };
-    EXPECT_PROPERTY("MS triangle count == rasterizer valid triangles == rasterizer candidate stat, and the last triangle's indices lie inside the clamped range", property);
+    EXPECT_PROPERTY("MS triangle count == rasterizer valid lanes == rasterizer candidate stat, and the last lane stays inside the meshlet triangle count", property);
 }
 
-TEST(meshCull_p2_triangle_count_is_monotone_in_index_count)
+TEST(meshCull_p2_triangle_count_is_monotone_in_record_count)
 {
     const auto property = [] {
         const uint a = *rc::gen::arbitrary<uint>();
@@ -769,21 +1091,196 @@ TEST(meshCull_p2_triangle_count_is_monotone_in_index_count)
     EXPECT_PROPERTY("growing the cluster index count never lowers the MS triangle count", property);
 }
 
-TEST(meshCull_p5_per_wave_stats_sum_to_rasterizer_stats_for_every_wave_size)
+TEST(meshCull_p1_task_group_stats_equal_mask_popcount_and_rasterizer_stats)
 {
     const auto property = [] {
-        const uint indexCount = *rc::gen::oneOf(rc::gen::inRange(0u, 260u), rc::gen::arbitrary<uint>());
+        const taskClusterInput input = generateTaskCluster();
         const uint64_t surviveMask = *rc::gen::arbitrary<uint64_t>();
-        const uint expectedCandidates = rasterizerCandidateStat(indexCount);
-        const uint expectedSurvivors = rasterizerSurvivorStat(indexCount, surviveMask);
-        for (const uint waveSize : { 4u, 8u, 16u, 32u, 64u, 128u })
+        const taskGroupModel group = runTaskGroup(input, surviveMask, ascendingThreadOrder());
+        const uint triCount = meshTriangleCount(input.triangleCount);
+        const uint64_t mask = fullMask(group.payload);
+        const uint popcount = static_cast<uint>(std::popcount(mask));
+        RC_ASSERT(group.candidateStat == rasterizerCandidateStat(input.triangleCount));
+        RC_ASSERT(group.survivorStat == popcount);
+        RC_ASSERT(group.survivorStat == rasterizerSurvivorStat(input.triangleCount, surviveMask));
+        RC_ASSERT(group.survivorStat <= group.candidateStat);
+        RC_ASSERT(triCount == CLUSTER_TRIANGLES || (mask >> triCount) == 0);
+        RC_ASSERT((mask & ~surviveMask) == 0);
+        RC_ASSERT(group.meshGroups == (popcount > 0 ? 1u : 0u));
+        RC_ASSERT(group.payload.clusterSlot == input.clusterSlot);
+        RC_ASSERT(group.payload.globalClusterIndex == input.globalClusterIndex);
+        RC_ASSERT(group.payload.packedID == input.packedID);
+    };
+    EXPECT_PROPERTY("per task group: candidates == rasterizer candidates, survivors == popcount(triMask) == rasterizer survivors, mask only holds valid surviving triangles, and 0 or 1 mesh group is launched", property);
+}
+
+TEST(meshCull_p4_mesh_compaction_is_an_order_preserving_bijection_onto_the_rasterizer_survivor_list)
+{
+    const auto property = [] {
+        const taskClusterInput input = generateTaskCluster();
+        const uint64_t surviveMask = *rc::gen::arbitrary<uint64_t>();
+        const taskGroupModel task = runTaskGroup(input, surviveMask, ascendingThreadOrder());
+        const meshGroupModel mesh = runMeshGroup(task.payload);
+        const std::vector<uint> rasterizerOrder = rasterizerCompactedOrder(input.triangleCount, surviveMask);
+        RC_ASSERT(mesh.primitiveCount == task.survivorStat);
+        const std::string violation = compactionViolation(mesh, rasterizerOrder, input.clusterSlot, input.globalClusterIndex);
+        if (!violation.empty())
         {
-            const waveStatSum sum = meshShaderWaveStats(indexCount, surviveMask, waveSize);
-            RC_ASSERT(sum.candidates == expectedCandidates);
-            RC_ASSERT(sum.survivors == expectedSurvivors);
+            RC_FAIL(violation);
+        }
+        for (const meshPrimitiveModel& primitive : mesh.written)
+        {
+            uint decodedSlot = 0;
+            uint decodedTri = 0;
+            decodeVisID(primitive.visID, decodedSlot, decodedTri);
+            RC_ASSERT(decodedTri == primitive.sourceTri);
+            RC_ASSERT(rasterizerOrder[primitive.outTri] == decodedTri);
         }
     };
-    EXPECT_PROPERTY("summing per-wave MS counters gives the rasterizer's per-cluster stats for any wave size", property);
+    EXPECT_PROPERTY("MS outTri maps the set mask bits one-to-one and in ascending order onto 0..survivorCount-1, the same order rasterizer_cs stores, and visID keeps the original triangle", property);
+}
+
+TEST(meshCull_p5_task_mask_and_payload_do_not_depend_on_thread_completion_order)
+{
+    const auto property = [] {
+        const taskClusterInput input = generateTaskCluster();
+        const uint64_t surviveMask = *rc::gen::arbitrary<uint64_t>();
+        const taskGroupModel reference = runTaskGroup(input, surviveMask, ascendingThreadOrder());
+        const taskGroupModel shuffled = runTaskGroup(input, surviveMask, generateThreadOrder());
+        RC_ASSERT(shuffled == reference);
+        std::vector<uint> reversed = ascendingThreadOrder();
+        std::reverse(reversed.begin(), reversed.end());
+        RC_ASSERT(runTaskGroup(input, surviveMask, reversed) == reference);
+    };
+    EXPECT_PROPERTY("any order of the groupshared InterlockedOr calls yields the same payload, stats and mesh group count", property);
+}
+
+TEST(meshCull_p6_empty_full_partial_and_single_bit_masks_compact_correctly)
+{
+    taskClusterInput input;
+    input.clusterSlot = 7;
+    input.globalClusterIndex = 3000;
+    input.triangleCount = CLUSTER_TRIANGLES;
+    input.packedID = 0x12345u;
+    const std::vector<uint> order = ascendingThreadOrder();
+
+    const taskGroupModel emptyTask = runTaskGroup(input, 0, order);
+    const meshGroupModel emptyMesh = runMeshGroup(emptyTask.payload);
+    EXPECT_EQ(emptyTask.meshGroups, 0u);
+    EXPECT_EQ(emptyTask.candidateStat, CLUSTER_TRIANGLES);
+    EXPECT_EQ(emptyTask.survivorStat, 0u);
+    EXPECT_EQ(emptyMesh.vertexCount, 0u);
+    EXPECT_EQ(emptyMesh.primitiveCount, 0u);
+    EXPECT_TRUE(emptyMesh.written.empty());
+
+    const uint64_t allSurvive = (std::numeric_limits<uint64_t>::max)();
+    const taskGroupModel fullTask = runTaskGroup(input, allSurvive, order);
+    const meshGroupModel fullMeshGroup = runMeshGroup(fullTask.payload);
+    EXPECT_EQ(fullTask.meshGroups, 1u);
+    EXPECT_EQ(fullTask.survivorStat, CLUSTER_TRIANGLES);
+    EXPECT_EQ(fullMeshGroup.primitiveCount, CLUSTER_TRIANGLES);
+    EXPECT_EQ(fullMeshGroup.vertexCount, CLUSTER_INDEX_CAPACITY);
+    EXPECT_EQ(fullMeshGroup.written.size(), static_cast<size_t>(CLUSTER_TRIANGLES));
+    for (const meshPrimitiveModel& primitive : fullMeshGroup.written)
+    {
+        EXPECT_EQ(primitive.outTri, primitive.sourceTri);
+    }
+    EXPECT_TRUE(compactionViolation(fullMeshGroup, rasterizerCompactedOrder(input.triangleCount, allSurvive), input.clusterSlot, input.globalClusterIndex).empty());
+
+    for (uint position = 0; position < CLUSTER_TRIANGLES; ++position)
+    {
+        const uint64_t single = uint64_t{ 1 } << position;
+        const taskGroupModel task = runTaskGroup(input, single, order);
+        const meshGroupModel mesh = runMeshGroup(task.payload);
+        EXPECT_EQ(task.meshGroups, 1u);
+        EXPECT_EQ(mesh.primitiveCount, 1u);
+        EXPECT_EQ(mesh.written.size(), static_cast<size_t>(1));
+        if (mesh.written.size() == 1)
+        {
+            EXPECT_EQ(mesh.written[0].outTri, 0u);
+            EXPECT_EQ(mesh.written[0].sourceTri, position);
+        }
+    }
+
+    const uint64_t straddlesWords = (uint64_t{ 1 } << 31) | (uint64_t{ 1 } << 32) | (uint64_t{ 1 } << 63) | 1u;
+    const meshGroupModel straddle = runMeshGroup(runTaskGroup(input, straddlesWords, order).payload);
+    EXPECT_EQ(straddle.written.size(), static_cast<size_t>(4));
+    if (straddle.written.size() == 4)
+    {
+        const uint expectedSource[4] = { 0u, 31u, 32u, 63u };
+        for (uint k = 0; k < 4; ++k)
+        {
+            EXPECT_EQ(straddle.written[k].outTri, k);
+            EXPECT_EQ(straddle.written[k].sourceTri, expectedSource[k]);
+        }
+    }
+
+    taskClusterInput partial = input;
+    partial.triangleCount = 33;
+    const taskGroupModel partialTask = runTaskGroup(partial, allSurvive, order);
+    const meshGroupModel partialMesh = runMeshGroup(partialTask.payload);
+    EXPECT_EQ(partialTask.candidateStat, 33u);
+    EXPECT_EQ(partialTask.survivorStat, 33u);
+    EXPECT_EQ(partialMesh.primitiveCount, 33u);
+    EXPECT_EQ(partialTask.payload.maskHigh, 1u);
+    EXPECT_TRUE(compactionViolation(partialMesh, rasterizerCompactedOrder(partial.triangleCount, allSurvive), partial.clusterSlot, partial.globalClusterIndex).empty());
+}
+
+TEST(meshCull_p6_invalid_cluster_slot_launches_nothing_and_a_hostile_payload_emits_nothing)
+{
+    const std::vector<uint> order = ascendingThreadOrder();
+    const uint64_t allSurvive = (std::numeric_limits<uint64_t>::max)();
+    for (const uint badSlot : { MAX_CLUSTERS, MAX_CLUSTERS + 1u, (std::numeric_limits<uint>::max)() })
+    {
+        taskClusterInput input;
+        input.clusterSlot = badSlot;
+        input.globalClusterIndex = 99;
+        input.triangleCount = CLUSTER_TRIANGLES;
+        input.packedID = 5;
+        const taskGroupModel task = runTaskGroup(input, allSurvive, order);
+        EXPECT_EQ(task.meshGroups, 0u);
+        EXPECT_EQ(task.candidateStat, 0u);
+        EXPECT_EQ(task.survivorStat, 0u);
+        EXPECT_EQ(fullMask(task.payload), uint64_t{ 0 });
+
+        meshPayloadModel hostile;
+        hostile.clusterSlot = badSlot;
+        hostile.maskLow = 0xFFFFFFFFu;
+        hostile.maskHigh = 0xFFFFFFFFu;
+        const meshGroupModel mesh = runMeshGroup(hostile);
+        EXPECT_EQ(mesh.vertexCount, 0u);
+        EXPECT_EQ(mesh.primitiveCount, 0u);
+        EXPECT_TRUE(mesh.written.empty());
+    }
+}
+
+TEST(meshCull_p6_any_payload_keeps_mesh_writes_inside_the_declared_output_counts)
+{
+    const auto property = [] {
+        meshPayloadModel payload;
+        payload.clusterSlot = *rc::gen::oneOf(rc::gen::inRange(0u, MAX_CLUSTERS), rc::gen::arbitrary<uint>());
+        payload.globalClusterIndex = *rc::gen::arbitrary<uint>();
+        payload.packedID = *rc::gen::arbitrary<uint>();
+        payload.maskLow = *rc::gen::arbitrary<uint>();
+        payload.maskHigh = *rc::gen::arbitrary<uint>();
+        const meshGroupModel mesh = runMeshGroup(payload);
+        RC_ASSERT(mesh.primitiveCount <= CLUSTER_TRIANGLES);
+        RC_ASSERT(mesh.vertexCount == mesh.primitiveCount * 3);
+        RC_ASSERT(mesh.written.size() == mesh.primitiveCount);
+        std::set<uint> used;
+        for (const meshPrimitiveModel& primitive : mesh.written)
+        {
+            RC_ASSERT(primitive.outTri < mesh.primitiveCount);
+            RC_ASSERT(primitive.outTri * 3 + 2 < mesh.vertexCount);
+            RC_ASSERT(used.insert(primitive.outTri).second);
+            RC_ASSERT(((fullMask(payload) >> primitive.sourceTri) & 1u) != 0);
+        }
+        if (payload.clusterSlot >= MAX_CLUSTERS)
+        {
+            RC_ASSERT(mesh.written.empty());
+        }
+    };
+    EXPECT_PROPERTY("for any payload, every MS write lands inside SetMeshOutputCounts and no two threads share an output primitive", property);
 }
 
 TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before_any_write)
@@ -794,7 +1291,7 @@ TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before
         return;
     }
     expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(triCount*3,triCount);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(survivorCount*3,survivorCount);", 1);
     const size_t body = bodyStartOf(visBuffer, "voidvisBuffer_ms(");
     const size_t setCounts = visBuffer.find("SetMeshOutputCounts(");
     if (body == std::string::npos || setCounts == std::string::npos || setCounts < body)
@@ -807,51 +1304,208 @@ TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before
     EXPECT_TRUE(prefix.find("verts[") == std::string::npos);
     EXPECT_TRUE(prefix.find("tris[") == std::string::npos);
     EXPECT_TRUE(prefix.find("prims[") == std::string::npos);
-    expectCount(visBuffer, VISBUFFER_SHADER, "[branch]if(threadID<triCount){", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "tris[threadID]=uint3(threadID*3,threadID*3+1,threadID*3+2);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "prims[threadID].cull=!survives;", 1);
+    EXPECT_EQ(prefix, std::string("uintsurvivorCount=payload.clusterSlot<MAX_CLUSTERS?countbits(payload.triMask.x)+countbits(payload.triMask.y):0;"));
+    const std::string meshBody = functionBody(visBuffer, "voidvisBuffer_ms(");
+    EXPECT_TRUE(everyOccurrenceAtTopLevel(meshBody, "SetMeshOutputCounts("));
+    expectCount(readNormalized(CULLING_INCLUDE), CULLING_INCLUDE, "[branch]if(localTri<clusterTriangleCount(clusterRecord)){", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "tris[outTri]=uint3(outTri*3,outTri*3+1,outTri*3+2);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, ".cull", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "SV_CullPrimitive", 0);
     expectCount(visBuffer, VISBUFFER_SHADER, "[outputtopology(\"triangle\")][numthreads(MESH_MS_THREADS,1,1)]", 1);
+}
+
+
+TEST(meshCull_invariant_task_shader_builds_the_mask_between_barriers_and_dispatches_once_uniformly)
+{
+    const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
+    if (visBuffer.empty())
+    {
+        return;
+    }
+    expectCount(visBuffer, VISBUFFER_SHADER, "structvisMeshPayload{uintclusterSlot;uintglobalClusterIndex;uintpackedID;uint2triMask;};", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "groupsharedvisMeshPayloadmeshPayload;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "groupshareduintgsTriMaskLow;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "groupshareduintgsTriMaskHigh;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "[numthreads(MESH_MS_TASK_THREADS,1,1)]voidrasterizer_ts(uint3groupID:SV_GroupID,uintthreadID:SV_GroupIndex){", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "DispatchMesh(", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "loadVisMeshCluster(", 0);
+
+    const std::string taskBody = functionBody(visBuffer, "voidrasterizer_ts(");
+    if (taskBody.empty())
+    {
+        MESH_CULL_FAIL("rasterizer_ts body was not found in visBuffer.hlsl");
+        return;
+    }
+    const std::vector<std::string_view> steps = {
+        "uintclusterSlot=clusterIndirection.Load(groupID.x*4);",
+        "uint3rec=uint3(0,0,0);if(clusterSlot<MAX_CLUSTERS){rec=clusterArgs.Load3(clusterSlot*12);}",
+        "uinttriCount=clusterTriangleCount(rec);",
+        "if(threadID==0){gsTriMaskLow=0;gsTriMaskHigh=0;}",
+        "GroupMemoryBarrierWithGroupSync();",
+        "boolsurvives=clusterTriangleVisible(rec,threadID,triCullEnable);",
+        "if(survives){uintpreviousMask;if(threadID<32){InterlockedOr(gsTriMaskLow,1u<<threadID,previousMask);}else{InterlockedOr(gsTriMaskHigh,1u<<(threadID-32),previousMask);}}",
+        "GroupMemoryBarrierWithGroupSync();",
+        "if(threadID==0){meshPayload.clusterSlot=clusterSlot;meshPayload.globalClusterIndex=rec.x;meshPayload.packedID=rec.z;meshPayload.triMask=uint2(gsTriMaskLow,gsTriMaskHigh);",
+        "uintsurvivorTotal=countbits(gsTriMaskLow)+countbits(gsTriMaskHigh);if(triCount!=0){",
+        "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT*4,triCount,prevCandidates);",
+        "meshDebugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT*4,survivorTotal,prevSurvivors);",
+        "GroupMemoryBarrierWithGroupSync();",
+        "uintsurvivorCount=countbits(gsTriMaskLow)+countbits(gsTriMaskHigh);",
+        "DispatchMesh(survivorCount>0?1:0,1,1,meshPayload);",
+    };
+    const std::string outOfOrder = firstStepOutOfOrder(taskBody, steps);
+    if (!outOfOrder.empty())
+    {
+        MESH_CULL_FAIL(std::format("rasterizer_ts: step '{}' is missing or out of order", outOfOrder));
+    }
+    EXPECT_TRUE(taskBody.ends_with("DispatchMesh(survivorCount>0?1:0,1,1,meshPayload);"));
+    EXPECT_EQ(countOccurrences(taskBody, "GroupMemoryBarrierWithGroupSync();"), static_cast<size_t>(3));
+    EXPECT_TRUE(everyOccurrenceAtTopLevel(taskBody, "GroupMemoryBarrierWithGroupSync();"));
+    EXPECT_TRUE(everyOccurrenceAtTopLevel(taskBody, "DispatchMesh("));
+    EXPECT_TRUE(everyOccurrenceAtTopLevel(taskBody, "uintsurvivorCount="));
+    EXPECT_TRUE(everyOccurrenceAtTopLevel(taskBody, "boolsurvives=clusterTriangleVisible("));
+    EXPECT_TRUE(taskBody.find("return") == std::string::npos);
+    EXPECT_TRUE(taskBody.find("Wave") == std::string::npos);
+    EXPECT_EQ(countOccurrences(taskBody, "InterlockedOr("), static_cast<size_t>(2));
+
+    const std::string visibleBody = functionBody(readNormalized(CULLING_INCLUDE), "boolclusterTriangleVisible(");
+    EXPECT_TRUE(visibleBody.find("GroupMemoryBarrier") == std::string::npos);
+    EXPECT_TRUE(visibleBody.find("Wave") == std::string::npos);
+    EXPECT_TRUE(visibleBody.find("return") == visibleBody.rfind("return"));
+}
+
+TEST(meshCull_invariant_mesh_shader_emits_only_payload_survivors_and_never_culls_itself)
+{
+    const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
+    if (visBuffer.empty())
+    {
+        return;
+    }
+    expectCount(visBuffer, VISBUFFER_SHADER, "voidvisBuffer_ms(uintthreadID:SV_GroupIndex,inpayloadvisMeshPayloadpayload,", 1);
+    const std::string meshBody = functionBody(visBuffer, "voidvisBuffer_ms(");
+    if (meshBody.empty())
+    {
+        MESH_CULL_FAIL("visBuffer_ms body was not found in visBuffer.hlsl");
+        return;
+    }
+    const std::vector<std::string_view> steps = {
+        "uintsurvivorCount=payload.clusterSlot<MAX_CLUSTERS?countbits(payload.triMask.x)+countbits(payload.triMask.y):0;",
+        "SetMeshOutputCounts(survivorCount*3,survivorCount);",
+        "uintword=threadID>>5;uintbit=threadID&31;uintmaskWord=word==0?payload.triMask.x:payload.triMask.y;boolemit=survivorCount>0&&((maskWord>>bit)&1u)!=0;",
+        "[branch]if(emit){uintoutTri=(word==0?0:countbits(payload.triMask.x))+countbits(maskWord&((1u<<bit)-1u));",
+        "meshletHeaderheader=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);",
+        "getClusterTriangleClip(payload.packedID,header,threadID,clip);",
+        "verts[outTri*3+i].position=clip[i];",
+        "tris[outTri]=uint3(outTri*3,outTri*3+1,outTri*3+2);",
+        "prims[outTri].visID=encodeVisID(payload.clusterSlot,threadID);",
+    };
+    const std::string outOfOrder = firstStepOutOfOrder(meshBody, steps);
+    if (!outOfOrder.empty())
+    {
+        MESH_CULL_FAIL(std::format("visBuffer_ms: step '{}' is missing or out of order", outOfOrder));
+    }
+    const size_t emitBlock = meshBody.find("[branch]if(emit){");
+    for (const std::string_view output : { std::string_view("verts["), std::string_view("tris["), std::string_view("prims[") })
+    {
+        size_t at = meshBody.find(output);
+        while (at != std::string::npos)
+        {
+            if (emitBlock == std::string::npos || at < emitBlock || braceDepthAt(meshBody, at) < 1)
+            {
+                MESH_CULL_FAIL(std::format("visBuffer_ms writes {} outside the emit block", output));
+            }
+            at = meshBody.find(output, at + output.size());
+        }
+    }
+    for (const std::string_view forbidden : { std::string_view("clusterTriangleSurvives"), std::string_view("clusterTriangleVisible"), std::string_view("survives"), std::string_view("loadVisMeshCluster"), std::string_view("InterlockedAdd"), std::string_view("Wave"), std::string_view(".cull"), std::string_view("return"), std::string_view("visibleTris") })
+    {
+        if (meshBody.find(forbidden) != std::string::npos)
+        {
+            MESH_CULL_FAIL(std::format("visBuffer_ms still contains '{}'", forbidden));
+        }
+    }
 }
 
 TEST(meshCull_invariant_mesh_visid_keeps_the_original_triangle_and_the_resolve_reads_it_back)
 {
     const std::string visBuffer = readNormalized(VISBUFFER_SHADER);
     const std::string packing = readNormalized(PACKING_SHADER);
-    if (visBuffer.empty() || packing.empty())
+    const std::string culling = readNormalized(CULLING_SHADER);
+    if (visBuffer.empty() || packing.empty() || culling.empty())
     {
         return;
     }
     expectCount(packing, PACKING_SHADER, "return((clusterSlot&0x3FFFF)<<6)|(localTri&0x3F);", 1);
     expectCount(packing, PACKING_SHADER, "clusterSlot=(v>>6)&0x3FFFF;localTri=v&0x3F;", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "prims[threadID].visID=encodeVisID(cluster.clusterSlot,threadID);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "getVertexIndex(cluster.indexOffset+threadID*3+i,vertexIndex);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "if(visResolveMeshPath!=0){triStart=clusterArgs.Load(clusterSlot*12)+localTri*3;}else{triStart=visibleTris.Load((clusterSlot*64+localTri)*4);}", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "uinttriStart=visibleTris.Load((clusterSlot*64+localTri)*4);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "prims[outTri].visID=encodeVisID(payload.clusterSlot,threadID);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshPayload.clusterSlot=clusterSlot;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshPayload.globalClusterIndex=rec.x;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshPayload.packedID=rec.z;", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "uintlocalTri=visibleTris.Load((clusterSlot*64+(vertexID/3))*4);meshletHeaderheader=loadMeshletHeader(meshletHeaders,rec.x);uint3corners=loadMeshletTriangle(meshletTriangles,header,localTri);uintsourceVertex=loadMeshletSourceVertex(meshletVertices,header,corners[vertexID%3]);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "result.prim.visID=encodeVisID(clusterSlot,localTri);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "uint3rec=clusterArgs.Load3(clusterSlot*12);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "if(vertexID<rec.y*3){", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshletHeaderheader=loadMeshletHeader(meshletHeaders,clusterArgs.Load(clusterSlot*12));uint3corners=loadMeshletTriangle(meshletTriangles,header,localTri);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "decodeVisID(visID,clusterSlot,localTri);result.packedID=clusterArgs.Load((clusterSlot*3+2)*4);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "fetchGbufferTriangle(s.clusterSlot,s.localTri,s.meshIndex,s.objID,tri);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "visResolveMeshPath", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "triStart", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "cb_visResolve", 0);
+    expectCount(culling, CULLING_SHADER, "uintglobalClusterIndex=clusterOffset+clusterIndex;meshletHeaderheader=loadMeshletHeader(meshletHeaders,globalClusterIndex);if(offset<MAX_CLUSTERS){outClusterArgs.Store3(offset*4*3,uint3(globalClusterIndex,header.triangleCount,packedID));", 1);
+    expectCount(culling, CULLING_SHADER, "outVisibleTris.Store((clusterSlot*CLUSTER_THREAD_NUM+slot)*4,threadID);", 1);
+    expectCount(culling, CULLING_SHADER, "outVisibleTris.Store(", 1);
+    expectCount(culling, CULLING_SHADER, "outClusterArgs.Store((clusterSlot*3+1)*4,visibleTotal);", 1);
+    expectCount(culling, CULLING_SHADER, "firstIndex", 0);
 }
 
-TEST(meshCull_p4_visid_round_trip_and_resolve_reads_the_indices_the_mesh_shader_emitted)
+TEST(meshCull_p4_visid_round_trip_and_resolve_decodes_the_triangle_each_path_rasterized)
 {
     const auto property = [] {
-        const uint clusterSlot = *rc::gen::inRange(0u, MAX_CLUSTERS);
-        const uint indexCount = *rc::gen::arbitrary<uint>();
-        const uint indexOffset = *rc::gen::inRange(0u, 1u << 28);
-        const uint triCount = meshTriangleCount(indexCount);
-        RC_PRE(triCount > 0u);
-        const uint threadID = *rc::gen::inRange(0u, triCount);
-        uint decodedSlot = 0;
-        uint decodedTri = 0;
-        decodeVisID(encodeVisID(clusterSlot, threadID), decodedSlot, decodedTri);
-        RC_ASSERT(decodedSlot == clusterSlot);
-        RC_ASSERT(decodedTri == threadID);
-        for (uint corner = 0; corner < 3; ++corner)
+        taskClusterInput input;
+        input.clusterSlot = *rc::gen::inRange(0u, MAX_CLUSTERS);
+        input.globalClusterIndex = *rc::gen::arbitrary<uint>();
+        input.triangleCount = *rc::gen::oneOf(rc::gen::inRange(0u, 70u), rc::gen::arbitrary<uint>());
+        input.packedID = *rc::gen::arbitrary<uint>();
+        const uint64_t surviveMask = *rc::gen::arbitrary<uint64_t>();
+        const std::array<uint, 3> clusterArgsAfterCull = { input.globalClusterIndex, input.triangleCount, input.packedID };
+
+        const meshGroupModel mesh = runMeshGroup(runTaskGroup(input, surviveMask, ascendingThreadOrder()).payload);
+        std::set<uint> meshTriangles;
+        for (const meshPrimitiveModel& primitive : mesh.written)
         {
-            const uint emitted = indexOffset + threadID * 3 + corner;
-            const uint resolved = indexOffset + decodedTri * 3 + corner;
-            RC_ASSERT(emitted == resolved);
-            RC_ASSERT(resolved - indexOffset < (std::min)(indexCount, CLUSTER_INDEX_CAPACITY));
+            uint decodedSlot = 0;
+            uint decodedTri = 0;
+            decodeVisID(primitive.visID, decodedSlot, decodedTri);
+            RC_ASSERT(decodedSlot == input.clusterSlot);
+            RC_ASSERT(primitive.headerCluster == clusterArgsAfterCull[0]);
+            RC_ASSERT(decodedTri == primitive.headerTri);
+            RC_ASSERT(laneInCluster(input.triangleCount, decodedTri));
+            meshTriangles.insert(decodedTri);
         }
+
+        const std::vector<uint> visibleTris = rasterizerCompactedOrder(input.triangleCount, surviveMask);
+        const std::array<uint, 3> clusterArgsAfterRasterizer = { clusterArgsAfterCull[0], static_cast<uint>(visibleTris.size()), clusterArgsAfterCull[2] };
+        std::set<uint> vertexTriangles;
+        for (uint vertexID = 0; vertexID < 3 * CLUSTER_TRIANGLES; ++vertexID)
+        {
+            if (vertexID >= clusterArgsAfterRasterizer[1] * 3)
+            {
+                continue;
+            }
+            const uint localTri = visibleTris[vertexID / 3];
+            uint decodedSlot = 0;
+            uint decodedTri = 0;
+            decodeVisID(encodeVisID(input.clusterSlot, localTri), decodedSlot, decodedTri);
+            RC_ASSERT(decodedSlot == input.clusterSlot);
+            RC_ASSERT(decodedTri == localTri);
+            RC_ASSERT(clusterArgsAfterRasterizer[0] == clusterArgsAfterCull[0]);
+            RC_ASSERT(laneInCluster(input.triangleCount, decodedTri));
+            vertexTriangles.insert(decodedTri);
+        }
+        RC_ASSERT(vertexTriangles == meshTriangles);
+        RC_ASSERT(vertexTriangles.size() == visibleTris.size());
     };
-    EXPECT_PROPERTY("the MS visID decodes to (slot, original triangle) and the mesh resolve reads exactly the indices the MS emitted, inside the clamped range", property);
+    EXPECT_PROPERTY("both paths' visIDs decode to (slot, original meshlet triangle), the resolve reads header clusterArgs.x on both paths, and both paths rasterize the same triangle set", property);
 }
 
 TEST(meshCull_boundary_visid_field_widths_cover_both_passes)
@@ -865,16 +1519,18 @@ TEST(meshCull_boundary_visid_field_widths_cover_both_passes)
     EXPECT_EQ(tri, CLUSTER_TRIANGLES - 1u);
 }
 
+
 TEST(meshCull_invariant_mesh_only_code_is_guarded_by_engine_use_ms)
 {
     const std::string visBuffer = readText(VISBUFFER_SHADER);
     const std::string shaderSource = readText(SHADER_SOURCE);
-    if (visBuffer.empty() || shaderSource.empty())
+    const std::string common = readText(COMMON_INCLUDE);
+    if (visBuffer.empty() || shaderSource.empty() || common.empty())
     {
-        MESH_CULL_FAIL("cannot read visBuffer.hlsl or shader.cpp (run Tests.exe from Game)");
+        MESH_CULL_FAIL("cannot read visBuffer.hlsl, common.hlsli or shader.cpp (run Tests.exe from Game)");
         return;
     }
-    const std::vector<std::string_view> shaderMarkers = { "MESH_MS_", "SetMeshOutputCounts", "visResolveMeshPath", "clusterTriangleSurvives", "meshDebugStats", "tricull", "visBuffer_ms", "SV_CullPrimitive" };
+    const std::vector<std::string_view> shaderMarkers = { "MESH_MS_", "SetMeshOutputCounts", "clusterTriangleVisible", "clusterTriangleCount", "getClusterTriangleClip", "clusterTriangleSurvives", "meshDebugStats", "tricull", "culling.hlsli", "triCullEnable", "visBuffer_ms", "SV_CullPrimitive", "rasterizer_ts", "DispatchMesh", "visMeshPayload", "gsTriMask", "payload" };
     for (const std::string& line : linesOutsideMeshGuard(visBuffer, shaderMarkers))
     {
         MESH_CULL_FAIL(std::format("visBuffer.hlsl mesh-only code outside #if ENGINE_USE_MS: {}", line));
@@ -885,6 +1541,25 @@ TEST(meshCull_invariant_mesh_only_code_is_guarded_by_engine_use_ms)
         MESH_CULL_FAIL(std::format("shader.cpp emits a MESH_MS_ define outside #if ENGINE_USE_MS: {}", line));
     }
     EXPECT_TRUE(withoutWhitespace(shaderSource).find("std::format(L\"ENGINE_USE_MS={}\",ENGINE_USE_MS)") != std::string::npos);
+
+    const std::vector<std::string_view> sharedDecode = { "loadMeshletTriangle(" };
+    EXPECT_EQ(linesOutsideMeshGuard(visBuffer, sharedDecode).size(), static_cast<size_t>(2));
+    const std::vector<std::string_view> meshletInclude = { "meshlet.hlsli" };
+    EXPECT_EQ(linesOutsideMeshGuard(common, meshletInclude).size(), static_cast<size_t>(1));
+    const std::vector<std::string_view> meshletDefines = { "L\"MESHLET_" };
+    EXPECT_EQ(linesOutsideMeshGuard(shaderSource, meshletDefines).size(), static_cast<size_t>(4));
+}
+
+TEST(meshCull_invariant_shader_loader_accepts_the_task_stage_and_the_off_build_skips_both_mesh_stages)
+{
+    const std::string shaderSource = readNormalized(SHADER_SOURCE);
+    if (shaderSource.empty())
+    {
+        return;
+    }
+    expectCount(shaderSource, SHADER_SOURCE, "if(shaderData.shaderType>shaders::SHADER_AS){", 1);
+    expectCount(shaderSource, SHADER_SOURCE, "#if!ENGINE_USE_MSif(shaderData.shaderType==shaders::SHADER_MS||shaderData.shaderType==shaders::SHADER_AS){continue;}#endif", 1);
+    expectCount(shaderSource, SHADER_SOURCE, "makeShaderDefine(L\"MESH_MS_TASK_THREADS\",MESH_MS_TASK_THREADS)", 1);
 }
 
 TEST(meshCull_invariant_every_mesh_define_the_shader_uses_is_emitted_by_shader_cpp)
@@ -898,7 +1573,8 @@ TEST(meshCull_invariant_every_mesh_define_the_shader_uses_is_emitted_by_shader_c
     }
     const std::string normalizedSource = withoutWhitespace(shaderSource);
     const std::set<std::string> used = identifiersWithPrefix(visBuffer, "MESH_MS_");
-    EXPECT_TRUE(used.size() >= 3);
+    EXPECT_TRUE(used.size() >= 4);
+    EXPECT_TRUE(used.contains("MESH_MS_TASK_THREADS"));
     for (const std::string& name : used)
     {
         const std::string emitted = std::format("makeShaderDefine(L\"{}\",{})", name, name);

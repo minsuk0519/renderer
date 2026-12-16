@@ -2043,7 +2043,6 @@ namespace culltest
 		constexpr uint VISID_TRI_BITS = 6;
 		constexpr uint VISID_TRI_MASK = (1u << VISID_TRI_BITS) - 1u;
 		constexpr uint VISID_CLUSTER_MASK = (1u << 18) - 1u;
-		constexpr uint CLUSTER_INDEX_CAPACITY = 3 * THREADS_NUM_CLUSTERS;
 		constexpr uint PACKED_OBJECT_SHIFT = 16;
 		constexpr std::array<const char*, 2> MESHEQ_VARIANT_NAMES = { "production", "hzbOff" };
 		constexpr DirectX::XMFLOAT3 MESHEQ_OVERVIEW_OFFSET = { 0.0f, 1.0f, 2.5f };
@@ -2051,7 +2050,7 @@ namespace culltest
 		struct meshPixelKey
 		{
 			uint packedID = 0;
-			uint indexOffset = 0;
+			uint globalClusterIndex = 0;
 			uint triangle = 0;
 
 			bool operator==(const meshPixelKey&) const = default;
@@ -2071,9 +2070,9 @@ namespace culltest
 			std::vector<uint> coveredObjects;
 		};
 
-		uint meshTriangleCount(uint indexCount)
+		uint meshTriangleCount(uint recordTriangles)
 		{
-			return (std::min)((std::min)(indexCount, CLUSTER_INDEX_CAPACITY) / 3, THREADS_NUM_CLUSTERS);
+			return (std::min)(recordTriangles, THREADS_NUM_CLUSTERS);
 		}
 
 		uint visIDSlot(uint visID)
@@ -2084,28 +2083,25 @@ namespace culltest
 		bool vertexPathPixelKey(const culldebug::visBufferCapture& vis, uint visID, meshPixelKey& key)
 		{
 			const uint slot = visIDSlot(visID);
-			const uint compactedTri = visID & VISID_TRI_MASK;
+			const uint localTri = visID & VISID_TRI_MASK;
 			if (slot >= vis.clusterArgs.size())
 			{
 				return false;
 			}
 			const std::array<uint, 3>& args = vis.clusterArgs[slot];
-			const size_t entry = static_cast<size_t>(slot) * THREADS_NUM_CLUSTERS + compactedTri;
-			if (compactedTri >= args[1] / 3 || entry >= vis.visibleTris.size())
+			const size_t listBegin = static_cast<size_t>(slot) * THREADS_NUM_CLUSTERS;
+			const size_t listEnd = listBegin + meshTriangleCount(args[1]);
+			if (listEnd > vis.visibleTris.size())
 			{
 				return false;
 			}
-			const uint firstIndex = vis.visibleTris[entry];
-			if (firstIndex < args[0])
+			const auto first = vis.visibleTris.begin() + static_cast<std::ptrdiff_t>(listBegin);
+			const auto last = vis.visibleTris.begin() + static_cast<std::ptrdiff_t>(listEnd);
+			if (std::find(first, last, localTri) == last)
 			{
 				return false;
 			}
-			const uint indexDelta = firstIndex - args[0];
-			if (indexDelta % 3 != 0 || indexDelta / 3 >= THREADS_NUM_CLUSTERS)
-			{
-				return false;
-			}
-			key = { args[2], args[0], indexDelta / 3 };
+			key = { args[2], args[0], localTri };
 			return true;
 		}
 
@@ -2149,7 +2145,7 @@ namespace culltest
 			uint64_t sum = 0;
 			for (const std::array<uint, 3>& args : vis.clusterArgs)
 			{
-				sum += args[1] / 3;
+				sum += args[1];
 			}
 			return sum;
 		}
