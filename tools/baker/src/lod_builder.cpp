@@ -1788,21 +1788,6 @@ namespace meshrecon
 	{
 		std::string text;
 
-		text += "Number of LODs : ";
-		text += std::to_string(chain.levels.size());
-		text += "\n";
-
-		text += "cluster Infos by LOD : \n";
-		for (size_t i = 0; i < chain.levels.size(); ++i)
-		{
-			text += std::to_string(i) + " : ";
-			text += std::to_string(chain.levels[i].clusterCount);
-			text += ", ";
-			text += std::to_string(chain.levels[i].indexCount);
-			text += "\n";
-		}
-		text += "\n";
-
 		text += "(" + std::to_string(extentLength.x) + ", " + std::to_string(extentLength.y) + ", " + std::to_string(extentLength.z) + ")" + "\n";
 		for (const Cluster& cluster : chain.clusters)
 		{
