@@ -9,8 +9,6 @@
 
 namespace meshrecon
 {
-	constexpr uint32_t DEFAULT_LOD_MAX = 7;
-	constexpr uint32_t MAX_LOD_COUNT = 8;
 	constexpr uint32_t DEFAULT_CLUSTER_TRIANGLES = 64;
 	constexpr uint32_t MIN_CLUSTER_TRIANGLES = 4;
 	constexpr uint32_t MAX_CLUSTER_TRIANGLES = 64;
@@ -51,7 +49,6 @@ namespace meshrecon
 	{
 		std::vector<uint32_t> indices;
 		SphereBounds self;
-		SphereBounds parent;
 		BoxBounds box;
 	};
 
@@ -119,7 +116,6 @@ namespace meshrecon
 	struct LodBuildParams
 	{
 		uint32_t clusterTriangles = DEFAULT_CLUSTER_TRIANGLES;
-		uint32_t maxLods = DEFAULT_LOD_MAX;
 	};
 
 	bool validateLodBuildParams(const LodBuildParams& params, std::string& error);

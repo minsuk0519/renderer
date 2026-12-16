@@ -854,9 +854,15 @@ namespace buf
 
         std::string_view rest = std::string_view(text).substr(lodKeyPos + lodKey.size());
 
+        constexpr int BAKED_LOD_COUNT = 1;
         int lodNum = 0;
-        if (!parseIntField(rest.substr(0, rest.find('\n')), lodNum) || lodNum < 0 || static_cast<uint>(lodNum) > MAX_MESHES_LOD)
+        if (!parseIntField(rest.substr(0, rest.find('\n')), lodNum) || lodNum < 0)
         {
+            return false;
+        }
+        if (lodNum != BAKED_LOD_COUNT)
+        {
+            TC_LOG_ERROR(std::format("parseMeshInfoText: {} LODs found; only a single base level is supported, re-bake the mesh", lodNum).c_str());
             return false;
         }
         out.lodNum = static_cast<uint>(lodNum);
