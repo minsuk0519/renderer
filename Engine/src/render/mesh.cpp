@@ -170,6 +170,10 @@ namespace msh
     {
         constexpr uint TILE_SQUARES = 8;
         constexpr uint TILES_PER_AXIS = TERRAIN_GRID_SQUARES / TILE_SQUARES;
+        constexpr uint INDICES_PER_SQUARE = 6;
+        constexpr uint SQUARES_PER_CLUSTER = TERRAIN_CLUSTER_INDEX_COUNT / INDICES_PER_SQUARE;
+        constexpr uint ROWS_PER_CLUSTER = SQUARES_PER_CLUSTER / TILE_SQUARES;
+        static_assert(SQUARES_PER_CLUSTER % TILE_SQUARES == 0 && TILE_SQUARES % ROWS_PER_CLUSTER == 0);
         const size_t indexCount = static_cast<size_t>(TERRAIN_GRID_SQUARES) * TERRAIN_GRID_SQUARES * 6;
         std::vector<uint> indices(indexCount, 0u);
 
@@ -186,7 +190,8 @@ namespace msh
                 {
                     for (uint tx = 0; tx < TILE_SQUARES; ++tx)
                     {
-                        const uint square = tx + ty * TILE_SQUARES + TILE_SQUARES * TILE_SQUARES * gx + gy * TERRAIN_GRID_SQUARES * TILE_SQUARES;
+                        const uint tileSlot = (ty / ROWS_PER_CLUSTER) * SQUARES_PER_CLUSTER + tx * ROWS_PER_CLUSTER + ty % ROWS_PER_CLUSTER;
+                        const uint square = tileSlot + TILE_SQUARES * TILE_SQUARES * gx + gy * TERRAIN_GRID_SQUARES * TILE_SQUARES;
                         const uint u = gx * TILE_SQUARES + tx;
                         const uint v = gy * TILE_SQUARES + ty;
                         const size_t first = static_cast<size_t>(square) * 6;

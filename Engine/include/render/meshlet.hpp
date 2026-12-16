@@ -30,7 +30,8 @@ namespace meshlet
 		emptyCluster,
 		notTriangleList,
 		tooManyTriangles,
-		sourceOutOfRange
+		sourceOutOfRange,
+		spanExceeded
 	};
 
 	struct meshletHeader
@@ -48,7 +49,6 @@ namespace meshlet
 		std::vector<uint> vertexTable;
 		std::vector<uint> triangleWords;
 		uint triangleCount = 0;
-		uint duplicateCount = 0;
 	};
 
 	struct meshStreams

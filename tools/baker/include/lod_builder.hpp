@@ -134,6 +134,8 @@ namespace meshrecon
 	void computeClusterBoxes(const std::vector<ClusterVertex>& vertices, LodChain& chain);
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, size_t triangleCount, const LodBuildParams& params, const LodChain& chain);
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain);
+	void buildMeshletWindowTable(const std::vector<uint32_t>& clusterIndices, std::vector<uint32_t>& vertexTable, std::vector<uint32_t>& localIndices);
+	bool applyMeshletWindow(PreparedMesh& mesh, LodChain& chain, std::string& error);
 	std::string formatObj(const PreparedMesh& mesh, const std::vector<Triangle>& lodTriangles);
 	std::string formatInfo(const LodChain& chain, const Vec3d& extentLength);
 }

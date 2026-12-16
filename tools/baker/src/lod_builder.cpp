@@ -1,8 +1,10 @@
 #include <lod_builder.hpp>
 #include <meshoptimizer.h>
+#include <render/meshlet.hpp>
 #include <system/logger.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <format>
@@ -1740,6 +1742,229 @@ namespace meshrecon
 			}
 		}
 		return std::string();
+	}
+
+	namespace
+	{
+		constexpr uint32_t NO_COPY = 0xFFFFFFFFu;
+
+		uint32_t highestTableCopy(const std::vector<uint32_t>& table, const uint32_t source)
+		{
+			for (uint32_t i = static_cast<uint32_t>(table.size()); i > 0; --i)
+			{
+				if (table[i - 1u] == source)
+				{
+					return i - 1u;
+				}
+			}
+			return NO_COPY;
+		}
+
+		uint32_t countDistinctNewSources(const std::array<uint32_t, 3>& sources, const std::array<uint32_t, 3>& copies)
+		{
+			uint32_t distinct = 0;
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] != NO_COPY)
+				{
+					continue;
+				}
+				bool seenEarlier = false;
+				for (uint32_t j = 0; j < k; ++j)
+				{
+					if (copies[j] == NO_COPY && sources[j] == sources[k])
+					{
+						seenEarlier = true;
+					}
+				}
+				if (!seenEarlier)
+				{
+					++distinct;
+				}
+			}
+			return distinct;
+		}
+
+		void dropLowestExistingCopy(const std::array<uint32_t, 3>& sources, std::array<uint32_t, 3>& copies, const uint32_t lowestCopy)
+		{
+			uint32_t lowestSource = 0;
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] == lowestCopy)
+				{
+					lowestSource = sources[k];
+				}
+			}
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (sources[k] == lowestSource)
+				{
+					copies[k] = NO_COPY;
+				}
+			}
+		}
+
+		void fitTriangleToWindow(const std::array<uint32_t, 3>& sources, std::array<uint32_t, 3>& copies, const uint32_t tableSize)
+		{
+			for (;;)
+			{
+				const uint32_t newCount = countDistinctNewSources(sources, copies);
+				uint32_t lowest = tableSize;
+				uint32_t highest = 0;
+				bool anyExisting = false;
+				for (uint32_t k = 0; k < 3; ++k)
+				{
+					if (copies[k] == NO_COPY)
+					{
+						continue;
+					}
+					anyExisting = true;
+					lowest = (std::min)(lowest, copies[k]);
+					highest = (std::max)(highest, copies[k]);
+				}
+				if (newCount > 0)
+				{
+					highest = (std::max)(highest, tableSize + newCount - 1u);
+				}
+				if (!anyExisting || highest - lowest <= meshlet::MAX_SPAN)
+				{
+					return;
+				}
+				dropLowestExistingCopy(sources, copies, lowest);
+			}
+		}
+
+		bool rewriteClusterIndices(PreparedMesh& mesh, std::vector<uint32_t>& indices, const char* kind, const size_t clusterNumber, std::string& error)
+		{
+			const size_t sourceVertexCount = mesh.positions.size();
+			if (!std::ranges::all_of(indices, [sourceVertexCount](const uint32_t index) { return index < sourceVertexCount; }))
+			{
+				error = std::format("{} cluster {} references a vertex out of range", kind, clusterNumber);
+				return false;
+			}
+
+			std::vector<uint32_t> table;
+			std::vector<uint32_t> local;
+			buildMeshletWindowTable(indices, table, local);
+			if (table.empty())
+			{
+				error = std::format("{} cluster {} cannot be windowed ({} indices)", kind, clusterNumber, indices.size());
+				return false;
+			}
+
+			std::vector<uint32_t> globalOf(table.size(), 0);
+			for (size_t e = 0; e < table.size(); ++e)
+			{
+				const bool alreadySeen = std::find(table.begin(), table.begin() + static_cast<std::ptrdiff_t>(e), table[e]) != table.begin() + static_cast<std::ptrdiff_t>(e);
+				if (alreadySeen)
+				{
+					const Vec3d copiedPosition = mesh.positions[table[e]];
+					const Vec3d copiedNormal = mesh.normals[table[e]];
+					mesh.positions.push_back(copiedPosition);
+					mesh.normals.push_back(copiedNormal);
+					globalOf[e] = static_cast<uint32_t>(mesh.positions.size() - 1u);
+				}
+				else
+				{
+					globalOf[e] = table[e];
+				}
+			}
+
+			for (size_t i = 0; i < indices.size(); ++i)
+			{
+				TC_ASSERT(local[i] < globalOf.size());
+				indices[i] = globalOf[local[i]];
+			}
+
+			meshlet::encodedMeshlet encoded;
+			const meshlet::encodeResult result = meshlet::encodeMeshlet(indices, static_cast<uint32_t>(mesh.positions.size()), encoded);
+			if (result != meshlet::encodeResult::ok)
+			{
+				error = std::format("{} cluster {} does not encode after windowing (result {})", kind, clusterNumber, static_cast<unsigned>(result));
+				return false;
+			}
+			return true;
+		}
+	}
+
+	void buildMeshletWindowTable(const std::vector<uint32_t>& clusterIndices, std::vector<uint32_t>& vertexTable, std::vector<uint32_t>& localIndices)
+	{
+		vertexTable.clear();
+		localIndices.clear();
+
+		if (clusterIndices.empty() || clusterIndices.size() % 3 != 0 || clusterIndices.size() / 3 > meshlet::MAX_TRIANGLES)
+		{
+			return;
+		}
+
+		const size_t triangleCount = clusterIndices.size() / 3;
+		localIndices.assign(clusterIndices.size(), 0);
+		vertexTable.reserve(clusterIndices.size());
+
+		for (size_t t = 0; t < triangleCount; ++t)
+		{
+			const std::array<uint32_t, 3> sources = { clusterIndices[t * 3 + 0], clusterIndices[t * 3 + 1], clusterIndices[t * 3 + 2] };
+			std::array<uint32_t, 3> copies = { NO_COPY, NO_COPY, NO_COPY };
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				copies[k] = highestTableCopy(vertexTable, sources[k]);
+			}
+
+			fitTriangleToWindow(sources, copies, static_cast<uint32_t>(vertexTable.size()));
+
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] != NO_COPY)
+				{
+					continue;
+				}
+				const uint32_t appendedIndex = static_cast<uint32_t>(vertexTable.size());
+				vertexTable.push_back(sources[k]);
+				for (uint32_t j = k; j < 3; ++j)
+				{
+					if (sources[j] == sources[k])
+					{
+						copies[j] = appendedIndex;
+					}
+				}
+			}
+
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				localIndices[t * 3 + k] = copies[k];
+			}
+		}
+
+		TC_ASSERT(vertexTable.size() <= clusterIndices.size());
+		TC_ASSERT(localIndices.size() == clusterIndices.size());
+	}
+
+	bool applyMeshletWindow(PreparedMesh& mesh, LodChain& chain, std::string& error)
+	{
+		error.clear();
+		if (mesh.positions.size() != mesh.normals.size())
+		{
+			error = std::format("position count {} differs from normal count {}", mesh.positions.size(), mesh.normals.size());
+			return false;
+		}
+
+		for (size_t i = 0; i < chain.clusters.size(); ++i)
+		{
+			if (!rewriteClusterIndices(mesh, chain.clusters[i].indices, "LOD", i, error))
+			{
+				return false;
+			}
+		}
+		for (size_t i = 0; i < chain.dag.clusters.size(); ++i)
+		{
+			if (!rewriteClusterIndices(mesh, chain.dag.clusters[i].indices, "DAG", i, error))
+			{
+				return false;
+			}
+		}
+
+		TC_ASSERT(mesh.positions.size() == mesh.normals.size());
+		return true;
 	}
 
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain)

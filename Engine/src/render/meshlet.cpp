@@ -10,7 +10,6 @@ namespace meshlet
 
 namespace
 {
-	constexpr uint NO_COPY = 0xFFFFFFFFu;
 	constexpr uint INVALID_RECORD = 0xFFFFFFFFu;
 
 	uint trianglesToWordCount(const uint triangleCount)
@@ -18,90 +17,17 @@ namespace
 		return (triangleCount + TRIANGLES_PER_DWORD - 1u) / TRIANGLES_PER_DWORD;
 	}
 
-	uint highestTableCopy(const std::vector<uint>& table, const uint source)
+	uint findOrAppendSource(std::vector<uint>& table, const uint source)
 	{
-		for (uint i = static_cast<uint>(table.size()); i > 0; --i)
+		for (uint i = 0; i < table.size(); ++i)
 		{
-			if (table[i - 1u] == source)
+			if (table[i] == source)
 			{
-				return i - 1u;
+				return i;
 			}
 		}
-		return NO_COPY;
-	}
-
-	uint countDistinctNewSources(const std::array<uint, 3>& sources, const std::array<uint, 3>& copies)
-	{
-		uint distinct = 0;
-		for (uint k = 0; k < 3; ++k)
-		{
-			if (copies[k] != NO_COPY)
-			{
-				continue;
-			}
-			bool seenEarlier = false;
-			for (uint j = 0; j < k; ++j)
-			{
-				if (copies[j] == NO_COPY && sources[j] == sources[k])
-				{
-					seenEarlier = true;
-				}
-			}
-			if (!seenEarlier)
-			{
-				++distinct;
-			}
-		}
-		return distinct;
-	}
-
-	void dropLowestExistingCopy(const std::array<uint, 3>& sources, std::array<uint, 3>& copies, const uint lowestCopy)
-	{
-		uint lowestSource = 0;
-		for (uint k = 0; k < 3; ++k)
-		{
-			if (copies[k] == lowestCopy)
-			{
-				lowestSource = sources[k];
-			}
-		}
-		for (uint k = 0; k < 3; ++k)
-		{
-			if (sources[k] == lowestSource)
-			{
-				copies[k] = NO_COPY;
-			}
-		}
-	}
-
-	void fitTriangleToWindow(const std::array<uint, 3>& sources, std::array<uint, 3>& copies, const uint tableSize)
-	{
-		for (;;)
-		{
-			const uint newCount = countDistinctNewSources(sources, copies);
-			uint lowest = tableSize;
-			uint highest = 0;
-			bool anyExisting = false;
-			for (uint k = 0; k < 3; ++k)
-			{
-				if (copies[k] == NO_COPY)
-				{
-					continue;
-				}
-				anyExisting = true;
-				lowest = (std::min)(lowest, copies[k]);
-				highest = (std::max)(highest, copies[k]);
-			}
-			if (newCount > 0)
-			{
-				highest = (std::max)(highest, tableSize + newCount - 1u);
-			}
-			if (!anyExisting || highest - lowest <= MAX_SPAN)
-			{
-				return;
-			}
-			dropLowestExistingCopy(sources, copies, lowest);
-		}
+		table.push_back(source);
+		return static_cast<uint>(table.size()) - 1u;
 	}
 }
 
@@ -177,48 +103,29 @@ encodeResult encodeMeshlet(const std::span<const uint> clusterIndices, const uin
 
 	for (uint t = 0; t < triangleCount; ++t)
 	{
-		const std::array<uint, 3> sources = { clusterIndices[t * 3u + 0u], clusterIndices[t * 3u + 1u], clusterIndices[t * 3u + 2u] };
-		std::array<uint, 3> copies = { NO_COPY, NO_COPY, NO_COPY };
-		std::array<bool, 3> hadEntry = { false, false, false };
+		std::array<uint, 3> local = {};
 		for (uint k = 0; k < 3; ++k)
 		{
-			copies[k] = highestTableCopy(out.vertexTable, sources[k]);
-			hadEntry[k] = copies[k] != NO_COPY;
-		}
-
-		fitTriangleToWindow(sources, copies, static_cast<uint>(out.vertexTable.size()));
-
-		for (uint k = 0; k < 3; ++k)
-		{
-			if (copies[k] != NO_COPY)
-			{
-				continue;
-			}
-			const uint appendedIndex = static_cast<uint>(out.vertexTable.size());
-			out.vertexTable.push_back(sources[k]);
-			if (hadEntry[k])
-			{
-				++out.duplicateCount;
-			}
-			for (uint j = k; j < 3; ++j)
-			{
-				if (sources[j] == sources[k])
-				{
-					copies[j] = appendedIndex;
-				}
-			}
+			local[k] = findOrAppendSource(out.vertexTable, clusterIndices[t * 3u + k]);
 		}
 
 		uint rotation = 0;
 		for (uint k = 1; k < 3; ++k)
 		{
-			if (copies[k] < copies[rotation])
+			if (local[k] < local[rotation])
 			{
 				rotation = k;
 			}
 		}
-		const uint base = copies[rotation];
-		const uint record = packTriangleRecord(base, copies[(rotation + 1u) % 3u] - base, copies[(rotation + 2u) % 3u] - base);
+		const uint base = local[rotation];
+		const uint delta1 = local[(rotation + 1u) % 3u] - base;
+		const uint delta2 = local[(rotation + 2u) % 3u] - base;
+		if (delta1 > MAX_SPAN || delta2 > MAX_SPAN)
+		{
+			out = encodedMeshlet{};
+			return encodeResult::spanExceeded;
+		}
+		const uint record = packTriangleRecord(base, delta1, delta2);
 		TC_ASSERT(record != INVALID_RECORD);
 		TC_ASSERT(base < out.vertexTable.size());
 		out.triangleWords[t / TRIANGLES_PER_DWORD] |= record << ((t % TRIANGLES_PER_DWORD) * TRIANGLE_BITS);
@@ -330,11 +237,17 @@ void encodeMeshStreams(const meshData& meshdata, const std::span<const uint> ind
 	}
 	out.headers.reserve(static_cast<size_t>(totalLodClusters) + dag.leaves.size() + dag.clusters.size());
 
+	uint spanFailures = 0;
 	const auto appendSlice = [&](const std::span<const uint> slice, const bool sliceInRange)
 	{
 		meshletHeader header;
 		encodedMeshlet encoded;
-		if (sliceInRange && encodeMeshlet(slice, sourceVertexCount, encoded) == encodeResult::ok)
+		const encodeResult result = sliceInRange ? encodeMeshlet(slice, sourceVertexCount, encoded) : encodeResult::emptyCluster;
+		if (result == encodeResult::spanExceeded)
+		{
+			++spanFailures;
+		}
+		if (result == encodeResult::ok)
 		{
 			header.vertexOffset = static_cast<uint>(out.vertexTable.size());
 			header.triangleOffset = static_cast<uint>(out.triangleWords.size());
@@ -381,6 +294,11 @@ void encodeMeshStreams(const meshData& meshdata, const std::span<const uint> ind
 	{
 		const bool inRange = static_cast<uint64_t>(cluster.indexOffset) + cluster.indexCount <= dag.indices.size();
 		appendSlice(inRange ? std::span<const uint>(dag.indices).subspan(cluster.indexOffset, cluster.indexCount) : std::span<const uint>(), inRange);
+	}
+
+	if (spanFailures > 0)
+	{
+		TC_LOG_ERROR(std::format("[Meshlet] {} clusters exceed the meshlet delta window of {}; re-bake the mesh", spanFailures, MAX_SPAN).c_str());
 	}
 
 	TC_ASSERT(out.headers.size() == static_cast<size_t>(totalLodClusters) + dag.leaves.size() + dag.clusters.size());

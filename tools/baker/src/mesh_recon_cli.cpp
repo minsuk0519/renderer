@@ -71,6 +71,12 @@ namespace meshrecon
 				return false;
 			}
 
+			if (!applyMeshletWindow(result.mesh, result.chain, error))
+			{
+				error = "meshlet window: " + error;
+				return false;
+			}
+
 			result.objText = formatObj(result.mesh, collectLodTriangles(result.chain));
 			result.infoText = formatInfo(result.chain, result.mesh.extentLength);
 			out = std::move(result);
