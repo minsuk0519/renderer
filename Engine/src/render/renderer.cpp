@@ -38,9 +38,6 @@ uint frameIndex = 0;
 renderer e_globRenderer;
 renderBuf e_globGPUBuffer;
 
-//TODO : Split this
-constexpr uint COPYING_GPU_BUFFER_SIZE = 262144 * 8;
-
 namespace renderGuiSetting
 {
 	struct AOConstants
@@ -388,7 +385,6 @@ void bindglobalBuffers()
 //	descriptor* clustersizeUAV = localClusterSizeBuffer->getDesc(buf::GBF_UAV);
 //	descriptor* meshInfoBufferSRV = ubManager->meshInfoBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* lodInfoBufferSRV = ubManager->lodInfoBuffer->getDesc(buf::GBF_SRV);
-//	descriptor* clusterInfoBufferSRV = ubManager->clusterInfoBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* vertexIDBufferSRV = ubManager->vertexIDBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* vertexIDBufferUAV = ubManager->vertexIDBuffer->getDesc(buf::GBF_UAV);
 //	descriptor* clusterBoundBufferSRV = ubManager->clusterBoundBuffer->getDesc(buf::GBF_SRV);
@@ -397,11 +393,9 @@ void bindglobalBuffers()
 //	descriptor* outDebugBufferUAV = outDebugBuffer->getDesc(buf::GBF_UAV);
 //#endif // #if ENGINE_DEBUG_BUFFER
 //	descriptor* unifiedVertexBufferSRV = ubManager->unifiedVertexBuffer->getDesc(buf::GBF_SRV);
-//	descriptor* unifiedIndexBufferSRV = ubManager->unifiedIndexBuffer->getDesc(buf::GBF_SRV);
 //	descriptor* camDesc = e_globWorld.getMainCam()->getDesc();
 //
 //	render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-//	render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
 }
 
 bool initGui()
@@ -1174,7 +1168,9 @@ void renderer::recordVisBufferMeshDispatch(const Microsoft::WRL::ComPtr<ID3D12Gr
 	commandqueue* graphicQueue = render::getCmdQueue(render::QUEUE_GRAPHIC);
 
 	graphicQueue->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-	graphicQueue->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+	graphicQueue->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 	graphicQueue->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
 	graphicQueue->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
 	graphicQueue->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
@@ -1461,10 +1457,11 @@ void renderer::preDraw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(CBV_DEBUG_MESHVIEW_ID, 1, &debugFBMeshID);
 
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_LOD_INFO_BUFFER, ubManager->lodInfoBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_CLUSTER_INFO_BUFFER, ubManager->clusterInfoBuffer, buf::GBF_SRV);
 
 			msh->draw(cmdList);
 
@@ -1486,12 +1483,10 @@ void renderer::preDraw([[maybe_unused]] float dt)
 
 void renderer::setUpTerrain()
 {
-	const uint indexSize = 512 * 512 * sizeof(uint) * 3 * 2;
-	buffer* terrainVert[3];
+	buffer* terrainVert[2];
 	//TODO : arbitrary size
 	terrainVert[0] = e_globBufAllocator.alloc(nullptr, 513 * 513 * sizeof(float) * 4 * 3, 3, buf::GBF_SRV | buf::GBF_UAV, buf::RESOURCE_ONETIME);
 	terrainVert[1] = e_globBufAllocator.alloc(nullptr, 513 * 513 * sizeof(float) * 4 * 3, 3, buf::GBF_SRV | buf::GBF_UAV, buf::RESOURCE_ONETIME);
-	terrainVert[2] = e_globBufAllocator.alloc(nullptr, indexSize, 3, buf::GBF_SRV | buf::GBF_UAV, buf::RESOURCE_ONETIME);
 
 	buffer* noise = nullptr;
 
@@ -1537,27 +1532,9 @@ void renderer::setUpTerrain()
 		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
 	}
 
-	{
-		auto computeCmdList = render::getCmdQueue(render::QUEUE_COMPUTE)->getCmdList();
+	meshData* newData = msh::setUpTerrain();
 
-		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_GENTERRAININDEX);
-
-		{
-			GPU_EVENT(computeCmdList.Get(), "GenTerrainIndex");
-
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_TERRAIN_INDEX, terrainVert[2], buf::GBF_UAV);
-
-			computeCmdList->Dispatch(64, 64, 1);
-		}
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->execute({ computeCmdList });
-
-		render::getCmdQueue(render::QUEUE_COMPUTE)->flush();
-	}
-
-	meshData* newData = msh::setUpTerrain(indexSize);
-
-	e_globRenderer.uploadMeshToUB(terrainVert[0], terrainVert[1], terrainVert[2], newData, msh::MESH_TERRAIN, MESH_INFO_FLAGS_TERRAIN);
+	e_globRenderer.uploadMeshToUB(terrainVert[0], terrainVert[1], newData, msh::MESH_TERRAIN, MESH_INFO_FLAGS_TERRAIN);
 }
 
 void renderer::setUp()
@@ -1835,7 +1812,7 @@ void renderer::draw([[maybe_unused]] float dt)
 		commandqueue* computeQueue = render::getCmdQueue(render::QUEUE_COMPUTE);
 
 		computeQueue->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
-		computeQueue->sendData(SRV_CLUSTER_INFO_BUFFER, ubManager->clusterInfoBuffer, buf::GBF_SRV);
+		computeQueue->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
 		computeQueue->sendData(SRV_CLUSTER_BOUNDS_BUFFER, ubManager->clusterBoundBuffer, buf::GBF_SRV);
 		computeQueue->sendData(SRV_CLUSTER_LODSELECT_BUFFER, ubManager->clusterLodSelectBuffer, buf::GBF_SRV);
 		computeQueue->sendData(UAV_CLUSTERARGS_BUFFER, ubManager->vertexIDBuffer, buf::GBF_UAV);
@@ -2015,7 +1992,9 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
@@ -2052,7 +2031,9 @@ void renderer::draw([[maybe_unused]] float dt)
 			GPU_EVENT(cmdList.Get(), "Draw GBuffer (Debug Cam)");
 
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_GBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_GBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_GBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
@@ -2099,7 +2080,9 @@ void renderer::draw([[maybe_unused]] float dt)
 		GPU_EVENT(cmdList.Get(), "Draw GBuffer");
 
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
 		render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
@@ -2269,7 +2252,9 @@ void renderer::draw([[maybe_unused]] float dt)
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CULLING_DEBUG_STATS, debugStatsBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_CLUSTER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_UAV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_PROJECTION, e_globWorld.getMainCam()->projectionBuffer, buf::GBF_CBV);
@@ -2311,7 +2296,9 @@ void renderer::draw([[maybe_unused]] float dt)
 			GPU_EVENT(cmdList.Get(), "Draw GBuffer (Post)");
 
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_GRAPHIC)->sendData(SRV_VISBUFFER_INDIRECTION, clusterIndirectionBuffer, buf::GBF_SRV);
@@ -2667,20 +2654,16 @@ void renderer::draw([[maybe_unused]] float dt)
 
 		render::getCmdQueue(render::QUEUE_COMPUTE)->bindPSO(render::PSO_VISBUFFERGBUFFER);
 
-#if ENGINE_USE_MS
-		uint resolveMeshPath = frameUsesMeshPath ? 1u : 0u;
-		render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(CBV_VISBUFFER_RESOLVE, 1, &resolveMeshPath);
-#endif // ENGINE_USE_MS
-
 		{
 			GPU_EVENT(computeCmdList.Get(), "VisBufferGbuffer");
 
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VISBUFFER_VISID, gbufferFB->getFBO(4), buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VISBUFFER_DEPTH, hzbMipBuffer[0], buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VISBUFFER_CLUSTERARGS, ubManager->vertexIDBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VISBUFFER_VISIBLE_TRIS, visibleTriBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VERTEX_BUFFER, ubManager->unifiedVertexBuffer, buf::GBF_SRV);
-			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_INDEX_BUFFER, ubManager->unifiedIndexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_HEADER_BUFFER, ubManager->meshletHeaderBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_VERTEX_BUFFER, ubManager->meshletVertexBuffer, buf::GBF_SRV);
+			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHLET_TRIANGLE_BUFFER, ubManager->meshletTriangleBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_MESHINFO_BUFFER, ubManager->meshInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(SRV_VIEWINFO_BUFFER, viewInfoBuffer, buf::GBF_SRV);
 			render::getCmdQueue(render::QUEUE_COMPUTE)->sendData(UAV_VISBUFFER_MATCOUNTS, materialPixelCountsBuffer, buf::GBF_UAV);
@@ -2882,9 +2865,9 @@ void renderer::drawWorld([[maybe_unused]] float dt)
 {
 }
 
-void renderer::uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, meshData* meshdata, uint meshID, uint flags)
+void renderer::uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags)
 {
-	ubManager->uploadMeshToUB(vertex, norm, index, meshdata, meshID, flags);
+	ubManager->uploadMeshToUB(vertex, norm, meshdata, meshID, flags);
 }
 
 #if ENGINE_DEBUG_RESOURCEVIEW

@@ -41,7 +41,6 @@ class renderBuf
 public:
 //put GPU buffer
 	buffer* UVB = nullptr;
-	buffer* UIB = nullptr;
 };
 
 class renderer
@@ -275,7 +274,7 @@ private:
 
 public:
 	render::UBManager* ubManager = nullptr;
-	void uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, meshData* meshdata, uint meshID, uint flags);
+	void uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags);
 
 	void setVertexBuffer(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint slot, buffer* buf);
 	void setIndexBuffer(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, buffer* buf);

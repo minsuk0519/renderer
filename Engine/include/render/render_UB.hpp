@@ -1,7 +1,10 @@
 #pragma once
 
+#include <vector>
+
 #include <render/renderer.hpp>
 #include <render/buffer.hpp>
+#include <render/meshlet.hpp>
 
 class renderer;
 
@@ -14,12 +17,10 @@ namespace render
 
 	private:
 		buffer* unifiedVertexBuffer = nullptr;
-		buffer* unifiedIndexBuffer = nullptr;
 		buffer* vertexIDBuffer = nullptr;
 
 		buffer* meshInfoBuffer = nullptr;
 		buffer* lodInfoBuffer = nullptr;
-		buffer* clusterInfoBuffer = nullptr;
 		buffer* clusterBoundBuffer = nullptr;
 		buffer* clusterLodSelectBuffer = nullptr;
 		buffer* dagBvhBuffer = nullptr;
@@ -28,9 +29,17 @@ namespace render
 		uint curLodOffset = 0;
 		uint curClusterOffset = 0;
 		uint curBvhNodeOffset = 0;
-		uint curIndexOffset = 0;
+
+		buffer* meshletHeaderBuffer = nullptr;
+		buffer* meshletVertexBuffer = nullptr;
+		buffer* meshletTriangleBuffer = nullptr;
+
+		uint curMeshletVertexOffset = 0;
+		uint curMeshletTriangleOffset = 0;
 
 		bool init();
-		void uploadMeshToUB(buffer* vertex, buffer* norm, buffer* index, meshData* meshdata, uint meshID, uint flags);
+		void uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags);
+		void uploadChunked(buffer* dst, uint dstOffset, std::vector<uint>& data);
+		void uploadMeshlets(const meshlet::meshStreams& streams, uint uploadClusterCount, uint globalClusterBase, uint meshID);
 	};
 };
