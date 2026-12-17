@@ -189,7 +189,7 @@ namespace
 
     bool sameMeshOptions(const meshrecon::Options& a, const meshrecon::Options& b)
     {
-        return a.input == b.input && a.outDir == b.outDir && a.lod.clusterTriangles == b.lod.clusterTriangles && a.lod.maxLods == b.lod.maxLods;
+        return a.input == b.input && a.outDir == b.outDir && a.lod.clusterTriangles == b.lod.clusterTriangles;
     }
 
     bool sameCommand(const baker::Command& a, const baker::Command& b)
@@ -209,7 +209,7 @@ namespace
         c.bvh.input = "dirty.json";
         c.bvh.threadCount = 9;
         c.mesh.input = "dirty.ply";
-        c.mesh.lod.maxLods = 2;
+        c.mesh.lod.clusterTriangles = 8;
         return c;
     }
 
@@ -307,14 +307,26 @@ TEST(bakerDispatch_invariant_parse_command_routes_bvh_mesh_and_legacy_forms)
     {
         baker::Command mesh = dirtyCommand();
         std::string error = "stale";
-        EXPECT_TRUE(baker::parseCommand({ "mesh", "dir/a.ply", "--lod-max", "3", "--out-dir", "o" }, mesh, error));
+        EXPECT_TRUE(baker::parseCommand({ "mesh", "dir/a.ply", "--cluster-size", "16", "--out-dir", "o" }, mesh, error));
         EXPECT_TRUE(error.empty());
         EXPECT_TRUE(mesh.mode == baker::Mode::Mesh);
         meshrecon::Options direct;
         std::string e2;
-        EXPECT_TRUE(meshrecon::parseArgs({ "dir/a.ply", "--lod-max", "3", "--out-dir", "o" }, direct, e2));
+        EXPECT_TRUE(meshrecon::parseArgs({ "dir/a.ply", "--cluster-size", "16", "--out-dir", "o" }, direct, e2));
         EXPECT_TRUE(sameMeshOptions(mesh.mesh, direct));
         EXPECT_TRUE(sameBvhOptions(mesh.bvh, baker::Options{}));
+    }
+    for (const char* lods : { "0", "1", "3", "7", "8", "9" })
+    {
+        baker::Command out = dirtyCommand();
+        std::string commandError = "stale";
+        meshrecon::Options direct;
+        std::string directError;
+        EXPECT_FALSE(baker::parseCommand({ "mesh", "dir/a.ply", "--lod-max", lods, "--out-dir", "o" }, out, commandError));
+        EXPECT_FALSE(meshrecon::parseArgs({ "dir/a.ply", "--lod-max", lods, "--out-dir", "o" }, direct, directError));
+        EXPECT_FALSE(directError.empty());
+        EXPECT_EQ(commandError, directError);
+        EXPECT_TRUE(isDefaultCommand(out));
     }
     const std::vector<std::pair<std::vector<std::string>, baker::Mode>> routed = {
         { { "bvh.json" }, baker::Mode::Bvh },
@@ -539,7 +551,7 @@ TEST(bakerDispatch_fuzz_menu_end_of_input_at_every_prompt_runs_no_job)
     }
     const std::string ply = (dir.root / "grid.ply").string();
     const std::string outDir = (dir.root / "out").string();
-    const std::vector<std::string> meshAnswers = { "2", ply, outDir, "3", "8" };
+    const std::vector<std::string> meshAnswers = { "2", ply, outDir, "8" };
     for (size_t k = 1; k < meshAnswers.size(); ++k)
     {
         const std::vector<std::string> prefix(meshAnswers.begin(), meshAnswers.begin() + static_cast<std::ptrdiff_t>(k));
@@ -608,7 +620,7 @@ TEST(bakerDispatch_roundtrip_menu_mesh_job_writes_the_same_bytes_as_the_command_
     }
 
     {
-        const SessionResult menu = runSession(lines({ "2", (dir.root / "menu" / "grid.ply").string(), "", "", "", "0" }));
+        const SessionResult menu = runSession(lines({ "2", (dir.root / "menu" / "grid.ply").string(), "", "", "0" }));
         EXPECT_EQ(menu.code, codeOf(baker::ExitCode::Ok));
         EXPECT_TRUE(menu.err.empty());
         const SessionResult cli = runArgs({ "mesh", (dir.root / "cli" / "grid.ply").string() });
@@ -620,7 +632,7 @@ TEST(bakerDispatch_roundtrip_menu_mesh_job_writes_the_same_bytes_as_the_command_
     {
         const std::filesystem::path quotedInput = dir.root / "with space" / "grid.ply";
         const std::filesystem::path menuOut = dir.root / "menu out dir";
-        const std::string script = "2\r\n  \"" + quotedInput.string() + "\"  \r\n\"" + menuOut.string() + "\"\r\n 3 \r\n8\r\n0\r\n";
+        const std::string script = "2\r\n  \"" + quotedInput.string() + "\"  \r\n\"" + menuOut.string() + "\"\r\n 8 \r\n0\r\n";
         const SessionResult menu = runSession(script);
         EXPECT_EQ(menu.code, codeOf(baker::ExitCode::Ok));
         if (!menu.err.empty())
@@ -628,14 +640,15 @@ TEST(bakerDispatch_roundtrip_menu_mesh_job_writes_the_same_bytes_as_the_command_
             DISPATCH_FAIL("quoted-path menu job failed: " + menu.err);
         }
         const std::filesystem::path cliOut = dir.root / "cli out dir";
-        const SessionResult cli = runArgs({ "mesh", (dir.root / "cli2" / "grid.ply").string(), "--out-dir", cliOut.string(), "--lod-max", "3", "--cluster-size", "8" });
+        const SessionResult cli = runArgs({ "mesh", (dir.root / "cli2" / "grid.ply").string(), "--out-dir", cliOut.string(), "--cluster-size", "8" });
         EXPECT_EQ(cli.code, codeOf(baker::ExitCode::Ok));
         EXPECT_TRUE(sameFiles(menuOut / "grid_recon.obj", cliOut / "grid_recon.obj"));
         EXPECT_TRUE(sameFiles(menuOut / "grid.info", cliOut / "grid.info"));
         std::string info;
         EXPECT_TRUE(readText(menuOut / "grid.info", info));
-        const bool atMostThreeLods = info.starts_with("Number of LODs : 1\n") || info.starts_with("Number of LODs : 2\n") || info.starts_with("Number of LODs : 3\n");
-        EXPECT_TRUE(atMostThreeLods);
+        EXPECT_TRUE(info.starts_with("("));
+        EXPECT_TRUE(info.find("Number of LODs") == std::string::npos && info.find("cluster Infos by LOD") == std::string::npos);
+        EXPECT_EQ(countOf(menu.out, "Select:"), size_t{ 2 });
         EXPECT_FALSE(std::filesystem::exists(dir.root / "with space" / "grid_recon.obj"));
     }
 }
@@ -658,11 +671,12 @@ TEST(bakerDispatch_invariant_menu_invalid_answer_prints_the_parser_error_and_ret
         bool mesh = true;
     };
     const std::vector<InvalidCase> cases = {
-        { { "2", ply, "", "9", "" }, { ply, "--lod-max", "9" }, true },
-        { { "2", ply, "", "0", "" }, { ply, "--lod-max", "0" }, true },
-        { { "2", ply, "", "", "30" }, { ply, "--cluster-size", "30" }, true },
-        { { "2", ply, "", "x3", "" }, { ply, "--lod-max", "x3" }, true },
-        { { "2", (dir.root / "grid.obj").string(), "", "", "" }, { (dir.root / "grid.obj").string() }, true },
+        { { "2", ply, "", "30" }, { ply, "--cluster-size", "30" }, true },
+        { { "2", ply, "", "0" }, { ply, "--cluster-size", "0" }, true },
+        { { "2", ply, "", "3" }, { ply, "--cluster-size", "3" }, true },
+        { { "2", ply, "", "x3" }, { ply, "--cluster-size", "x3" }, true },
+        { { "2", ply, "", "68" }, { ply, "--cluster-size", "68" }, true },
+        { { "2", (dir.root / "grid.obj").string(), "", "" }, { (dir.root / "grid.obj").string() }, true },
         { { "1", level, "", "0", "" }, { level, "--threads", "0" }, false },
         { { "1", level, "", "", "fast" }, { level, "--fold", "fast" }, false },
         { { "1", level, (dir.root / "out.txt").string(), "", "" }, { level, (dir.root / "out.txt").string() }, false },
@@ -729,7 +743,7 @@ TEST(bakerDispatch_invariant_menu_session_returns_the_last_job_code)
     const std::string missingLevel = (dir.root / "missing.json").string();
 
     const auto meshJob = [](const std::string& path) {
-        return std::vector<std::string>{ "2", path, "", "", "" };
+        return std::vector<std::string>{ "2", path, "", "" };
     };
     const auto script = [](const std::vector<std::vector<std::string>>& jobs, const bool quit) {
         std::vector<std::string> answers;
@@ -757,7 +771,7 @@ TEST(bakerDispatch_invariant_menu_session_returns_the_last_job_code)
         { "good then missing", script({ meshJob(good), meshJob(missing) }, true), baker::ExitCode::Read },
         { "good then no faces, end of input", script({ meshJob(good), meshJob(noFaces) }, false), baker::ExitCode::Bake },
         { "missing then cancelled", script({ meshJob(missing), { "2", "" } }, true), baker::ExitCode::Read },
-        { "missing then invalid answer", script({ meshJob(missing), { "2", good, "", "9", "" } }, true), baker::ExitCode::Read },
+        { "missing then invalid answer", script({ meshJob(missing), { "2", good, "", "9" } }, true), baker::ExitCode::Read },
         { "missing then unknown choice", script({ meshJob(missing), { "7" } }, true), baker::ExitCode::Read },
         { "missing level", script({ { "1", missingLevel, "", "", "" } }, true), baker::ExitCode::Bake },
         { "missing level then good mesh", script({ { "1", missingLevel, "", "", "" }, meshJob(good) }, false), baker::ExitCode::Ok },

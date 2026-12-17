@@ -22,6 +22,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2236,16 +2237,17 @@ TEST(dagInsight_fuzz_engine_load_mesh_info_drops_only_the_broken_part_and_keeps_
             }
         }
 
-        const size_t lodKeyAt = control.text.find("Number of LODs : ");
-        if (lodKeyAt == std::string::npos)
+        if (!control.text.starts_with("(") || control.text.find("Number of LODs") != std::string::npos || control.text.find("cluster Infos by LOD") != std::string::npos)
         {
-            DAG_INSIGHT_FAIL(control.name + ": the baked .info text has no 'Number of LODs' key");
+            DAG_INSIGHT_FAIL(control.name + ": the baked .info text does not start with the extent line or still carries a LOD header");
             continue;
         }
         std::string badBase = control.text;
-        badBase[lodKeyAt] = 'X';
+        badBase[0] = 'X';
         meshData rejected;
         EXPECT_FALSE(loadInfoText(badBase, control.record, vertexCount, rejected));
+        meshData legacy;
+        EXPECT_FALSE(loadInfoText("Number of LODs : 1\ncluster Infos by LOD : \n0 : " + std::to_string(control.record.lods.front().clusterCount) + ", " + std::to_string(control.record.lods.front().totalIndicesCount) + "\n\n" + control.text, control.record, vertexCount, legacy));
     }
 }
 
@@ -2389,4 +2391,72 @@ TEST(dagInsight_fuzz_property_random_damage_after_the_dag_label_never_rejects_th
         }
     };
     EXPECT_PROPERTY("random replace/delete/insert damage after the DAG label never rejects the mesh or changes its regular LODs, keeps the MESH_DAG_STATUS invariants, and damage confined to the BVH section never drops or changes the DAG core", property);
+}
+
+TEST(dagInsight_fuzz_engine_cluster_line_count_different_from_dag_leaves_drops_only_the_dag)
+{
+    size_t mutantsChecked = 0;
+    for (const controlBake& control : controlBakes())
+    {
+        const size_t extentEnd = control.text.find('\n');
+        const size_t dagAt = control.text.find("\nCluster DAG version : ");
+        if (extentEnd == std::string::npos || dagAt == std::string::npos || extentEnd >= dagAt)
+        {
+            DAG_INSIGHT_FAIL(control.name + ": the baked .info text has no extent line before the DAG section");
+            continue;
+        }
+        std::vector<std::pair<size_t, size_t>> clusterLines;
+        size_t pos = extentEnd + 1;
+        while (pos <= dagAt)
+        {
+            const size_t end = control.text.find('\n', pos);
+            if (end == std::string::npos || end > dagAt)
+            {
+                break;
+            }
+            if (end > pos)
+            {
+                clusterLines.emplace_back(pos, end + 1);
+            }
+            pos = end + 1;
+        }
+        if (clusterLines.size() != control.record.clusters.size() || clusterLines.size() < 2)
+        {
+            DAG_INSIGHT_FAIL(std::format("{}: {} cluster lines but the record holds {} clusters", control.name, clusterLines.size(), control.record.clusters.size()));
+            continue;
+        }
+
+        for (const size_t k : { size_t{ 0 }, clusterLines.size() / 2, clusterLines.size() - 1 })
+        {
+            const auto [start, end] = clusterLines[k];
+            const std::string line = control.text.substr(start, end - start);
+            const uint removedIndices = control.record.clusters[k].indexCount;
+            std::string fewer = control.text;
+            fewer.erase(start, end - start);
+            std::string more = control.text;
+            more.insert(end, line);
+
+            for (const auto& [label, text, delta] : { std::tuple<const char*, const std::string*, int>{ "cluster line removed", &fewer, -1 }, std::tuple<const char*, const std::string*, int>{ "cluster line duplicated", &more, 1 } })
+            {
+                ++mutantsChecked;
+                buf::meshInfoRecord record;
+                if (!buf::parseMeshInfoText(*text, record))
+                {
+                    DAG_INSIGHT_FAIL(std::format("{} / {} {}: the mesh is rejected instead of keeping its base level", control.name, label, k));
+                    continue;
+                }
+                const size_t expectedClusters = control.record.clusters.size() + static_cast<size_t>(static_cast<std::ptrdiff_t>(delta));
+                const uint64_t expectedIndices = delta < 0 ? uint64_t{ control.record.lods.front().totalIndicesCount } - removedIndices : uint64_t{ control.record.lods.front().totalIndicesCount } + removedIndices;
+                if (record.lodNum != 1u || record.lods.size() != 1u || record.clusters.size() != expectedClusters || record.lods.front().clusterCount != expectedClusters || record.lods.front().totalIndicesCount != expectedIndices)
+                {
+                    DAG_INSIGHT_FAIL(std::format("{} / {} {}: the base level is {} clusters / {} indices, expected {} / {}", control.name, label, k, record.clusters.size(), record.lods.empty() ? 0u : record.lods.front().totalIndicesCount, expectedClusters, expectedIndices));
+                }
+                if (record.dagStatus != buf::MESH_DAG_DROPPED || !dagFullyEmpty(record.dag))
+                {
+                    DAG_INSIGHT_FAIL(std::format("{} / {} {}: DAG leaves no longer match the cluster lines but the DAG status is {} with {} groups", control.name, label, k, dagStatusName(record.dagStatus), record.dag.groups.size()));
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(mutantsChecked >= 6);
 }

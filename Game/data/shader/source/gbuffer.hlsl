@@ -37,9 +37,8 @@ PSInput gbufferIndirect_vs(uint vertexID : SV_VertexID, uint clusterID : SV_Inst
 
     uint clusterSlot = clusterIndirection.Load(clusterID * 4);
 
-    uint indexOffset = clusterArgs.Load((clusterSlot * 3 + 0) * 4);
-    uint indexSize = clusterArgs.Load((clusterSlot * 3 + 1) * 4);
-    uint packedID = clusterArgs.Load((clusterSlot * 3 + 2) * 4);
+    uint3 rec = clusterArgs.Load3(clusterSlot * 12);
+    uint packedID = rec.z;
 
     uint objectInfo = packedID & ((1 << 16) - 1);
     uint meshIndex = objectInfo >> 3;
@@ -50,16 +49,17 @@ PSInput gbufferIndirect_vs(uint vertexID : SV_VertexID, uint clusterID : SV_Inst
 
     uint vertexOffset = mesh.vertexOffset;
 
-    if(vertexID < indexSize)
+    if(vertexID < rec.y * 3)
     {
-        uint triStart = visibleTris.Load((clusterSlot * 64 + (vertexID / 3)) * 4);
-        uint vertexIndex;
-        getVertexIndex(triStart + (vertexID % 3), vertexIndex);
+        uint localTri = visibleTris.Load((clusterSlot * 64 + (vertexID / 3)) * 4);
+        meshletHeader header = loadMeshletHeader(meshletHeaders, rec.x);
+        uint3 corners = loadMeshletTriangle(meshletTriangles, header, localTri);
+        uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, corners[vertexID % 3]);
 
         float3 position;
-        getVertex(vertexOffset + vertexIndex, position);
+        getVertex(vertexOffset + sourceVertex, position);
         float3 normal;
-        getNormal(vertexOffset + vertexIndex, normal);
+        getNormal(vertexOffset + sourceVertex, normal);
 
         viewInfo view;
         getViewInfo(objID, view);
@@ -76,10 +76,9 @@ PSInput gbufferIndirect_vs(uint vertexID : SV_VertexID, uint clusterID : SV_Inst
         scaledNorm.z = normal.z * scale.z;
         result.normal = normalize(quatRotate(rotation, scaledNorm));
         result.objID = objID;
-        result.visID = encodeVisID(clusterSlot, vertexID / 3);
+        result.visID = encodeVisID(clusterSlot, localTri);
 
-        result.output = float4(clusterSlot,meshIndex,objID,vertexIndex);
-        //result.output = uint4(clusterSlot, vertexIndex, indexSize, vertexID);
+        result.output = float4(clusterSlot,meshIndex,objID,sourceVertex);
     }
     else
     {

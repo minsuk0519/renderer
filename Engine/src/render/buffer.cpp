@@ -20,6 +20,7 @@
 #include <utility>
 #include <cstddef>
 #include <limits>
+#include <span>
 #include <string_view>
 
 #include <d3d12.h>
@@ -229,27 +230,6 @@ namespace buf
     }
 
 #endif // ENGINE_DEBUG_RESOURCEVIEW
-
-    namespace
-    {
-        bool parseIntField(std::string_view field, int& out)
-        {
-            size_t start = 0;
-            while (start < field.size() && (field[start] == ' ' || field[start] == '\t' || field[start] == '\r' || field[start] == '\n'))
-            {
-                ++start;
-            }
-            if (start < field.size() && field[start] == '+')
-            {
-                ++start;
-            }
-
-            const char* first = field.data() + start;
-            const char* last = field.data() + field.size();
-            const auto [ptr, ec] = std::from_chars(first, last, out);
-            return ec == std::errc() && ptr != first;
-        }
-    }
 
     namespace
     {
@@ -844,78 +824,13 @@ namespace buf
     {
         out = meshInfoRecord{};
 
-        constexpr std::string_view lodKey = "Number of LODs : ";
-        const size_t lodKeyPos = text.find(lodKey);
-        if (lodKeyPos == std::string::npos)
+        if (text.find("Number of LODs") != std::string::npos || text.find("cluster Infos by LOD") != std::string::npos)
         {
+            TC_LOG_ERROR("parseMeshInfoText: legacy .info with a LOD header; re-bake the mesh");
             return false;
         }
 
-        std::string_view rest = std::string_view(text).substr(lodKeyPos + lodKey.size());
-
-        int lodNum = 0;
-        if (!parseIntField(rest.substr(0, rest.find('\n')), lodNum) || lodNum < 0 || static_cast<uint>(lodNum) > MAX_MESHES_LOD)
-        {
-            return false;
-        }
-        out.lodNum = static_cast<uint>(lodNum);
-
-        constexpr std::string_view firstLodKey = "\n0 : ";
-        const size_t firstLodPos = rest.find(firstLodKey);
-        if (firstLodPos == std::string_view::npos)
-        {
-            return false;
-        }
-        rest = rest.substr(firstLodPos + 1);
-
-        out.lods.reserve(out.lodNum);
-        for (uint i = 0; i < out.lodNum; ++i)
-        {
-            const size_t colon = rest.find(" : ");
-            if (colon == std::string_view::npos)
-            {
-                return false;
-            }
-            int lodIndex = 0;
-            if (!parseIntField(rest.substr(0, colon), lodIndex) || lodIndex < 0 || static_cast<uint>(lodIndex) != i)
-            {
-                return false;
-            }
-            rest = rest.substr(colon + 3);
-
-            const size_t comma = rest.find(", ");
-            if (comma == std::string_view::npos)
-            {
-                return false;
-            }
-            int clusterCount = 0;
-            if (!parseIntField(rest.substr(0, comma), clusterCount) || clusterCount < 0)
-            {
-                return false;
-            }
-            rest = rest.substr(comma + 2);
-
-            const size_t lineEnd = rest.find('\n');
-            if (lineEnd == std::string_view::npos)
-            {
-                return false;
-            }
-            int totalIndices = 0;
-            if (!parseIntField(rest.substr(0, lineEnd), totalIndices) || totalIndices < 0)
-            {
-                return false;
-            }
-            rest = rest.substr(lineEnd + 1);
-
-            out.lods.push_back(meshInfoLod{ static_cast<uint>(clusterCount), static_cast<uint>(totalIndices) });
-        }
-
-        const size_t dataStart = rest.find('\n');
-        if (dataStart == std::string_view::npos)
-        {
-            return false;
-        }
-        const std::string_view tail = rest.substr(dataStart + 1);
+        const std::string_view tail = text;
         constexpr std::string_view dagKey = "\nCluster DAG version : ";
         const size_t dagPos = tail.find(dagKey);
         const bool hasDag = dagPos != std::string_view::npos;
@@ -932,39 +847,41 @@ namespace buf
         }
 
         constexpr float uintRangeEnd = 4294967296.0f;
-        for (const meshInfoLod& lod : out.lods)
+        constexpr uint64_t uintMax = 0xFFFFFFFFull;
+        uint64_t totalIndexCount = 0;
+        while (!numbers.empty())
         {
-            uint totalIndexCount = 0;
-            for (uint j = 0; j < lod.clusterCount; ++j)
-            {
-                float values[11] = {};
-                if (!ParseReals(numbers, 11, values) || !(values[0] >= 0.0f) || values[0] >= uintRangeEnd)
-                {
-                    return false;
-                }
-
-                meshInfoCluster cluster{};
-                cluster.indexCount = static_cast<uint>(values[0]);
-                cluster.sphereCenter[0] = values[1];
-                cluster.sphereCenter[1] = values[2];
-                cluster.sphereCenter[2] = values[3];
-                cluster.sphereRadius = values[4];
-                cluster.aabbCenter[0] = values[5];
-                cluster.aabbCenter[1] = values[6];
-                cluster.aabbCenter[2] = values[7];
-                cluster.aabbHalfExtent[0] = values[8];
-                cluster.aabbHalfExtent[1] = values[9];
-                cluster.aabbHalfExtent[2] = values[10];
-
-                out.clusters.push_back(cluster);
-                totalIndexCount += cluster.indexCount;
-            }
-
-            if (totalIndexCount != lod.totalIndicesCount)
+            float values[11] = {};
+            if (!ParseReals(numbers, 11, values) || !(values[0] >= 0.0f) || values[0] >= uintRangeEnd)
             {
                 return false;
             }
+
+            meshInfoCluster cluster{};
+            cluster.indexCount = static_cast<uint>(values[0]);
+            cluster.sphereCenter[0] = values[1];
+            cluster.sphereCenter[1] = values[2];
+            cluster.sphereCenter[2] = values[3];
+            cluster.sphereRadius = values[4];
+            cluster.aabbCenter[0] = values[5];
+            cluster.aabbCenter[1] = values[6];
+            cluster.aabbCenter[2] = values[7];
+            cluster.aabbHalfExtent[0] = values[8];
+            cluster.aabbHalfExtent[1] = values[9];
+            cluster.aabbHalfExtent[2] = values[10];
+
+            out.clusters.push_back(cluster);
+            totalIndexCount += cluster.indexCount;
         }
+
+        if (out.clusters.empty() || totalIndexCount > uintMax)
+        {
+            return false;
+        }
+
+        out.lodNum = 1;
+        out.lods = { meshInfoLod{ static_cast<uint>(out.clusters.size()), static_cast<uint>(totalIndexCount) } };
+        TC_ASSERT(out.lods.size() == out.lodNum);
 
         out.dagStatus = hasDag ? parseMeshDag(tail.substr(dagPos), out, out.dag) : MESH_DAG_NONE;
         TC_ASSERT(out.dagStatus != MESH_DAG_DROPPED || out.dag.groups.empty());
@@ -1200,9 +1117,6 @@ namespace buf
         {
             norm = nullptr;
         }
-        buffer* idx = e_globBufAllocator.alloc(reinterpret_cast<char*>(indices.data()), static_cast<uint>(sizeof(uint) * indices.size()), 1,
-            GBF_NONE, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
-
         //TODO : not support now
         //meshdata->idxLine = createIndexBuffer(result.shapes[0].lines.indices.data(), static_cast<uint>(sizeof(uint) * result.shapes[0].lines.indices.size()));
 
@@ -1211,7 +1125,9 @@ namespace buf
             return;
         }
 
-        e_globRenderer.uploadMeshToUB(vbs, norm, idx, meshdata, id, 0);
+        meshlet::encodeMeshStreams(*meshdata, indices, static_cast<uint>(result.attributes.positions.size() / 3), meshdata->meshlets);
+
+        e_globRenderer.uploadMeshToUB(vbs, norm, meshdata, id, 0);
     }
 
     void uploadLoadedMesh(meshData* meshdata, float* p, float* n, uint* i, uint vNum, uint iNum, uint id)
@@ -1220,10 +1136,10 @@ namespace buf
             buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
         buffer* norm = e_globBufAllocator.alloc(reinterpret_cast<char*>(n), static_cast<uint>(sizeof(float) * 3 * vNum), 3,
             buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
-        buffer* idx = e_globBufAllocator.alloc(reinterpret_cast<char*>(i), static_cast<uint>(sizeof(uint) * iNum), 1,
-            buf::GBF_SRV, buf::RESOURCE_ONETIME | buf::RESOURCE_UPLOAD);
 
-        e_globRenderer.uploadMeshToUB(vbs, norm, idx, meshdata, id, 0);
+        meshlet::encodeMeshStreams(*meshdata, std::span<const uint>(i, iNum), vNum, meshdata->meshlets);
+
+        e_globRenderer.uploadMeshToUB(vbs, norm, meshdata, id, 0);
     }
 
     buffer* loadTextureFromFile(const std::wstring& filename, bool mip)

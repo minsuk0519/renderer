@@ -19,6 +19,16 @@ typedef unsigned __int8 uint_8;
 #pragma detect_mismatch("ENGINE_VALIDATOR_ON", "0")
 #endif // ENGINE_VALIDATOR_ON
 
+#ifndef ENGINE_USE_MS
+#define ENGINE_USE_MS				0
+#endif // #ifndef ENGINE_USE_MS
+
+#if ENGINE_USE_MS
+#pragma detect_mismatch("ENGINE_USE_MS", "1")
+#else
+#pragma detect_mismatch("ENGINE_USE_MS", "0")
+#endif // ENGINE_USE_MS
+
 #ifdef _DEBUG
 #define ENGINE_DEBUG				1
 #else

@@ -21,7 +21,7 @@ namespace
 	constexpr const char* USAGE =
 		"usage: Baker.exe\n"
 		"       Baker.exe bvh <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]\n"
-		"       Baker.exe mesh <input.ply> [--out-dir DIR] [--lod-max 1-8] [--cluster-size 4-64, multiple of 4]\n"
+		"       Baker.exe mesh <input.ply> [--out-dir DIR] [--cluster-size 4-64, multiple of 4]\n"
 		"       Baker.exe <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]";
 	constexpr const char* MENU =
 		"Baker\n"
@@ -206,10 +206,6 @@ namespace
 			defaultDirectory = ".";
 		}
 		if (collectOptionalFlag(in, out, std::format("Output directory [{}]: ", defaultDirectory), "--out-dir", tokens) == AnswerResult::EndOfInput)
-		{
-			return AnswerResult::EndOfInput;
-		}
-		if (collectOptionalFlag(in, out, std::format("LOD max 1-8 [{}]: ", meshrecon::DEFAULT_LOD_MAX), "--lod-max", tokens) == AnswerResult::EndOfInput)
 		{
 			return AnswerResult::EndOfInput;
 		}
@@ -537,12 +533,8 @@ int baker::runMesh(const meshrecon::Options& options, std::ostream& out, std::os
 	}
 
 	const meshrecon::ReconResult& result = outcome.result;
-	out << std::format("[Baker] mesh: wrote '{}' and '{}': {} vertices, {} triangles at LOD 0, {} LODs",
-		outcome.objPath.string(), outcome.infoPath.string(), result.mesh.positions.size(), result.mesh.triangles.size(), result.chain.levels.size()) << '\n';
-	for (size_t i = 0; i < result.chain.levels.size(); ++i)
-	{
-		out << std::format("[Baker] mesh: lod {}: {} clusters, {} indices", i, result.chain.levels[i].clusterCount, result.chain.levels[i].indexCount) << '\n';
-	}
+	out << std::format("[Baker] mesh: wrote '{}' and '{}': {} vertices, {} triangles, {} clusters",
+		outcome.objPath.string(), outcome.infoPath.string(), result.mesh.positions.size(), result.mesh.triangles.size(), result.chain.clusters.size()) << '\n';
 	const meshrecon::ClusterDag& dag = result.chain.dag;
 	out << std::format("[Baker] mesh: DAG: {} groups, {} leaf clusters, {} simplified clusters, {} levels", dag.groups.size(), dag.leaves.size(), dag.clusters.size(), meshrecon::dagLevelCount(dag)) << '\n';
 	return exitCodeValue(ExitCode::Ok);

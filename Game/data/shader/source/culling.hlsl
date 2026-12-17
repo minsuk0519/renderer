@@ -1,5 +1,8 @@
 #include "include\common.hlsli"
 #include "include\math.hlsli"
+#include "include\packing.hlsli"
+#include "include\tricull.hlsli"
+#include "include\culling.hlsli"
 
 RWByteAddressBuffer commandBuffer : register(u0);
 RWByteAddressBuffer outClusterArgs : register(u1);
@@ -97,8 +100,6 @@ cbuffer cb_cullTest : register(b6)
 #endif
 
 #define HZB_SAMPLING_PIXEL_SIZE 4
-
-#define CLUSTER_THREAD_NUM 64
 
 uint nodeQueueLimit()
 {
@@ -832,9 +833,6 @@ void cullClusterLane(bool valid, uint entry, bool isPost)
     uint clusterOffset = lod.clusterOffset;
     uint objID = instanceID;
 
-    uint indexSize = 0;
-    uint indexOffset = 0;
-
     clusterBound clusterbound;
     getClusterBound(clusterOffset + clusterIndex, clusterbound);
     float3 sphereCenter = clusterbound.sphereCenter;
@@ -1004,14 +1002,12 @@ void cullClusterLane(bool valid, uint entry, bool isPost)
 
     if(stored)
     {
-        clusterInfo clusters;
-        getClusterInfo(clusterOffset + clusterIndex, clusters);
-        indexSize = clusters.indexSize;
-        indexOffset = clusters.indexOffset;
+        uint globalClusterIndex = clusterOffset + clusterIndex;
+        meshletHeader header = loadMeshletHeader(meshletHeaders, globalClusterIndex);
 
         if(offset < MAX_CLUSTERS)
         {
-            outClusterArgs.Store3(offset * 4 * 3, uint3(indexOffset, indexSize, packedID));
+            outClusterArgs.Store3(offset * 4 * 3, uint3(globalClusterIndex, header.triangleCount, packedID));
             clusterIndirection.Store(localIndex * 4, offset);
         }
         else
@@ -1255,98 +1251,19 @@ groupshared uint gsWaveCounts[2];
 [numthreads(CLUSTER_THREAD_NUM, 1, 1)]
 void rasterizer_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint threadID : SV_GroupIndex )
 {
-    bool valid = true;
-
     uint drawCount = localClusterSize.Load(CULL_CLUSTER_SIZE_DRAW_COUNT_SLOT * 4);
 
-    if(groupID.x >= drawCount)
-    {
-        valid = false;
-    }
+    bool inDraw = groupID.x < drawCount;
 
-    uint clusterSlot = valid ? clusterIndirection.Load(groupID.x * 4) : 0;
-
+    uint clusterSlot = 0;
     uint3 rec = uint3(0, 0, 0);
-    if(valid)
+    if(inDraw)
     {
+        clusterSlot = clusterIndirection.Load(groupID.x * 4);
         rec = outClusterArgs.Load3(clusterSlot * 4 * 3);
     }
 
-    uint indexOffset = rec.x;
-    uint indexSize = min(rec.y, CLUSTER_THREAD_NUM * 3);
-    uint packedID = rec.z;
-
-    uint t = gtid.x;
-
-    valid = valid && (t * 3 + 2 < indexSize);
-
-    bool visible = false;
-    uint firstIndex = 0;
-
-    if(valid)
-    {
-        uint meshIndex = (packedID & 0xFFFF) >> 3;
-        uint objID = packedID >> 16;
-
-        meshInfo mesh;
-        getMeshInfo(meshIndex, mesh);
-
-        viewInfo view;
-        getViewInfo(objID, view);
-        float3 translate = view.translate;
-        float3 scale = view.scale;
-        float4 rotation = view.rotation;
-
-        firstIndex = indexOffset + t * 3;
-
-        float4 clip[3];
-        bool nearPlaneInvalid = false;
-
-        for(uint i = 0; i < 3; ++i)
-        {
-            uint vi;
-            getVertexIndex(firstIndex + i, vi);
-
-            float3 pos;
-            getVertex(mesh.vertexOffset + vi, pos);
-
-            float3 worldPos = transformToWorld(scale, rotation, translate, pos);
-
-            clip[i] = mul(proj.viewProj, float4(worldPos, 1.0f));
-
-            if(clip[i].w <= 0.0f)
-            {
-                nearPlaneInvalid = true;
-            }
-        }
-
-        if(nearPlaneInvalid)
-        {
-            visible = true;
-        }
-        else
-        {
-            float2 s[3];
-            for(uint j = 0; j < 3; ++j)
-            {
-                float2 ndc = clip[j].xy / clip[j].w;
-                s[j] = float2((ndc.x * 0.5f + 0.5f) * screenWidth, (0.5f - ndc.y * 0.5f) * screenHeight);
-            }
-
-            float area2 = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y);
-
-            bool backFacing = area2 >= 0.0f;
-
-            float minX = min(s[0].x, min(s[1].x, s[2].x));
-            float maxX = max(s[0].x, max(s[1].x, s[2].x));
-            float minY = min(s[0].y, min(s[1].y, s[2].y));
-            float maxY = max(s[0].y, max(s[1].y, s[2].y));
-
-            bool subPixel = (ceil(minX - 0.5f) > floor(maxX - 0.5f)) || (ceil(minY - 0.5f) > floor(maxY - 0.5f));
-
-            visible = (triCullEnable == 0) ? true : (!backFacing && !subPixel);
-        }
-    }
+    bool visible = clusterTriangleVisible(rec, threadID, triCullEnable);
 
     //hardcoded 32: target hardware is wave32 (see gsWaveCounts comment)
     uint waveIndex = threadID.x / 32;
@@ -1362,22 +1279,22 @@ void rasterizer_cs( uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThreadID, u
 
     GroupMemoryBarrierWithGroupSync();
 
-    uint indexTotal = gsWaveCounts[0] + gsWaveCounts[1];
+    uint visibleTotal = gsWaveCounts[0] + gsWaveCounts[1];
     uint slot = (waveIndex == 0 ? 0 : gsWaveCounts[0]) + waveLocalOffset;
 
     if (visible)
     {
-        outVisibleTris.Store((clusterSlot * CLUSTER_THREAD_NUM + slot) * 4, firstIndex);
+        outVisibleTris.Store((clusterSlot * CLUSTER_THREAD_NUM + slot) * 4, threadID);
     }
 
     if (threadID.x == 0 && groupID.x < drawCount)
     {
-        outClusterArgs.Store((clusterSlot * 3 + 1) * 4, indexTotal * 3);
+        outClusterArgs.Store((clusterSlot * 3 + 1) * 4, visibleTotal);
 
         uint prevTriCandidates;
-        debugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, indexSize / 3, prevTriCandidates);
+        debugStats.InterlockedAdd(CULL_STAT_TRI_CANDIDATE_SLOT * 4, clusterTriangleCount(rec), prevTriCandidates);
         uint prevTriSurvivors;
-        debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, indexTotal, prevTriSurvivors);
+        debugStats.InterlockedAdd(CULL_STAT_TRI_SURVIVOR_SLOT * 4, visibleTotal, prevTriSurvivors);
     }
 
     if(threadID.x == 0 && groupID.x == 0)

@@ -113,7 +113,6 @@ bool worldload::loadMap(const std::string& filePath, world& target)
 
 		obj->reset(static_cast<msh::MESH_INDEX>(entity.mesh), entity.pso);
 		obj->setName(entity.name);
-		obj->setLOD(entity.lod);
 		obj->setMaterial(entity.material.metal, entity.material.roughness);
 		obj->setAlbedo(entity.material.albedo[0], entity.material.albedo[1], entity.material.albedo[2]);
 
@@ -144,7 +143,6 @@ bool worldload::saveMap(const std::string& filePath, const world& source)
 		entity.name = obj->getName();
 		entity.mesh = obj->getMeshIdx();
 		entity.pso = obj->getPSO();
-		entity.lod = obj->getLOD();
 
 		// Material
 		entity.material.metal = obj->getMetal();

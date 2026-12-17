@@ -287,12 +287,11 @@ namespace
 
     std::string withFirstHalfExtent(const std::string& text, const std::string& replacement)
     {
-        const size_t lineStart = text.find("\n(");
-        if (lineStart == std::string::npos)
+        if (!text.starts_with("("))
         {
             return {};
         }
-        const size_t numberStart = lineStart + 2;
+        const size_t numberStart = 1;
         const size_t numberEnd = text.find(',', numberStart);
         if (numberEnd == std::string::npos)
         {
@@ -620,7 +619,9 @@ TEST(baker_fuzz_half_extent_table_rejects_missing_or_bad_info_files)
         BAKER_FAIL("data/asset/model/sphere.info has no Cluster DAG section, the truncation cuts are meaningless");
         return;
     }
-    const std::string truncatedInsideBase = sphereText.substr(0, dagPos / 2);
+    const size_t middleLineStart = sphereText.rfind('\n', dagPos / 2) + 1;
+    const size_t middleLineFirstComma = sphereText.find(',', middleLineStart);
+    const std::string truncatedInsideBase = sphereText.substr(0, middleLineFirstComma + 1);
     {
         buf::meshInfoRecord record;
         EXPECT_FALSE(buf::parseMeshInfoText(truncatedInsideBase, record));

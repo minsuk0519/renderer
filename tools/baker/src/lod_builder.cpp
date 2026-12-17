@@ -1,8 +1,10 @@
 #include <lod_builder.hpp>
 #include <meshoptimizer.h>
+#include <render/meshlet.hpp>
 #include <system/logger.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <format>
@@ -15,8 +17,6 @@ namespace meshrecon
 
 	namespace
 	{
-		using ClusterIdList = std::vector<size_t>;
-
 		constexpr double SPHERE_RELATIVE_TOLERANCE = 1.0001;
 		constexpr double SPHERE_ABSOLUTE_TOLERANCE = 1e-5;
 		constexpr float SIMPLIFY_STUCK_RATIO = 0.85f;
@@ -116,46 +116,6 @@ namespace meshrecon
 			return result;
 		}
 
-		SphereBounds mergeBounds(const std::vector<Cluster>& clusters, const ClusterIdList& group)
-		{
-			SphereBounds result;
-
-			float weight = 0.f;
-			for (const size_t clusterId : group)
-			{
-				const SphereBounds& self = clusters[clusterId].self;
-				result.center[0] += self.center[0] * self.radius;
-				result.center[1] += self.center[1] * self.radius;
-				result.center[2] += self.center[2] * self.radius;
-				weight += self.radius;
-			}
-
-			if (weight > 0.f)
-			{
-				result.center[0] /= weight;
-				result.center[1] /= weight;
-				result.center[2] /= weight;
-			}
-
-			result.radius = 0.f;
-			for (const size_t clusterId : group)
-			{
-				const SphereBounds& self = clusters[clusterId].self;
-				const float dx = self.center[0] - result.center[0];
-				const float dy = self.center[1] - result.center[1];
-				const float dz = self.center[2] - result.center[2];
-				result.radius = (std::max)(result.radius, self.radius + std::sqrt(dx * dx + dy * dy + dz * dz));
-			}
-
-			result.error = 0.f;
-			for (const size_t clusterId : group)
-			{
-				result.error = (std::max)(result.error, clusters[clusterId].self.error);
-			}
-
-			return result;
-		}
-
 		std::vector<Cluster> clusterize(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const uint32_t clusterTriangles)
 		{
 			TC_ASSERT(!indices.empty());
@@ -184,79 +144,9 @@ namespace meshrecon
 				{
 					clusters[i].indices[j] = meshletVertices[meshlet.vertex_offset + meshletTriangles[meshlet.triangle_offset + j]];
 				}
-
-				clusters[i].parent.error = FLT_MAX;
 			}
 
 			return clusters;
-		}
-
-		std::vector<ClusterIdList> partition(const ClusterIdList& pending)
-		{
-			std::vector<ClusterIdList> result;
-			if (!pending.empty())
-			{
-				result.push_back(pending);
-			}
-			return result;
-		}
-
-		void lockBoundary(std::vector<unsigned char>& locks, const std::vector<ClusterIdList>& groups, const std::vector<Cluster>& clusters, const std::vector<uint32_t>& remap)
-		{
-			std::vector<int> groupmap(locks.size(), -1);
-
-			for (size_t i = 0; i < groups.size(); ++i)
-			{
-				const int groupId = static_cast<int>(i);
-				for (const size_t clusterId : groups[i])
-				{
-					for (const uint32_t v : clusters[clusterId].indices)
-					{
-						const uint32_t r = remap[v];
-						TC_ASSERT(r < groupmap.size());
-						if (groupmap[r] == -1 || groupmap[r] == groupId)
-						{
-							groupmap[r] = groupId;
-						}
-						else
-						{
-							groupmap[r] = -2;
-						}
-					}
-				}
-			}
-
-			for (size_t i = 0; i < locks.size(); ++i)
-			{
-				const uint32_t r = remap[i];
-				TC_ASSERT(r < groupmap.size());
-				locks[i] = static_cast<unsigned char>(groupmap[r] == -2 ? 1 : 0);
-			}
-		}
-
-		std::vector<uint32_t> simplifyGroup(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const std::vector<unsigned char>& locks, const size_t targetCount, float& error)
-		{
-			if (targetCount > indices.size())
-			{
-				return indices;
-			}
-
-			std::vector<uint32_t> lod(indices.size());
-			const unsigned int options = static_cast<unsigned int>(meshopt_SimplifySparse) | static_cast<unsigned int>(meshopt_SimplifyErrorAbsolute);
-			const float normalWeights[3] = { 0.5f, 0.5f, 0.5f };
-			const size_t simplifiedCount = meshopt_simplifyWithAttributes(lod.data(), indices.data(), indices.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex), normalsOf(vertices), sizeof(ClusterVertex), normalWeights, 3, locks.data(), targetCount, FLT_MAX, options, &error);
-			lod.resize(simplifiedCount);
-			return lod;
-		}
-
-		size_t sumIndexCount(const std::vector<Cluster>& clusters, const ClusterIdList& ids)
-		{
-			size_t sum = 0;
-			for (const size_t clusterId : ids)
-			{
-				sum += clusters[clusterId].indices.size();
-			}
-			return sum;
 		}
 
 		std::string float3Text(const float (&f)[3])
@@ -309,9 +199,9 @@ namespace meshrecon
 
 		std::string checkChainStructure(const std::vector<ClusterVertex>& vertices, const LodBuildParams& params, const LodChain& chain)
 		{
-			if (chain.levels.empty() || chain.levels.size() > params.maxLods)
+			if (chain.levels.size() != 1)
 			{
-				return std::format("level count {} is outside 1..{}", chain.levels.size(), params.maxLods);
+				return std::format("level count {} is not 1", chain.levels.size());
 			}
 
 			const size_t maxClusterIndices = static_cast<size_t>(params.clusterTriangles) * INDICES_PER_TRIANGLE;
@@ -356,7 +246,7 @@ namespace meshrecon
 			return std::string();
 		}
 
-		std::string checkLodZeroAndMonotonicity(const std::vector<ClusterVertex>& vertices, const size_t triangleCount, const LodChain& chain)
+		std::string checkLodZeroCoverage(const std::vector<ClusterVertex>& vertices, const size_t triangleCount, const LodChain& chain)
 		{
 			const LodLevel& lodZero = chain.levels.front();
 			if (lodZero.indexCount != triangleCount * INDICES_PER_TRIANGLE)
@@ -376,14 +266,6 @@ namespace meshrecon
 			{
 				return "LOD 0 does not reference every vertex";
 			}
-
-			for (size_t level = 1; level < chain.levels.size(); ++level)
-			{
-				if (chain.levels[level].indexCount > chain.levels[level - 1].indexCount)
-				{
-					return std::format("level {} has more indices than level {}", level, level - 1);
-				}
-			}
 			return std::string();
 		}
 	}
@@ -400,11 +282,6 @@ namespace meshrecon
 		if (params.clusterTriangles % CLUSTER_TRIANGLE_MULTIPLE != 0)
 		{
 			error = std::format("cluster triangle count {} must be a multiple of {}", params.clusterTriangles, CLUSTER_TRIANGLE_MULTIPLE);
-			return false;
-		}
-		if (params.maxLods < 1 || params.maxLods > MAX_LOD_COUNT)
-		{
-			error = std::format("LOD count {} must be from 1 to {}", params.maxLods, MAX_LOD_COUNT);
 			return false;
 		}
 		return true;
@@ -494,117 +371,16 @@ namespace meshrecon
 			cluster.self = clusterBounds(vertices, cluster.indices, 0.f);
 		}
 
-		ClusterIdList pending(chain.clusters.size());
-		std::iota(pending.begin(), pending.end(), static_cast<size_t>(0));
-
-		std::vector<unsigned char> locks(vertices.size());
-
-		std::vector<uint32_t> remap(vertices.size());
-		const meshopt_Stream positionStream = { positionsOf(vertices), sizeof(float) * 3, sizeof(ClusterVertex) };
-		const size_t uniquePositions = meshopt_generateVertexRemapMulti(remap.data(), indices.data(), indices.size(), vertices.size(), &positionStream, 1);
-		TC_ASSERT(uniquePositions <= vertices.size());
-
-		chain.levels.push_back(LodLevel{ static_cast<uint32_t>(chain.clusters.size()), static_cast<uint32_t>(sumIndexCount(chain.clusters, pending)), 0 });
-		uint32_t clusterOffset = static_cast<uint32_t>(chain.clusters.size());
-
-		while (pending.size() > 1)
+		size_t baseIndexCount = 0;
+		for (const Cluster& cluster : chain.clusters)
 		{
-			if (chain.levels.size() >= params.maxLods)
-			{
-				break;
-			}
-
-			const std::vector<ClusterIdList> groups = partition(pending);
-			pending.clear();
-
-			ClusterIdList retry;
-
-			size_t triangles = 0;
-			size_t stuckTriangles = 0;
-
-			lockBoundary(locks, groups, chain.clusters, remap);
-
-			for (const ClusterIdList& group : groups)
-			{
-				if (group.empty())
-				{
-					continue;
-				}
-
-				if (group.size() == 1)
-				{
-					stuckTriangles += chain.clusters[group[0]].indices.size() / INDICES_PER_TRIANGLE;
-					retry.push_back(group[0]);
-					continue;
-				}
-
-				std::vector<uint32_t> merged;
-				for (const size_t clusterId : group)
-				{
-					const std::vector<uint32_t>& clusterIndices = chain.clusters[clusterId].indices;
-					merged.insert(merged.end(), clusterIndices.begin(), clusterIndices.end());
-				}
-
-				const size_t targetSize = ((group.size() + 1) / 2) * params.clusterTriangles * INDICES_PER_TRIANGLE;
-				float simplifyError = 0.f;
-				const std::vector<uint32_t> simplified = simplifyGroup(vertices, merged, locks, targetSize, simplifyError);
-				const size_t clusterIndexStride = static_cast<size_t>(params.clusterTriangles) * INDICES_PER_TRIANGLE;
-				const bool overThreshold = static_cast<float>(simplified.size()) > static_cast<float>(merged.size()) * SIMPLIFY_STUCK_RATIO
-					|| simplified.size() / clusterIndexStride >= merged.size() / clusterIndexStride;
-				if (simplified.empty() || overThreshold)
-				{
-					stuckTriangles += merged.size() / INDICES_PER_TRIANGLE;
-					retry.insert(retry.end(), group.begin(), group.end());
-					continue;
-				}
-
-				SphereBounds groupBounds = mergeBounds(chain.clusters, group);
-				groupBounds.error += simplifyError;
-
-				std::vector<Cluster> split = clusterize(vertices, simplified, params.clusterTriangles);
-
-				for (const size_t clusterId : group)
-				{
-					TC_ASSERT(chain.clusters[clusterId].parent.error == FLT_MAX);
-					chain.clusters[clusterId].parent = groupBounds;
-				}
-
-				for (Cluster& piece : split)
-				{
-					piece.self = clusterBounds(vertices, piece.indices, 0.f);
-					triangles += piece.indices.size() / INDICES_PER_TRIANGLE;
-					chain.clusters.push_back(std::move(piece));
-					pending.push_back(chain.clusters.size() - 1);
-				}
-			}
-
-			if (pending.empty())
-			{
-				break;
-			}
-
-			const uint32_t levelClusterCount = static_cast<uint32_t>(pending.size());
-			chain.levels.push_back(LodLevel{ levelClusterCount, static_cast<uint32_t>(sumIndexCount(chain.clusters, pending)), clusterOffset });
-			clusterOffset += levelClusterCount;
-
-			if (triangles < stuckTriangles / 3)
-			{
-				break;
-			}
-
-			pending.insert(pending.end(), retry.begin(), retry.end());
+			baseIndexCount += cluster.indices.size();
 		}
+		chain.levels.push_back(LodLevel{ static_cast<uint32_t>(chain.clusters.size()), static_cast<uint32_t>(baseIndexCount), 0 });
 
-		size_t clusterCountSum = 0;
-		bool offsetsContiguous = true;
-		for (const LodLevel& level : chain.levels)
-		{
-			offsetsContiguous = offsetsContiguous && level.clusterOffset == clusterCountSum;
-			clusterCountSum += level.clusterCount;
-		}
-		TC_ASSERT(offsetsContiguous);
-		TC_ASSERT(clusterCountSum == chain.clusters.size());
-		TC_ASSERT(!chain.levels.empty() && chain.levels.size() <= params.maxLods);
+		TC_ASSERT(chain.levels.size() == 1);
+		TC_ASSERT(chain.levels.front().clusterCount == chain.clusters.size());
+		TC_ASSERT(chain.levels.front().clusterOffset == 0);
 
 		out = std::move(chain);
 		return true;
@@ -1716,7 +1492,7 @@ namespace meshrecon
 			return violation;
 		}
 
-		violation = checkLodZeroAndMonotonicity(vertices, triangleCount, chain);
+		violation = checkLodZeroCoverage(vertices, triangleCount, chain);
 		if (!violation.empty())
 		{
 			return violation;
@@ -1740,6 +1516,234 @@ namespace meshrecon
 			}
 		}
 		return std::string();
+	}
+
+	namespace
+	{
+		constexpr uint32_t NO_COPY = 0xFFFFFFFFu;
+
+		uint32_t highestTableCopy(const std::vector<uint32_t>& table, const uint32_t source)
+		{
+			for (uint32_t i = static_cast<uint32_t>(table.size()); i > 0; --i)
+			{
+				if (table[i - 1u] == source)
+				{
+					return i - 1u;
+				}
+			}
+			return NO_COPY;
+		}
+
+		uint32_t countDistinctNewSources(const std::array<uint32_t, 3>& sources, const std::array<uint32_t, 3>& copies)
+		{
+			uint32_t distinct = 0;
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] != NO_COPY)
+				{
+					continue;
+				}
+				bool seenEarlier = false;
+				for (uint32_t j = 0; j < k; ++j)
+				{
+					if (copies[j] == NO_COPY && sources[j] == sources[k])
+					{
+						seenEarlier = true;
+					}
+				}
+				if (!seenEarlier)
+				{
+					++distinct;
+				}
+			}
+			return distinct;
+		}
+
+		void dropLowestExistingCopy(const std::array<uint32_t, 3>& sources, std::array<uint32_t, 3>& copies, const uint32_t lowestCopy)
+		{
+			uint32_t lowestSource = 0;
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] == lowestCopy)
+				{
+					lowestSource = sources[k];
+				}
+			}
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (sources[k] == lowestSource)
+				{
+					copies[k] = NO_COPY;
+				}
+			}
+		}
+
+		void fitTriangleToWindow(const std::array<uint32_t, 3>& sources, std::array<uint32_t, 3>& copies, const uint32_t tableSize)
+		{
+			for (;;)
+			{
+				const uint32_t newCount = countDistinctNewSources(sources, copies);
+				uint32_t lowest = tableSize;
+				uint32_t highest = 0;
+				bool anyExisting = false;
+				for (uint32_t k = 0; k < 3; ++k)
+				{
+					if (copies[k] == NO_COPY)
+					{
+						continue;
+					}
+					anyExisting = true;
+					lowest = (std::min)(lowest, copies[k]);
+					highest = (std::max)(highest, copies[k]);
+				}
+				if (newCount > 0)
+				{
+					highest = (std::max)(highest, tableSize + newCount - 1u);
+				}
+				if (!anyExisting || highest - lowest <= meshlet::MAX_SPAN)
+				{
+					return;
+				}
+				dropLowestExistingCopy(sources, copies, lowest);
+			}
+		}
+
+		bool rewriteClusterIndices(PreparedMesh& mesh, std::vector<uint32_t>& indices, const char* kind, const size_t clusterNumber, std::string& error)
+		{
+			const size_t sourceVertexCount = mesh.positions.size();
+			if (!std::ranges::all_of(indices, [sourceVertexCount](const uint32_t index) { return index < sourceVertexCount; }))
+			{
+				error = std::format("{} cluster {} references a vertex out of range", kind, clusterNumber);
+				return false;
+			}
+
+			std::vector<uint32_t> table;
+			std::vector<uint32_t> local;
+			buildMeshletWindowTable(indices, table, local);
+			if (table.empty())
+			{
+				error = std::format("{} cluster {} cannot be windowed ({} indices)", kind, clusterNumber, indices.size());
+				return false;
+			}
+			if (table.size() > meshlet::MAX_VERTICES)
+			{
+				error = std::format("{} cluster {} needs {} vertex-table entries, the meshlet limit is {}", kind, clusterNumber, table.size(), meshlet::MAX_VERTICES);
+				return false;
+			}
+
+			std::vector<uint32_t> globalOf(table.size(), 0);
+			for (size_t e = 0; e < table.size(); ++e)
+			{
+				const bool alreadySeen = std::find(table.begin(), table.begin() + static_cast<std::ptrdiff_t>(e), table[e]) != table.begin() + static_cast<std::ptrdiff_t>(e);
+				if (alreadySeen)
+				{
+					const Vec3d copiedPosition = mesh.positions[table[e]];
+					const Vec3d copiedNormal = mesh.normals[table[e]];
+					mesh.positions.push_back(copiedPosition);
+					mesh.normals.push_back(copiedNormal);
+					globalOf[e] = static_cast<uint32_t>(mesh.positions.size() - 1u);
+				}
+				else
+				{
+					globalOf[e] = table[e];
+				}
+			}
+
+			for (size_t i = 0; i < indices.size(); ++i)
+			{
+				TC_ASSERT(local[i] < globalOf.size());
+				indices[i] = globalOf[local[i]];
+			}
+
+			meshlet::encodedMeshlet encoded;
+			const meshlet::encodeResult result = meshlet::encodeMeshlet(indices, static_cast<uint32_t>(mesh.positions.size()), encoded);
+			if (result != meshlet::encodeResult::ok)
+			{
+				error = std::format("{} cluster {} does not encode after windowing (result {})", kind, clusterNumber, static_cast<unsigned>(result));
+				return false;
+			}
+			return true;
+		}
+	}
+
+	void buildMeshletWindowTable(const std::vector<uint32_t>& clusterIndices, std::vector<uint32_t>& vertexTable, std::vector<uint32_t>& localIndices)
+	{
+		vertexTable.clear();
+		localIndices.clear();
+
+		if (clusterIndices.empty() || clusterIndices.size() % 3 != 0 || clusterIndices.size() / 3 > meshlet::MAX_TRIANGLES)
+		{
+			return;
+		}
+
+		const size_t triangleCount = clusterIndices.size() / 3;
+		localIndices.assign(clusterIndices.size(), 0);
+		vertexTable.reserve(clusterIndices.size());
+
+		for (size_t t = 0; t < triangleCount; ++t)
+		{
+			const std::array<uint32_t, 3> sources = { clusterIndices[t * 3 + 0], clusterIndices[t * 3 + 1], clusterIndices[t * 3 + 2] };
+			std::array<uint32_t, 3> copies = { NO_COPY, NO_COPY, NO_COPY };
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				copies[k] = highestTableCopy(vertexTable, sources[k]);
+			}
+
+			fitTriangleToWindow(sources, copies, static_cast<uint32_t>(vertexTable.size()));
+
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				if (copies[k] != NO_COPY)
+				{
+					continue;
+				}
+				const uint32_t appendedIndex = static_cast<uint32_t>(vertexTable.size());
+				vertexTable.push_back(sources[k]);
+				for (uint32_t j = k; j < 3; ++j)
+				{
+					if (sources[j] == sources[k])
+					{
+						copies[j] = appendedIndex;
+					}
+				}
+			}
+
+			for (uint32_t k = 0; k < 3; ++k)
+			{
+				localIndices[t * 3 + k] = copies[k];
+			}
+		}
+
+		TC_ASSERT(vertexTable.size() <= clusterIndices.size());
+		TC_ASSERT(localIndices.size() == clusterIndices.size());
+	}
+
+	bool applyMeshletWindow(PreparedMesh& mesh, LodChain& chain, std::string& error)
+	{
+		error.clear();
+		if (mesh.positions.size() != mesh.normals.size())
+		{
+			error = std::format("position count {} differs from normal count {}", mesh.positions.size(), mesh.normals.size());
+			return false;
+		}
+
+		for (size_t i = 0; i < chain.clusters.size(); ++i)
+		{
+			if (!rewriteClusterIndices(mesh, chain.clusters[i].indices, "LOD", i, error))
+			{
+				return false;
+			}
+		}
+		for (size_t i = 0; i < chain.dag.clusters.size(); ++i)
+		{
+			if (!rewriteClusterIndices(mesh, chain.dag.clusters[i].indices, "DAG", i, error))
+			{
+				return false;
+			}
+		}
+
+		TC_ASSERT(mesh.positions.size() == mesh.normals.size());
+		return true;
 	}
 
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain)
@@ -1788,21 +1792,6 @@ namespace meshrecon
 	std::string formatInfo(const LodChain& chain, const Vec3d& extentLength)
 	{
 		std::string text;
-
-		text += "Number of LODs : ";
-		text += std::to_string(chain.levels.size());
-		text += "\n";
-
-		text += "cluster Infos by LOD : \n";
-		for (size_t i = 0; i < chain.levels.size(); ++i)
-		{
-			text += std::to_string(i) + " : ";
-			text += std::to_string(chain.levels[i].clusterCount);
-			text += ", ";
-			text += std::to_string(chain.levels[i].indexCount);
-			text += "\n";
-		}
-		text += "\n";
 
 		text += "(" + std::to_string(extentLength.x) + ", " + std::to_string(extentLength.y) + ", " + std::to_string(extentLength.z) + ")" + "\n";
 		for (const Cluster& cluster : chain.clusters)

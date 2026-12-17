@@ -88,28 +88,8 @@
 		"wireframe":false	
 	},{
 		"psoIndex":8,
-		"psoName":"GenUnified",
-		"vertexIndex":11,
-		"pixelIndex":11,
-		"formats":[
-		],
-		"cs":true,
-		"depth":false,
-		"wireframe":false	
-	},{
-		"psoIndex":9,
-		"psoName":"GenCmdBuf",
-		"vertexIndex":12,
-		"pixelIndex":12,
-		"formats":[
-		],
-		"cs":true,
-		"depth":false,
-		"wireframe":false	
-	},{
-		"psoIndex":10,
 		"psoName":"GbufferIndirect",
-		"vertexIndex":13,
+		"vertexIndex":11,
 		"pixelIndex":3,
 		"formats":[
 			2,
@@ -122,10 +102,10 @@
 		"depth":true,
 		"wireframe":false
 	},{
-		"psoIndex":11,
+		"psoIndex":9,
 		"psoName":"WireframeAABB",
-		"vertexIndex":14,
-		"pixelIndex":15,
+		"vertexIndex":12,
+		"pixelIndex":13,
 		"formats":[
 			28
 		],
@@ -133,8 +113,28 @@
 		"depth":false,
 		"wireframe":true
 	},{
+		"psoIndex":10,
+		"psoName":"FillCullQueues",
+		"vertexIndex":14,
+		"pixelIndex":14,
+		"formats":[
+		],
+		"cs":true,
+		"depth":false,
+		"wireframe":false	
+	},{
+		"psoIndex":11,
+		"psoName":"Traverse",
+		"vertexIndex":15,
+		"pixelIndex":15,
+		"formats":[
+		],
+		"cs":true,
+		"depth":false,
+		"wireframe":false	
+	},{
 		"psoIndex":12,
-		"psoName":"GenTerrainIndex",
+		"psoName":"initCluster",
 		"vertexIndex":16,
 		"pixelIndex":16,
 		"formats":[
@@ -144,37 +144,37 @@
 		"wireframe":false	
 	},{
 		"psoIndex":13,
-		"psoName":"FillCullQueues",
+		"psoName":"genHZB",
 		"vertexIndex":17,
 		"pixelIndex":17,
 		"formats":[
 		],
 		"cs":true,
 		"depth":false,
-		"wireframe":false	
+		"wireframe":false
 	},{
 		"psoIndex":14,
-		"psoName":"Traverse",
+		"psoName":"Rasterizer",
 		"vertexIndex":18,
 		"pixelIndex":18,
 		"formats":[
 		],
 		"cs":true,
 		"depth":false,
-		"wireframe":false	
+		"wireframe":false
 	},{
 		"psoIndex":15,
-		"psoName":"initCluster",
+		"psoName":"TraversePost",
 		"vertexIndex":19,
 		"pixelIndex":19,
 		"formats":[
 		],
 		"cs":true,
 		"depth":false,
-		"wireframe":false	
+		"wireframe":false
 	},{
 		"psoIndex":16,
-		"psoName":"genHZB",
+		"psoName":"PrepPostArgs",
 		"vertexIndex":20,
 		"pixelIndex":20,
 		"formats":[
@@ -184,7 +184,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":17,
-		"psoName":"Rasterizer",
+		"psoName":"TraverseSeedPost",
 		"vertexIndex":21,
 		"pixelIndex":21,
 		"formats":[
@@ -194,7 +194,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":18,
-		"psoName":"TraversePost",
+		"psoName":"VisBufferInitMaterialCount",
 		"vertexIndex":22,
 		"pixelIndex":22,
 		"formats":[
@@ -204,7 +204,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":19,
-		"psoName":"PrepPostArgs",
+		"psoName":"VisBufferMaterialCount",
 		"vertexIndex":23,
 		"pixelIndex":23,
 		"formats":[
@@ -214,7 +214,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":20,
-		"psoName":"TraverseSeedPost",
+		"psoName":"VisBufferMaterialOffset",
 		"vertexIndex":24,
 		"pixelIndex":24,
 		"formats":[
@@ -224,7 +224,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":21,
-		"psoName":"VisBufferInitMaterialCount",
+		"psoName":"VisBufferPixelInfo",
 		"vertexIndex":25,
 		"pixelIndex":25,
 		"formats":[
@@ -234,7 +234,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":22,
-		"psoName":"VisBufferMaterialCount",
+		"psoName":"VisBufferGbufferArgs",
 		"vertexIndex":26,
 		"pixelIndex":26,
 		"formats":[
@@ -244,7 +244,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":23,
-		"psoName":"VisBufferMaterialOffset",
+		"psoName":"VisBufferGbuffer",
 		"vertexIndex":27,
 		"pixelIndex":27,
 		"formats":[
@@ -254,46 +254,43 @@
 		"wireframe":false
 	},{
 		"psoIndex":24,
-		"psoName":"VisBufferPixelInfo",
-		"vertexIndex":28,
-		"pixelIndex":28,
-		"formats":[
-		],
-		"cs":true,
-		"depth":false,
-		"wireframe":false
-	},{
-		"psoIndex":25,
-		"psoName":"VisBufferGbufferArgs",
-		"vertexIndex":29,
-		"pixelIndex":29,
-		"formats":[
-		],
-		"cs":true,
-		"depth":false,
-		"wireframe":false
-	},{
-		"psoIndex":26,
-		"psoName":"VisBufferGbuffer",
-		"vertexIndex":30,
-		"pixelIndex":30,
-		"formats":[
-		],
-		"cs":true,
-		"depth":false,
-		"wireframe":false
-	},{
-		"psoIndex":27,
 		"psoName":"VisBuffer",
-		"vertexIndex":31,
-		"pixelIndex":32,
+		"vertexIndex":28,
+		"pixelIndex":29,
 		"formats":[42,42],
 		"cs":false,
 		"depth":true,
 		"wireframe":false
 	},{
-		"psoIndex":28,
+		"psoIndex":25,
 		"psoName":"TexPreviewFloat",
+		"vertexIndex":30,
+		"pixelIndex":30,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":26,
+		"psoName":"TexPreviewUint",
+		"vertexIndex":31,
+		"pixelIndex":31,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":27,
+		"psoName":"InstCull",
+		"vertexIndex":32,
+		"pixelIndex":32,
+		"formats":[],
+		"cs":true,
+		"depth":false,
+		"wireframe":false
+	},{
+		"psoIndex":28,
+		"psoName":"WriteRasterArgs",
 		"vertexIndex":33,
 		"pixelIndex":33,
 		"formats":[],
@@ -302,7 +299,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":29,
-		"psoName":"TexPreviewUint",
+		"psoName":"GroupCull",
 		"vertexIndex":34,
 		"pixelIndex":34,
 		"formats":[],
@@ -311,7 +308,7 @@
 		"wireframe":false
 	},{
 		"psoIndex":30,
-		"psoName":"InstCull",
+		"psoName":"TraverseSeed",
 		"vertexIndex":35,
 		"pixelIndex":35,
 		"formats":[],
@@ -320,30 +317,14 @@
 		"wireframe":false
 	},{
 		"psoIndex":31,
-		"psoName":"WriteRasterArgs",
+		"psoName":"VisBufferMesh",
 		"vertexIndex":36,
-		"pixelIndex":36,
-		"formats":[],
-		"cs":true,
-		"depth":false,
-		"wireframe":false
-	},{
-		"psoIndex":32,
-		"psoName":"GroupCull",
-		"vertexIndex":37,
-		"pixelIndex":37,
-		"formats":[],
-		"cs":true,
-		"depth":false,
-		"wireframe":false
-	},{
-		"psoIndex":33,
-		"psoName":"TraverseSeed",
-		"vertexIndex":38,
-		"pixelIndex":38,
-		"formats":[],
-		"cs":true,
-		"depth":false,
+		"pixelIndex":29,
+		"formats":[42,42],
+		"cs":false,
+		"mesh":true,
+		"taskIndex":37,
+		"depth":true,
 		"wireframe":false
 	}
 ]

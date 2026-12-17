@@ -11,6 +11,23 @@
 
 #include <d3dx12.h>
 
+namespace
+{
+	D3D12_DEPTH_STENCIL_DESC makeReverseZDepthStencilDesc()
+	{
+		CD3DX12_DEPTH_STENCIL_DESC depthStencil(D3D12_DEFAULT);
+		depthStencil.DepthEnable = true;
+		depthStencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		depthStencil.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+		const D3D12_DEPTH_STENCILOP_DESC defaultStencilOp =
+		{ D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+		depthStencil.FrontFace = defaultStencilOp;
+		depthStencil.BackFace = defaultStencilOp;
+		depthStencil.StencilEnable = FALSE;
+		return depthStencil;
+	}
+}
+
 namespace render
 {
 	std::array<pipelinestate*, PSO_END> pipelineStateObjects;
@@ -31,6 +48,24 @@ namespace render
 		return true;
 	}
 
+#if ENGINE_USE_MS
+	bool fillRTVFormats(const std::vector<uint>& formats, D3DX12_MESH_SHADER_PIPELINE_STATE_DESC& desc)
+	{
+		if (formats.size() > static_cast<size_t>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT))
+		{
+			return false;
+		}
+
+		desc.NumRenderTargets = static_cast<UINT>(formats.size());
+		for (uint i = 0; i < formats.size(); ++i)
+		{
+			desc.RTVFormats[i] = static_cast<DXGI_FORMAT>(formats[i]);
+		}
+
+		return true;
+	}
+#endif // ENGINE_USE_MS
+
 	bool initPSO()
 	{
 		std::vector<psoJson> psoJsons;
@@ -48,11 +83,65 @@ namespace render
 				return false;
 			}
 
+#if ENGINE_USE_MS
+			const bool skipMeshPso = psoData.mesh && !e_globRenderer.isMeshShaderAvailable();
+#else
+			const bool skipMeshPso = psoData.mesh;
+#endif // ENGINE_USE_MS
+			if (skipMeshPso)
+			{
+#if ENGINE_USE_MS
+				TC_LOG_INFO(std::format("[MeshShader] PSO '{}' skipped: mesh shaders unavailable", psoData.psoName).c_str());
+#endif // ENGINE_USE_MS
+				continue;
+			}
+
+			const shader* firstStage = shaders::getShader(psoData.vertexIndex);
+			if (!psoData.mesh && firstStage != nullptr && firstStage->getType() == shaders::SHADER_MS)
+			{
+				TC_LOG_ERROR(std::format("initPSO: PSO '{}' uses mesh shader {} but is not flagged as a mesh PSO", psoData.psoName, psoData.vertexIndex).c_str());
+				cleanUpPSO();
+				return false;
+			}
+
+			if (psoData.mesh != psoData.taskIndex.has_value())
+			{
+				TC_LOG_ERROR(std::format("initPSO: PSO '{}' must carry taskIndex if and only if it is a mesh PSO", psoData.psoName).c_str());
+				cleanUpPSO();
+				return false;
+			}
+			if (psoData.taskIndex.has_value())
+			{
+				const shader* taskStage = shaders::getShader(*psoData.taskIndex);
+				if (taskStage == nullptr || taskStage->getType() != shaders::SHADER_AS)
+				{
+					TC_LOG_ERROR(std::format("initPSO: PSO '{}' taskIndex {} is not an amplification shader", psoData.psoName, *psoData.taskIndex).c_str());
+					cleanUpPSO();
+					return false;
+				}
+			}
+
 			pipelinestate* newObject = new pipelinestate();
 
+#if ENGINE_USE_MS
+			bool created = false;
+			if (psoData.mesh)
+			{
+				created = newObject->initMesh(psoData.psoName, *psoData.taskIndex, psoData.vertexIndex, psoData.pixelIndex, psoData.formats, psoData.depth);
+			}
+			else if (psoData.cs)
+			{
+				created = newObject->initCS(psoData.psoName, psoData.vertexIndex);
+			}
+			else
+			{
+				created = newObject->init(psoData.psoName, psoData.vertexIndex, psoData.pixelIndex, psoData.formats, D3D12_CULL_MODE_NONE, psoData.wireframe, psoData.depth);
+			}
+#else
 			const bool created = psoData.cs
 				? newObject->initCS(psoData.psoName, psoData.vertexIndex)
 				: newObject->init(psoData.psoName, psoData.vertexIndex, psoData.pixelIndex, psoData.formats, D3D12_CULL_MODE_NONE, psoData.wireframe, psoData.depth);
+#endif // ENGINE_USE_MS
 
 			if (!created)
 			{
@@ -164,15 +253,7 @@ bool pipelinestate::init(std::string psoName, uint VS, uint PS, std::vector<uint
 	if (depth)
 	{
 		psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-		psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
-		psoDesc.DepthStencilState.DepthEnable = true;
-		psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-		psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
-		const D3D12_DEPTH_STENCILOP_DESC defaultStencilOp =
-		{ D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
-		psoDesc.DepthStencilState.FrontFace = defaultStencilOp;
-		psoDesc.DepthStencilState.BackFace = defaultStencilOp;
-		psoDesc.DepthStencilState.StencilEnable = FALSE;
+		psoDesc.DepthStencilState = makeReverseZDepthStencilDesc();
 	}
 	psoDesc.SampleDesc.Count = 1;
 	const HRESULT psoResult = e_globRenderer.device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineStateObject));
@@ -180,6 +261,77 @@ bool pipelinestate::init(std::string psoName, uint VS, uint PS, std::vector<uint
 
  	return true;
 }
+
+#if ENGINE_USE_MS
+bool pipelinestate::initMesh(std::string psoName, uint AS, uint MS, uint PS, std::vector<uint> formats, bool depth)
+{
+	const shader* as = shaders::getShader(AS);
+	const shader* ms = shaders::getShader(MS);
+	const shader* ps = shaders::getShader(PS);
+	if (as == nullptr || ms == nullptr || ps == nullptr)
+	{
+		TC_LOG_ERROR(std::format("PSO '{}': amplification shader {}, mesh shader {} or pixel shader {} is missing", psoName, AS, MS, PS).c_str());
+		return false;
+	}
+	TC_CONDITIONB(as->getType() == shaders::SHADER_AS && ms->getType() == shaders::SHADER_MS && ps->getType() == shaders::SHADER_PS, "Mesh PSO needs an amplification shader, a mesh shader and a pixel shader");
+
+	D3DX12_MESH_SHADER_PIPELINE_STATE_DESC psoDesc = {};
+	if (!render::fillRTVFormats(formats, psoDesc))
+	{
+		TC_LOG_ERROR(std::format("PSO '{}': {} render-target formats exceed the D3D12 limit of {}", psoName, formats.size(), D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT).c_str());
+		return false;
+	}
+
+	rootsig = new rootsignature();
+
+	if (!rootsig->initFromShader({ AS, MS, PS }, hlslLoc, false))
+	{
+		delete rootsig;
+		rootsig = nullptr;
+		hlslLoc.clear();
+		return false;
+	}
+	rootsig->setDescriptorHeap({ render::DESCRIPTORHEAP_BUFFER });
+
+	isCompute = false;
+	isMesh = true;
+
+	data.vertexIndex = MS;
+	data.pixelIndex = PS;
+	data.psoName = std::move(psoName);
+	data.formats.assign(formats.begin(), formats.end());
+	data.cs = false;
+	data.depth = depth;
+	data.mesh = true;
+	data.taskIndex = AS;
+
+	psoDesc.pRootSignature = rootsig->getrootSignature();
+	psoDesc.AS = as->getByteCode();
+	psoDesc.MS = ms->getByteCode();
+	psoDesc.PS = ps->getByteCode();
+	psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+	psoDesc.SampleMask = UINT_MAX;
+	psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+	psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+	psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+	psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	if (depth)
+	{
+		psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		psoDesc.DepthStencilState = makeReverseZDepthStencilDesc();
+	}
+	psoDesc.SampleDesc.Count = 1;
+	psoDesc.SampleDesc.Quality = 0;
+
+	CD3DX12_PIPELINE_MESH_STATE_STREAM pipelineStateStream(psoDesc);
+	const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(pipelineStateStream), &pipelineStateStream };
+
+	const HRESULT meshPsoResult = e_globRenderer.device->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipelineStateObject));
+	TC_CONDITIONB(SUCCEEDED(meshPsoResult), "Failed to create mesh pipeline state");
+
+	return true;
+}
+#endif // ENGINE_USE_MS
 
 bool pipelinestate::initCS(std::string psoName, uint CS)
 {
@@ -262,7 +414,17 @@ void pipelinestate::setCommandSignature(const std::vector<render::cmdSigData>& c
 
 	uint byteStride = 0;
 
+#if ENGINE_USE_MS
+	if (isMesh)
+	{
+		TC_ASSERT(cmdSigs.empty());
+		argumentDescs[cmdSigs.size()].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+		byteStride += sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+	}
+	else if (isCompute)
+#else
 	if (isCompute)
+#endif // ENGINE_USE_MS
 	{
 		argumentDescs[cmdSigs.size()].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
 		byteStride += sizeof(D3D12_DISPATCH_ARGUMENTS);
@@ -331,7 +493,17 @@ void pipelinestate::guiSetting()
 		const shader* ps = shaders::getShader(data.pixelIndex);
 		const std::string vsName = vs != nullptr ? vs->getName() : std::string("<missing>");
 		const std::string psName = ps != nullptr ? ps->getName() : std::string("<missing>");
+#if ENGINE_USE_MS
+		if (data.mesh)
+		{
+			const shader* as = shaders::getShader(data.taskIndex);
+			const std::string asName = as != nullptr ? as->getName() : std::string("<missing>");
+			ImGui::Text(("TaskShader : " + asName).c_str());
+		}
+		ImGui::Text(((data.mesh ? "MeshShader : " : "VertexShader : ") + vsName).c_str());
+#else
 		ImGui::Text(("VertexShader : " + vsName).c_str());
+#endif // ENGINE_USE_MS
 		ImGui::Text(("PixelShader : " + psName).c_str());
 
 		const std::string depthText =(data.depth ? "enabled" : "disabled");

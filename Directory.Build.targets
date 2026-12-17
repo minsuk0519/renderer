@@ -1,0 +1,7 @@
+<Project>
+  <ItemDefinitionGroup Condition="'$(EngineUseMS)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>ENGINE_USE_MS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

@@ -18,6 +18,8 @@ namespace shaders
 		SHADER_VS = 0,
 		SHADER_PS,
 		SHADER_CS,
+		SHADER_MS,
+		SHADER_AS,
 	};
 
 	bool loadResources();

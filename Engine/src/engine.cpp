@@ -137,6 +137,10 @@ bool engine::init(HINSTANCE hInstance, int nCmdShow, LPSTR cmdArgs)
 
     TC_INIT(e_globRenderer.init(factory, adapter));
 
+#if ENGINE_USE_MS
+    e_globRenderer.setMeshShaderPathRequested(configFile.renderer.has_value() && configFile.renderer->meshShaderPath);
+#endif // ENGINE_USE_MS
+
     e_globRenderer.setUp();
 
     TC_INIT(e_globWorld.init());

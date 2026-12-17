@@ -18,14 +18,14 @@
 
 //t63 position
 #define SRV_VERTEX_BUFFER			GET_HLSL_LOC_SRV(63)
-//t62 index
-#define SRV_INDEX_BUFFER			GET_HLSL_LOC_SRV(62)
+//t62 meshlet triangle stream
+#define SRV_MESHLET_TRIANGLE_BUFFER	GET_HLSL_LOC_SRV(62)
 //t61 mesh info
 #define SRV_MESHINFO_BUFFER			GET_HLSL_LOC_SRV(61)
 //t60 lod info
 #define SRV_LOD_INFO_BUFFER			GET_HLSL_LOC_SRV(60)
-//t59 cluster info
-#define SRV_CLUSTER_INFO_BUFFER		GET_HLSL_LOC_SRV(59)
+//t59 meshlet header
+#define SRV_MESHLET_HEADER_BUFFER	GET_HLSL_LOC_SRV(59)
 //t58 cluster bounds
 #define SRV_CLUSTER_BOUNDS_BUFFER	GET_HLSL_LOC_SRV(58)
 //t57 view info
@@ -34,6 +34,8 @@
 #define SRV_MATERIAL_BUFFER			GET_HLSL_LOC_SRV(56)
 #define SRV_CLUSTER_LODSELECT_BUFFER	GET_HLSL_LOC_SRV(55)
 #define SRV_DAG_BVH_BUFFER			GET_HLSL_LOC_SRV(54)
+//t53 meshlet local vertex table
+#define SRV_MESHLET_VERTEX_BUFFER	GET_HLSL_LOC_SRV(53)
 
 //b63 cmdBuf constants
 #define CBV_CMDBUFCONSTS			GET_HLSL_LOC_CBV(63)
@@ -88,8 +90,6 @@
 #define UAV_TERRAIN_VERT	GET_HLSL_LOC_UAV(0)
 //u1 normal output
 #define UAV_TERRAIN_NORM	GET_HLSL_LOC_UAV(1)
-//u2 normal output
-#define UAV_TERRAIN_INDEX	GET_HLSL_LOC_UAV(2)
 //t0 position
 #define SRV_TERRAIN_NOISE	GET_HLSL_LOC_SRV(0)
 //b0 terrain constants
@@ -103,26 +103,6 @@
 //b0 noise constants
 #define CBV_NOISECONST		GET_HLSL_LOC_CBV(0)
 ////////////////////Noise Buffer Ends
-
-////////////////////Unified Buffer Begin
-//u0 uvb buffer output
-#define UAV_UNIFIED_VERTEX_BUFFER	GET_HLSL_LOC_UAV(0)
-//u1 uib buffer output
-#define UAV_UNIFIED_INDEX_BUFFER	GET_HLSL_LOC_UAV(1)
-//b0 noise constants
-#define CBV_UNIFIEDCONSTS			GET_HLSL_LOC_CBV(0)
-////////////////////Unified Buffer Ends
-
-////////////////////cmdBuf Buffer Begin
-//u0 uvb buffer output
-#define UAV_CMD_BUFFER				GET_HLSL_LOC_UAV(0)
-//u1 vertexID buffer output
-#define UAV_CMD_VERTEXID_BUFFER		GET_HLSL_LOC_UAV(1)
-//t3 vertex ID Offsets buffer input
-#define SRV_VERTEX_ID_OFFSET		GET_HLSL_LOC_SRV(3)
-//b0 cmdBuf constants
-//#define CBV_CMDBUFCONSTS			GET_HLSL_LOC_CBV(0)
-////////////////////cmdBuf Buffer Ends
 
 ////////////////////culling Buffer Begin
 //u0 cmd buffer buffer output
@@ -386,6 +366,9 @@ static_assert(static_cast<size_t>(culltestcapture::BYTES) <= static_cast<size_t>
 #define UAV_VISBUFFER_NORMAL        GET_HLSL_LOC_UAV(7)
 //b0 per-command material id root constant (set by ExecuteIndirect, never by sendData)
 #define CBV_VISBUFFER_MATERIALID    GET_HLSL_LOC_CBV(0)
+#if ENGINE_USE_MS
+#define UAV_VISBUFFER_MESH_STATS    GET_HLSL_LOC_UAV(8)
+#endif // ENGINE_USE_MS
 ////////////////////visBuffer Buffer Ends
 
 ////////////////////utils Buffer Begin
@@ -436,11 +419,8 @@ namespace render
 		PSO_SSAOBLURY,
 		PSO_GENTERRAIN,
 		PSO_GENNOISE,
-		PSO_GENUNIFIED,
-		PSO_GENCMDBUF,
 		PSO_GBUFFERINDIRECT,
 		PSO_AABBDEBUGDRAW,
-		PSO_GENTERRAININDEX,
 		PSO_FILLCULLQUEUES,
 		PSO_TRAVERSE,
 		PSO_INITCLUSTER,
@@ -462,6 +442,7 @@ namespace render
 		PSO_WRITERASTERARGS,
 		PSO_GROUPCULL,
 		PSO_TRAVERSESEED,
+		PSO_VISBUFFERMESH,
 		PSO_END,
 	};
 }

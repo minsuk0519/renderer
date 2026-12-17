@@ -35,7 +35,6 @@ bool object::reset(const msh::MESH_INDEX meshIdx, const uint psoIndex)
 	metal = 0.5f;
 	roughness = 0.5f;
 	albedo = DirectX::XMFLOAT4{ 1, 1, 1, 1 };
-	lod = 0;
 	useDag = true;
 	name.clear();
 
@@ -69,14 +68,9 @@ void object::submit(void* cbvLoc, uint localID)
 	if (meshPtr != nullptr && meshPtr->getData() != nullptr)
 	{
 		const meshData* lodSource = meshPtr->getData();
-		const uint lodNum = lodSource->lodNum;
 		if (useDag && !lodSource->dag.groups.empty())
 		{
-			lodBits = lodNum;
-		}
-		else if (lodNum > 0)
-		{
-			lodBits = (std::min)((std::min)(lod, lodNum - 1), MAX_LODS - 1);
+			lodBits = lodSource->lodNum;
 		}
 	}
 
@@ -151,12 +145,10 @@ void object::guiSetting()
         return;
     }
 
-    const int maxLOD = meshPtr->getData()->lodNum;
 	if (!meshPtr->getData()->dag.groups.empty())
 	{
 		ImGui::Checkbox(("Use DAG##" + std::to_string(id)).c_str(), &useDag);
 	}
-	gui::editintwithrange("ForceLOD##" + std::to_string(id), reinterpret_cast<int *>(&lod), 0, maxLOD - 1);
 
 	meshEnumIndex = meshPtr->getId();
 
@@ -213,16 +205,6 @@ void object::setName(const std::string& n)
 const std::string& object::getName() const
 {
 	return name;
-}
-
-void object::setLOD(uint l)
-{
-	lod = l;
-}
-
-uint object::getLOD() const
-{
-	return lod;
 }
 
 uint object::getPSO() const

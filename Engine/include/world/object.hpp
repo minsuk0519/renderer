@@ -34,7 +34,6 @@ private:
 
 	DirectX::XMFLOAT4 albedo = DirectX::XMFLOAT4{ 1,1,1,1 };
 
-	uint lod = 0;
 	bool useDag = true;
 	uint id = 0;
 	uint pso = 0;
@@ -65,8 +64,6 @@ public:
 	void setName(const std::string& n);
 	const std::string& getName() const;
 
-	void setLOD(uint l);
-	uint getLOD() const;
 
 	uint getPSO() const;
 

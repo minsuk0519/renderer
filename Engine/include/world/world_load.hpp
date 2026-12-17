@@ -30,7 +30,6 @@ struct mapEntityJson
 	uint mesh = 0;
 	uint pso = 0;
 	mapMaterialJson material;
-	uint lod = 0;
 };
 
 struct worldMapJson

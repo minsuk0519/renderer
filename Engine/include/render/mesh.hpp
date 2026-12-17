@@ -1,6 +1,7 @@
 #pragma once
 
 #include <render\buffer.hpp>
+#include <render/meshlet.hpp>
 
 #include <wrl.h>
 #include <d3d12.h>
@@ -31,7 +32,12 @@ namespace msh
 	bool loadResources();
 	void cleanUp();
 
-	meshData* setUpTerrain(uint iNum);
+	constexpr uint TERRAIN_GRID_SQUARES = 512;
+	constexpr uint TERRAIN_GRID_VERTICES = TERRAIN_GRID_SQUARES + 1;
+	constexpr uint TERRAIN_CLUSTER_INDEX_COUNT = 3 * THREADS_NUM_CLUSTERS;
+
+	std::vector<uint> terrainGridIndices();
+	meshData* setUpTerrain();
 
 	mesh* getMesh(const uint& idx);
 	mesh* getMesh(const MESH_INDEX idx);
@@ -101,6 +107,8 @@ struct meshData
 	std::vector<clusterbounddata> clusterBounds;
 
 	buf::meshDag dag;
+
+	meshlet::meshStreams meshlets;
 };
 
 class mesh

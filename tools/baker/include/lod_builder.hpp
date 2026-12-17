@@ -9,8 +9,6 @@
 
 namespace meshrecon
 {
-	constexpr uint32_t DEFAULT_LOD_MAX = 7;
-	constexpr uint32_t MAX_LOD_COUNT = 8;
 	constexpr uint32_t DEFAULT_CLUSTER_TRIANGLES = 64;
 	constexpr uint32_t MIN_CLUSTER_TRIANGLES = 4;
 	constexpr uint32_t MAX_CLUSTER_TRIANGLES = 64;
@@ -51,7 +49,6 @@ namespace meshrecon
 	{
 		std::vector<uint32_t> indices;
 		SphereBounds self;
-		SphereBounds parent;
 		BoxBounds box;
 	};
 
@@ -119,7 +116,6 @@ namespace meshrecon
 	struct LodBuildParams
 	{
 		uint32_t clusterTriangles = DEFAULT_CLUSTER_TRIANGLES;
-		uint32_t maxLods = DEFAULT_LOD_MAX;
 	};
 
 	bool validateLodBuildParams(const LodBuildParams& params, std::string& error);
@@ -134,6 +130,8 @@ namespace meshrecon
 	void computeClusterBoxes(const std::vector<ClusterVertex>& vertices, LodChain& chain);
 	std::string validateLodChain(const std::vector<ClusterVertex>& vertices, size_t triangleCount, const LodBuildParams& params, const LodChain& chain);
 	std::vector<Triangle> collectLodTriangles(const LodChain& chain);
+	void buildMeshletWindowTable(const std::vector<uint32_t>& clusterIndices, std::vector<uint32_t>& vertexTable, std::vector<uint32_t>& localIndices);
+	bool applyMeshletWindow(PreparedMesh& mesh, LodChain& chain, std::string& error);
 	std::string formatObj(const PreparedMesh& mesh, const std::vector<Triangle>& lodTriangles);
 	std::string formatInfo(const LodChain& chain, const Vec3d& extentLength);
 }

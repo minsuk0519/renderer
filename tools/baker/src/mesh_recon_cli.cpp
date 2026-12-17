@@ -71,6 +71,12 @@ namespace meshrecon
 				return false;
 			}
 
+			if (!applyMeshletWindow(result.mesh, result.chain, error))
+			{
+				error = "meshlet window: " + error;
+				return false;
+			}
+
 			result.objText = formatObj(result.mesh, collectLodTriangles(result.chain));
 			result.infoText = formatInfo(result.chain, result.mesh.extentLength);
 			out = std::move(result);
@@ -102,7 +108,6 @@ namespace meshrecon
 		Options result;
 		std::vector<std::string> positionals;
 		bool outDirSeen = false;
-		bool lodMaxSeen = false;
 		bool clusterSizeSeen = false;
 
 		for (size_t i = 0; i < args.size(); ++i)
@@ -118,10 +123,6 @@ namespace meshrecon
 			if (token == "--out-dir")
 			{
 				seen = &outDirSeen;
-			}
-			else if (token == "--lod-max")
-			{
-				seen = &lodMaxSeen;
 			}
 			else if (token == "--cluster-size")
 			{
@@ -155,17 +156,6 @@ namespace meshrecon
 					return false;
 				}
 				result.outDir = value;
-			}
-			else if (token == "--lod-max")
-			{
-				LodBuildParams probe = result.lod;
-				std::string rangeError;
-				if (!parseWholeNumber(value, probe.maxLods) || !validateLodBuildParams(probe, rangeError))
-				{
-					error = std::format("--lod-max value '{}' must be a whole number from 1 to {}", value, MAX_LOD_COUNT);
-					return false;
-				}
-				result.lod = probe;
 			}
 			else
 			{
