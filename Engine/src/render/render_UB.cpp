@@ -20,7 +20,7 @@ namespace render
 {
 
 #if ENGINE_USE_MS
-static_assert(meshlet::MAX_VERTICES <= MESH_MS_MAX_VERTICES && meshlet::MAX_TRIANGLES <= MESH_MS_MAX_PRIMITIVES, "a meshlet must fit the mesh shader output limits");
+static_assert(meshlet::MAX_VERTICES == MESH_MS_MAX_VERTICES && meshlet::MAX_TRIANGLES <= MESH_MS_MAX_PRIMITIVES, "a meshlet must fit the mesh shader output limits");
 #endif // ENGINE_USE_MS
 
 struct lodInfo

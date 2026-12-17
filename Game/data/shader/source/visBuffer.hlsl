@@ -563,30 +563,60 @@ void visBuffer_ms(
 {
     uint survivorCount = payload.clusterSlot < MAX_CLUSTERS ? countbits(payload.triMask.x) + countbits(payload.triMask.y) : 0;
 
-    SetMeshOutputCounts(survivorCount * 3, survivorCount);
+    meshletHeader header = (meshletHeader)0;
+    if (survivorCount > 0)
+    {
+        header = loadMeshletHeader(meshletHeaders, payload.globalClusterIndex);
+    }
+
+    uint vertexCount = header.vertexCount;
+    bool meshletValid = survivorCount > 0 && vertexCount >= 1 && vertexCount <= MESH_MS_MAX_VERTICES;
+
+    uint outVertexCount = meshletValid ? vertexCount : 0;
+    uint outPrimitiveCount = meshletValid ? survivorCount : 0;
+
+    SetMeshOutputCounts(outVertexCount, outPrimitiveCount);
+
+    if (!meshletValid)
+    {
+        return;
+    }
+
+    uint objID, meshIndex, lod;
+    decodePackedID(payload.packedID, objID, meshIndex, lod);
+
+    meshInfo mesh;
+    getMeshInfo(meshIndex, mesh);
+
+    viewInfo view;
+    getViewInfo(objID, view);
+
+    for (uint v = threadID; v < vertexCount; v += MESH_MS_THREADS)
+    {
+        uint sourceVertex = loadMeshletSourceVertex(meshletVertices, header, v);
+
+        float3 position;
+        getVertex(mesh.vertexOffset + sourceVertex, position);
+
+        float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, position);
+
+        verts[v].position = mul(proj.viewProj, float4(worldPos, 1.0f));
+    }
 
     uint word = threadID >> 5;
     uint bit = threadID & 31;
     uint maskWord = word == 0 ? payload.triMask.x : payload.triMask.y;
-    bool emit = survivorCount > 0 && ((maskWord >> bit) & 1u) != 0;
+    bool emit = ((maskWord >> bit) & 1u) != 0;
 
     [branch]
     if (emit)
     {
         uint outTri = (word == 0 ? 0 : countbits(payload.triMask.x)) + countbits(maskWord & ((1u << bit) - 1u));
 
-        meshletHeader header = loadMeshletHeader(meshletHeaders, payload.globalClusterIndex);
+        uint3 corners = loadMeshletTriangle(meshletTriangles, header, threadID);
+        bool cornersValid = all(corners < vertexCount);
 
-        float4 clip[3];
-        getClusterTriangleClip(payload.packedID, header, threadID, clip);
-
-        [unroll]
-        for (uint i = 0; i < 3; ++i)
-        {
-            verts[outTri * 3 + i].position = clip[i];
-        }
-
-        tris[outTri] = uint3(outTri * 3, outTri * 3 + 1, outTri * 3 + 2);
+        tris[outTri] = cornersValid ? corners : uint3(0, 0, 0);
         prims[outTri].visID = encodeVisID(payload.clusterSlot, threadID);
     }
 }
