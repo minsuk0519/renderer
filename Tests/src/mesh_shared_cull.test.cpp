@@ -1,5 +1,6 @@
 #include "property_harness.hpp"
 
+#include <render/meshlet.hpp>
 #include <system/config.hpp>
 #include <system/defines.hpp>
 
@@ -39,7 +40,7 @@ namespace
     const std::filesystem::path SHADER_SOURCE = "../Engine/src/render/shader.cpp";
 
     constexpr uint CLUSTER_TRIANGLES = THREADS_NUM_CLUSTERS;
-    constexpr uint CLUSTER_INDEX_CAPACITY = 3 * THREADS_NUM_CLUSTERS;
+    constexpr uint MESH_VERTEX_CAPACITY = 128;
     constexpr uint VISID_TRI_BITS = 6;
     constexpr uint VISID_CLUSTER_BITS = 18;
     constexpr uint TRI_MASK_BITS = 64;
@@ -553,6 +554,30 @@ namespace
         return group;
     }
 
+    using localTriangle = std::array<uint, 3>;
+
+    struct meshletModel
+    {
+        uint vertexCount = 0;
+        std::vector<localTriangle> corners;
+
+        localTriangle cornersOf(uint localTri) const
+        {
+            return localTri < corners.size() ? corners[localTri] : localTriangle{ 0u, 0u, 0u };
+        }
+    };
+
+    meshletModel stripMeshlet(uint triangles)
+    {
+        meshletModel strip;
+        for (uint t = 0; t < triangles; ++t)
+        {
+            strip.corners.push_back({ t, t + 1u, t + 2u });
+        }
+        strip.vertexCount = triangles == 0 ? 0u : triangles + 2u;
+        return strip;
+    }
+
     struct meshPrimitiveModel
     {
         uint outTri = 0;
@@ -560,35 +585,119 @@ namespace
         uint visID = 0;
         uint headerCluster = 0;
         uint headerTri = 0;
+        localTriangle indices{};
+    };
+
+    struct meshVertexWrite
+    {
+        uint slot = 0;
+        uint threadID = 0;
     };
 
     struct meshGroupModel
     {
         uint vertexCount = 0;
         uint primitiveCount = 0;
+        bool headerLoaded = false;
         std::vector<meshPrimitiveModel> written;
+        std::vector<meshVertexWrite> vertexWrites;
     };
 
-    meshGroupModel runMeshGroup(const meshPayloadModel& payload)
+    meshGroupModel runMeshGroup(const meshPayloadModel& payload, const meshletModel& source)
     {
         const uint survivorCount = payload.clusterSlot < MAX_CLUSTERS ? countBits(payload.maskLow) + countBits(payload.maskHigh) : 0;
         meshGroupModel group;
-        group.vertexCount = survivorCount * 3;
-        group.primitiveCount = survivorCount;
+        group.headerLoaded = survivorCount > 0;
+        const uint vertexCount = group.headerLoaded ? source.vertexCount : 0u;
+        const bool meshletValid = survivorCount > 0 && vertexCount >= 1 && vertexCount <= MESH_VERTEX_CAPACITY;
+        group.vertexCount = meshletValid ? vertexCount : 0u;
+        group.primitiveCount = meshletValid ? survivorCount : 0u;
+        if (!meshletValid)
+        {
+            return group;
+        }
+        for (uint threadID = 0; threadID < MESH_GROUP_THREADS; ++threadID)
+        {
+            for (uint v = threadID; v < vertexCount; v += MESH_GROUP_THREADS)
+            {
+                group.vertexWrites.push_back({ v, threadID });
+            }
+        }
         for (uint threadID = 0; threadID < MESH_GROUP_THREADS; ++threadID)
         {
             const uint word = threadID >> 5;
             const uint bit = threadID & 31;
             const uint maskWord = word == 0 ? payload.maskLow : payload.maskHigh;
-            const bool emit = survivorCount > 0 && ((maskWord >> bit) & 1u) != 0;
+            const bool emit = ((maskWord >> bit) & 1u) != 0;
             if (!emit)
             {
                 continue;
             }
             const uint outTri = (word == 0 ? 0 : countBits(payload.maskLow)) + countBits(maskWord & ((1u << bit) - 1u));
-            group.written.push_back({ outTri, threadID, encodeVisID(payload.clusterSlot, threadID), payload.globalClusterIndex, threadID });
+            const localTriangle corners = source.cornersOf(threadID);
+            const bool cornersValid = corners[0] < vertexCount && corners[1] < vertexCount && corners[2] < vertexCount;
+            group.written.push_back({ outTri, threadID, encodeVisID(payload.clusterSlot, threadID), payload.globalClusterIndex, threadID, cornersValid ? corners : localTriangle{ 0u, 0u, 0u } });
         }
         return group;
+    }
+
+    meshGroupModel runMeshGroup(const meshPayloadModel& payload)
+    {
+        return runMeshGroup(payload, stripMeshlet(CLUSTER_TRIANGLES));
+    }
+
+    std::string indexedOutputViolation(const meshGroupModel& group, const meshletModel& source)
+    {
+        if (group.primitiveCount == 0)
+        {
+            if (group.vertexCount != 0 || !group.written.empty() || !group.vertexWrites.empty())
+            {
+                return std::format("an empty group declares {} vertices and writes {} primitives / {} vertices", group.vertexCount, group.written.size(), group.vertexWrites.size());
+            }
+            return {};
+        }
+        if (group.vertexCount != source.vertexCount || group.vertexCount < 1 || group.vertexCount > MESH_VERTEX_CAPACITY)
+        {
+            return std::format("declared {} vertices for a meshlet of {} (cap {})", group.vertexCount, source.vertexCount, MESH_VERTEX_CAPACITY);
+        }
+        std::vector<uint> writes(group.vertexCount, 0);
+        for (const meshVertexWrite& write : group.vertexWrites)
+        {
+            if (write.slot >= group.vertexCount)
+            {
+                return std::format("thread {} writes vertex {} past count {}", write.threadID, write.slot, group.vertexCount);
+            }
+            if (write.threadID != write.slot % MESH_GROUP_THREADS)
+            {
+                return std::format("vertex {} written by thread {} instead of lane {}", write.slot, write.threadID, write.slot % MESH_GROUP_THREADS);
+            }
+            ++writes[write.slot];
+        }
+        for (uint v = 0; v < group.vertexCount; ++v)
+        {
+            if (writes[v] != 1)
+            {
+                return std::format("vertex slot {} written {} times", v, writes[v]);
+            }
+        }
+        for (const meshPrimitiveModel& primitive : group.written)
+        {
+            const localTriangle corners = source.cornersOf(primitive.sourceTri);
+            const bool cornersValid = corners[0] < group.vertexCount && corners[1] < group.vertexCount && corners[2] < group.vertexCount;
+            const localTriangle expected = cornersValid ? corners : localTriangle{ 0u, 0u, 0u };
+            if (primitive.indices != expected)
+            {
+                return std::format("primitive {} (triangle {}) indexes ({}, {}, {}) instead of ({}, {}, {})", primitive.outTri, primitive.sourceTri, primitive.indices[0], primitive.indices[1], primitive.indices[2], expected[0], expected[1], expected[2]);
+            }
+            for (const uint index : primitive.indices)
+            {
+                if (index >= group.vertexCount)
+                {
+                    return std::format("primitive {} indexes vertex {} past count {}", primitive.outTri, index, group.vertexCount);
+                }
+            }
+        }
+        return {};
     }
 
     uint64_t fullMask(const meshPayloadModel& payload)
@@ -602,7 +711,7 @@ namespace
         {
             return std::format("written {} != primitive count {}", group.written.size(), group.primitiveCount);
         }
-        if (group.vertexCount != group.primitiveCount * 3 || group.primitiveCount > CLUSTER_TRIANGLES || group.vertexCount > CLUSTER_INDEX_CAPACITY)
+        if (group.primitiveCount > CLUSTER_TRIANGLES || group.vertexCount > MESH_VERTEX_CAPACITY || (group.primitiveCount == 0) != (group.vertexCount == 0))
         {
             return std::format("output counts {} vertices / {} primitives out of range", group.vertexCount, group.primitiveCount);
         }
@@ -618,9 +727,12 @@ namespace
             {
                 return std::format("thread {} writes primitive {} past count {}", primitive.sourceTri, primitive.outTri, group.primitiveCount);
             }
-            if (primitive.outTri * 3 + 2 >= group.vertexCount)
+            for (const uint index : primitive.indices)
             {
-                return std::format("thread {} writes vertex {} past count {}", primitive.sourceTri, primitive.outTri * 3 + 2, group.vertexCount);
+                if (index >= group.vertexCount)
+                {
+                    return std::format("thread {} indexes vertex {} past count {}", primitive.sourceTri, index, group.vertexCount);
+                }
             }
             seen[primitive.outTri] += 1;
             if (i > 0 && group.written[i - 1].outTri >= primitive.outTri)
@@ -837,10 +949,11 @@ TEST(meshCull_invariant_both_paths_build_clip_positions_with_the_same_expression
     }
     expectCount(shared, CULLING_INCLUDE, "voidgetClusterTriangleClip(uintpackedID,meshletHeaderheader,uintlocalTri,outfloat4clip[3]){", 1);
     expectCount(shared, CULLING_INCLUDE, "meshletHeaderheader=loadMeshletHeader(meshletHeaders,clusterRecord.x);float4clip[3];getClusterTriangleClip(clusterRecord.z,header,localTri,clip);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "meshletHeaderheader=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);float4clip[3];getClusterTriangleClip(payload.packedID,header,threadID,clip);", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "verts[outTri*3+i].position=clip[i];", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "getClusterTriangleClip(", 0);
+    expectCount(visBuffer, VISBUFFER_SHADER, "meshletHeaderheader=(meshletHeader)0;if(survivorCount>0){header=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);}", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "for(uintv=threadID;v<vertexCount;v+=MESH_MS_THREADS){uintsourceVertex=loadMeshletSourceVertex(meshletVertices,header,v);float3position;getVertex(mesh.vertexOffset+sourceVertex,position);float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);verts[v].position=mul(proj.viewProj,float4(worldPos,1.0f));}", 1);
     expectCount(visBuffer, VISBUFFER_SHADER, "float3worldPos=transformToWorld(view.scale,view.rotation,view.translate,position);result.vert.position=mul(proj.viewProj,float4(worldPos,1.0f));", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "getVertex(mesh.vertexOffset+sourceVertex,position);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "getVertex(mesh.vertexOffset+sourceVertex,position);", 2);
     expectCount(visBuffer, VISBUFFER_SHADER, "getVertexIndex", 0);
     expectCount(visBuffer, VISBUFFER_SHADER, "indexOffset", 0);
     expectCount(shared, CULLING_INCLUDE, "getVertexIndex", 0);
@@ -1033,7 +1146,8 @@ TEST(meshCull_invariant_triangle_count_clamp_text_is_shared_by_both_paths)
     expectCount(visBuffer, VISBUFFER_SHADER, "meshDebugStats.InterlockedAdd(", 2);
 
 #if ENGINE_USE_MS
-    EXPECT_EQ(MESH_MS_MAX_VERTICES, CLUSTER_INDEX_CAPACITY);
+    EXPECT_EQ(MESH_MS_MAX_VERTICES, MESH_VERTEX_CAPACITY);
+    EXPECT_EQ(MESH_MS_MAX_VERTICES, meshlet::MAX_VERTICES);
     EXPECT_EQ(MESH_MS_MAX_PRIMITIVES, CLUSTER_TRIANGLES);
     EXPECT_TRUE(MESH_MS_THREADS >= MESH_MS_MAX_PRIMITIVES);
     EXPECT_EQ(MESH_MS_TASK_THREADS, CLUSTER_TRIANGLES);
@@ -1120,13 +1234,19 @@ TEST(meshCull_p4_mesh_compaction_is_an_order_preserving_bijection_onto_the_raste
         const taskClusterInput input = generateTaskCluster();
         const uint64_t surviveMask = *rc::gen::arbitrary<uint64_t>();
         const taskGroupModel task = runTaskGroup(input, surviveMask, ascendingThreadOrder());
-        const meshGroupModel mesh = runMeshGroup(task.payload);
+        const meshletModel source = stripMeshlet(input.triangleCount);
+        const meshGroupModel mesh = runMeshGroup(task.payload, source);
         const std::vector<uint> rasterizerOrder = rasterizerCompactedOrder(input.triangleCount, surviveMask);
         RC_ASSERT(mesh.primitiveCount == task.survivorStat);
         const std::string violation = compactionViolation(mesh, rasterizerOrder, input.clusterSlot, input.globalClusterIndex);
         if (!violation.empty())
         {
             RC_FAIL(violation);
+        }
+        const std::string indexed = indexedOutputViolation(mesh, source);
+        if (!indexed.empty())
+        {
+            RC_FAIL(indexed);
         }
         for (const meshPrimitiveModel& primitive : mesh.written)
         {
@@ -1135,9 +1255,10 @@ TEST(meshCull_p4_mesh_compaction_is_an_order_preserving_bijection_onto_the_raste
             decodeVisID(primitive.visID, decodedSlot, decodedTri);
             RC_ASSERT(decodedTri == primitive.sourceTri);
             RC_ASSERT(rasterizerOrder[primitive.outTri] == decodedTri);
+            RC_ASSERT(primitive.indices == source.cornersOf(decodedTri));
         }
     };
-    EXPECT_PROPERTY("MS outTri maps the set mask bits one-to-one and in ascending order onto 0..survivorCount-1, the same order rasterizer_cs stores, and visID keeps the original triangle", property);
+    EXPECT_PROPERTY("MS outTri maps the set mask bits one-to-one and in ascending order onto 0..survivorCount-1, the same order rasterizer_cs stores, visID keeps the original triangle, and tris[outTri] holds that triangle's meshlet-local corners", property);
 }
 
 TEST(meshCull_p5_task_mask_and_payload_do_not_depend_on_thread_completion_order)
@@ -1172,6 +1293,8 @@ TEST(meshCull_p6_empty_full_partial_and_single_bit_masks_compact_correctly)
     EXPECT_EQ(emptyMesh.vertexCount, 0u);
     EXPECT_EQ(emptyMesh.primitiveCount, 0u);
     EXPECT_TRUE(emptyMesh.written.empty());
+    EXPECT_TRUE(emptyMesh.vertexWrites.empty());
+    EXPECT_FALSE(emptyMesh.headerLoaded);
 
     const uint64_t allSurvive = (std::numeric_limits<uint64_t>::max)();
     const taskGroupModel fullTask = runTaskGroup(input, allSurvive, order);
@@ -1179,12 +1302,15 @@ TEST(meshCull_p6_empty_full_partial_and_single_bit_masks_compact_correctly)
     EXPECT_EQ(fullTask.meshGroups, 1u);
     EXPECT_EQ(fullTask.survivorStat, CLUSTER_TRIANGLES);
     EXPECT_EQ(fullMeshGroup.primitiveCount, CLUSTER_TRIANGLES);
-    EXPECT_EQ(fullMeshGroup.vertexCount, CLUSTER_INDEX_CAPACITY);
+    EXPECT_EQ(fullMeshGroup.vertexCount, CLUSTER_TRIANGLES + 2u);
+    EXPECT_EQ(fullMeshGroup.vertexWrites.size(), static_cast<size_t>(CLUSTER_TRIANGLES + 2u));
     EXPECT_EQ(fullMeshGroup.written.size(), static_cast<size_t>(CLUSTER_TRIANGLES));
     for (const meshPrimitiveModel& primitive : fullMeshGroup.written)
     {
         EXPECT_EQ(primitive.outTri, primitive.sourceTri);
+        EXPECT_TRUE(primitive.indices == (localTriangle{ primitive.sourceTri, primitive.sourceTri + 1u, primitive.sourceTri + 2u }));
     }
+    EXPECT_TRUE(indexedOutputViolation(fullMeshGroup, stripMeshlet(CLUSTER_TRIANGLES)).empty());
     EXPECT_TRUE(compactionViolation(fullMeshGroup, rasterizerCompactedOrder(input.triangleCount, allSurvive), input.clusterSlot, input.globalClusterIndex).empty());
 
     for (uint position = 0; position < CLUSTER_TRIANGLES; ++position)
@@ -1263,24 +1389,130 @@ TEST(meshCull_p6_any_payload_keeps_mesh_writes_inside_the_declared_output_counts
         payload.packedID = *rc::gen::arbitrary<uint>();
         payload.maskLow = *rc::gen::arbitrary<uint>();
         payload.maskHigh = *rc::gen::arbitrary<uint>();
-        const meshGroupModel mesh = runMeshGroup(payload);
+        meshletModel source;
+        source.vertexCount = *rc::gen::oneOf(rc::gen::inRange(0u, MESH_VERTEX_CAPACITY + 3u), rc::gen::arbitrary<uint>());
+        const uint cornerLimit = *rc::gen::oneOf(rc::gen::just(source.vertexCount), rc::gen::arbitrary<uint>());
+        for (uint t = 0; t < CLUSTER_TRIANGLES; ++t)
+        {
+            const uint limit = (std::max)(cornerLimit, 1u);
+            source.corners.push_back({ *rc::gen::inRange(0u, limit), *rc::gen::inRange(0u, limit), *rc::gen::inRange(0u, limit) });
+        }
+        const meshGroupModel mesh = runMeshGroup(payload, source);
         RC_ASSERT(mesh.primitiveCount <= CLUSTER_TRIANGLES);
-        RC_ASSERT(mesh.vertexCount == mesh.primitiveCount * 3);
+        RC_ASSERT(mesh.vertexCount <= MESH_VERTEX_CAPACITY);
         RC_ASSERT(mesh.written.size() == mesh.primitiveCount);
         std::set<uint> used;
         for (const meshPrimitiveModel& primitive : mesh.written)
         {
             RC_ASSERT(primitive.outTri < mesh.primitiveCount);
-            RC_ASSERT(primitive.outTri * 3 + 2 < mesh.vertexCount);
+            for (const uint index : primitive.indices)
+            {
+                RC_ASSERT(index < mesh.vertexCount);
+            }
             RC_ASSERT(used.insert(primitive.outTri).second);
             RC_ASSERT(((fullMask(payload) >> primitive.sourceTri) & 1u) != 0);
         }
-        if (payload.clusterSlot >= MAX_CLUSTERS)
+        const std::string indexed = indexedOutputViolation(mesh, source);
+        if (!indexed.empty())
+        {
+            RC_FAIL(indexed);
+        }
+        const bool validMeshlet = source.vertexCount >= 1 && source.vertexCount <= MESH_VERTEX_CAPACITY;
+        if (payload.clusterSlot >= MAX_CLUSTERS || fullMask(payload) == 0 || !validMeshlet)
         {
             RC_ASSERT(mesh.written.empty());
+            RC_ASSERT(mesh.vertexWrites.empty());
+            RC_ASSERT(mesh.vertexCount == 0u && mesh.primitiveCount == 0u);
         }
     };
-    EXPECT_PROPERTY("for any payload, every MS write lands inside SetMeshOutputCounts and no two threads share an output primitive", property);
+    EXPECT_PROPERTY("for any payload and any (even corrupt) meshlet vertex count and corners, every MS vertex and index write lands inside SetMeshOutputCounts, every index is < vertexCount, and no two threads share an output primitive", property);
+}
+
+TEST(meshCull_p6_corrupt_meshlet_vertex_counts_and_out_of_range_corners_never_escape_the_declared_outputs)
+{
+    meshPayloadModel payload;
+    payload.clusterSlot = 4;
+    payload.globalClusterIndex = 11;
+    payload.maskLow = 0x80000001u;
+    payload.maskHigh = 0x1u;
+
+    for (const uint badCount : { 0u, MESH_VERTEX_CAPACITY + 1u, 0xFFFFFFFFu })
+    {
+        meshletModel source = stripMeshlet(CLUSTER_TRIANGLES);
+        source.vertexCount = badCount;
+        const meshGroupModel mesh = runMeshGroup(payload, source);
+        EXPECT_TRUE(mesh.headerLoaded);
+        EXPECT_EQ(mesh.vertexCount, 0u);
+        EXPECT_EQ(mesh.primitiveCount, 0u);
+        EXPECT_TRUE(mesh.written.empty());
+        EXPECT_TRUE(mesh.vertexWrites.empty());
+    }
+
+    meshletModel capped;
+    capped.vertexCount = MESH_VERTEX_CAPACITY;
+    for (uint t = 0; t < CLUSTER_TRIANGLES; ++t)
+    {
+        capped.corners.push_back({ 2u * t, 2u * t + 1u, MESH_VERTEX_CAPACITY - 1u });
+    }
+    const meshGroupModel atCap = runMeshGroup(payload, capped);
+    EXPECT_EQ(atCap.vertexCount, MESH_VERTEX_CAPACITY);
+    EXPECT_EQ(atCap.primitiveCount, 3u);
+    EXPECT_EQ(atCap.vertexWrites.size(), static_cast<size_t>(MESH_VERTEX_CAPACITY));
+    EXPECT_TRUE(indexedOutputViolation(atCap, capped).empty());
+
+    meshletModel hostile = stripMeshlet(CLUSTER_TRIANGLES);
+    hostile.vertexCount = 10;
+    hostile.corners[0] = { 0u, 1u, 10u };
+    hostile.corners[31] = { 9u, 9u, 9u };
+    hostile.corners[32] = { 0xFFFFFFFFu, 2u, 3u };
+    const meshGroupModel guarded = runMeshGroup(payload, hostile);
+    EXPECT_EQ(guarded.vertexCount, 10u);
+    EXPECT_EQ(guarded.primitiveCount, 3u);
+    EXPECT_EQ(guarded.written.size(), static_cast<size_t>(3));
+    if (guarded.written.size() == 3)
+    {
+        EXPECT_TRUE(guarded.written[0].indices == (localTriangle{ 0u, 0u, 0u }));
+        EXPECT_TRUE(guarded.written[1].indices == (localTriangle{ 9u, 9u, 9u }));
+        EXPECT_TRUE(guarded.written[2].indices == (localTriangle{ 0u, 0u, 0u }));
+        EXPECT_EQ(guarded.written[2].sourceTri, 32u);
+    }
+    EXPECT_TRUE(indexedOutputViolation(guarded, hostile).empty());
+
+    meshletModel single = stripMeshlet(1);
+    EXPECT_EQ(single.vertexCount, 3u);
+    meshPayloadModel one = payload;
+    one.maskLow = 1u;
+    one.maskHigh = 0u;
+    const meshGroupModel tiny = runMeshGroup(one, single);
+    EXPECT_EQ(tiny.vertexCount, 3u);
+    EXPECT_EQ(tiny.vertexWrites.size(), static_cast<size_t>(3));
+    EXPECT_TRUE(indexedOutputViolation(tiny, single).empty());
+}
+
+TEST(meshCull_p2_metamorphic_vertex_work_depends_on_the_meshlet_not_on_the_survivor_count)
+{
+    const auto property = [] {
+        meshPayloadModel payload;
+        payload.clusterSlot = *rc::gen::inRange(0u, MAX_CLUSTERS);
+        const uint64_t mask = *rc::gen::arbitrary<uint64_t>();
+        RC_PRE(mask != 0);
+        const uint64_t subset = mask & *rc::gen::arbitrary<uint64_t>();
+        RC_PRE(subset != 0);
+        payload.maskLow = static_cast<uint>(mask);
+        payload.maskHigh = static_cast<uint>(mask >> 32);
+        meshPayloadModel fewer = payload;
+        fewer.maskLow = static_cast<uint>(subset);
+        fewer.maskHigh = static_cast<uint>(subset >> 32);
+        const meshletModel source = stripMeshlet(CLUSTER_TRIANGLES);
+        const meshGroupModel all = runMeshGroup(payload, source);
+        const meshGroupModel some = runMeshGroup(fewer, source);
+        RC_ASSERT(all.vertexCount == source.vertexCount);
+        RC_ASSERT(some.vertexCount == source.vertexCount);
+        RC_ASSERT(all.vertexWrites.size() == some.vertexWrites.size());
+        RC_ASSERT(some.primitiveCount <= all.primitiveCount);
+        RC_ASSERT(some.primitiveCount == static_cast<uint>(std::popcount(subset)));
+    };
+    EXPECT_PROPERTY("dropping survivors never changes the declared vertex count (each meshlet vertex is transformed once) and never increases the primitive count", property);
 }
 
 TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before_any_write)
@@ -1291,7 +1523,7 @@ TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before
         return;
     }
     expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(survivorCount*3,survivorCount);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "SetMeshOutputCounts(outVertexCount,outPrimitiveCount);", 1);
     const size_t body = bodyStartOf(visBuffer, "voidvisBuffer_ms(");
     const size_t setCounts = visBuffer.find("SetMeshOutputCounts(");
     if (body == std::string::npos || setCounts == std::string::npos || setCounts < body)
@@ -1300,15 +1532,23 @@ TEST(meshCull_invariant_mesh_shader_sets_output_counts_once_and_uniformly_before
         return;
     }
     const std::string prefix = visBuffer.substr(body, setCounts - body);
-    EXPECT_TRUE(prefix.find("if(") == std::string::npos);
     EXPECT_TRUE(prefix.find("verts[") == std::string::npos);
     EXPECT_TRUE(prefix.find("tris[") == std::string::npos);
     EXPECT_TRUE(prefix.find("prims[") == std::string::npos);
-    EXPECT_EQ(prefix, std::string("uintsurvivorCount=payload.clusterSlot<MAX_CLUSTERS?countbits(payload.triMask.x)+countbits(payload.triMask.y):0;"));
+    EXPECT_TRUE(prefix.find("return") == std::string::npos);
+    EXPECT_EQ(prefix, std::string("uintsurvivorCount=payload.clusterSlot<MAX_CLUSTERS?countbits(payload.triMask.x)+countbits(payload.triMask.y):0;"
+                                  "meshletHeaderheader=(meshletHeader)0;if(survivorCount>0){header=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);}"
+                                  "uintvertexCount=header.vertexCount;boolmeshletValid=survivorCount>0&&vertexCount>=1&&vertexCount<=MESH_MS_MAX_VERTICES;"
+                                  "uintoutVertexCount=meshletValid?vertexCount:0;uintoutPrimitiveCount=meshletValid?survivorCount:0;"));
     const std::string meshBody = functionBody(visBuffer, "voidvisBuffer_ms(");
     EXPECT_TRUE(everyOccurrenceAtTopLevel(meshBody, "SetMeshOutputCounts("));
     expectCount(readNormalized(CULLING_INCLUDE), CULLING_INCLUDE, "[branch]if(localTri<clusterTriangleCount(clusterRecord)){", 1);
-    expectCount(visBuffer, VISBUFFER_SHADER, "tris[outTri]=uint3(outTri*3,outTri*3+1,outTri*3+2);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "boolcornersValid=all(corners<vertexCount);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "tris[outTri]=cornersValid?corners:uint3(0,0,0);", 1);
+    expectCount(visBuffer, VISBUFFER_SHADER, "tris[outTri]=uint3(outTri*3,outTri*3+1,outTri*3+2);", 0);
+    EXPECT_TRUE(meshBody.find("min(") == std::string::npos);
+    EXPECT_TRUE(meshBody.find("clamp(") == std::string::npos);
+    expectCount(visBuffer, VISBUFFER_SHADER, "outverticesvisBufferVertexverts[MESH_MS_MAX_VERTICES],", 1);
     expectCount(visBuffer, VISBUFFER_SHADER, ".cull", 0);
     expectCount(visBuffer, VISBUFFER_SHADER, "SV_CullPrimitive", 0);
     expectCount(visBuffer, VISBUFFER_SHADER, "[outputtopology(\"triangle\")][numthreads(MESH_MS_THREADS,1,1)]", 1);
@@ -1390,13 +1630,15 @@ TEST(meshCull_invariant_mesh_shader_emits_only_payload_survivors_and_never_culls
     }
     const std::vector<std::string_view> steps = {
         "uintsurvivorCount=payload.clusterSlot<MAX_CLUSTERS?countbits(payload.triMask.x)+countbits(payload.triMask.y):0;",
-        "SetMeshOutputCounts(survivorCount*3,survivorCount);",
-        "uintword=threadID>>5;uintbit=threadID&31;uintmaskWord=word==0?payload.triMask.x:payload.triMask.y;boolemit=survivorCount>0&&((maskWord>>bit)&1u)!=0;",
+        "SetMeshOutputCounts(outVertexCount,outPrimitiveCount);",
+        "if(!meshletValid){return;}",
+        "decodePackedID(payload.packedID,objID,meshIndex,lod);",
+        "for(uintv=threadID;v<vertexCount;v+=MESH_MS_THREADS){",
+        "verts[v].position=mul(proj.viewProj,float4(worldPos,1.0f));}",
+        "uintword=threadID>>5;uintbit=threadID&31;uintmaskWord=word==0?payload.triMask.x:payload.triMask.y;boolemit=((maskWord>>bit)&1u)!=0;",
         "[branch]if(emit){uintoutTri=(word==0?0:countbits(payload.triMask.x))+countbits(maskWord&((1u<<bit)-1u));",
-        "meshletHeaderheader=loadMeshletHeader(meshletHeaders,payload.globalClusterIndex);",
-        "getClusterTriangleClip(payload.packedID,header,threadID,clip);",
-        "verts[outTri*3+i].position=clip[i];",
-        "tris[outTri]=uint3(outTri*3,outTri*3+1,outTri*3+2);",
+        "uint3corners=loadMeshletTriangle(meshletTriangles,header,threadID);",
+        "tris[outTri]=cornersValid?corners:uint3(0,0,0);",
         "prims[outTri].visID=encodeVisID(payload.clusterSlot,threadID);",
     };
     const std::string outOfOrder = firstStepOutOfOrder(meshBody, steps);
@@ -1404,8 +1646,19 @@ TEST(meshCull_invariant_mesh_shader_emits_only_payload_survivors_and_never_culls
     {
         MESH_CULL_FAIL(std::format("visBuffer_ms: step '{}' is missing or out of order", outOfOrder));
     }
+    const size_t vertexLoop = meshBody.find("for(uintv=threadID;v<vertexCount;v+=MESH_MS_THREADS){");
     const size_t emitBlock = meshBody.find("[branch]if(emit){");
-    for (const std::string_view output : { std::string_view("verts["), std::string_view("tris["), std::string_view("prims[") })
+    size_t vertexWrite = meshBody.find("verts[");
+    while (vertexWrite != std::string::npos)
+    {
+        if (vertexLoop == std::string::npos || vertexWrite < vertexLoop || (emitBlock != std::string::npos && vertexWrite > emitBlock) || braceDepthAt(meshBody, vertexWrite) < 1)
+        {
+            MESH_CULL_FAIL("visBuffer_ms writes verts[ outside the per-vertex loop");
+        }
+        vertexWrite = meshBody.find("verts[", vertexWrite + 6);
+    }
+    EXPECT_EQ(countOccurrences(meshBody, "verts["), static_cast<size_t>(1));
+    for (const std::string_view output : { std::string_view("tris["), std::string_view("prims[") })
     {
         size_t at = meshBody.find(output);
         while (at != std::string::npos)
@@ -1417,7 +1670,11 @@ TEST(meshCull_invariant_mesh_shader_emits_only_payload_survivors_and_never_culls
             at = meshBody.find(output, at + output.size());
         }
     }
-    for (const std::string_view forbidden : { std::string_view("clusterTriangleSurvives"), std::string_view("clusterTriangleVisible"), std::string_view("survives"), std::string_view("loadVisMeshCluster"), std::string_view("InterlockedAdd"), std::string_view("Wave"), std::string_view(".cull"), std::string_view("return"), std::string_view("visibleTris") })
+    EXPECT_EQ(countOccurrences(meshBody, "return"), static_cast<size_t>(1));
+    const size_t setCounts = meshBody.find("SetMeshOutputCounts(");
+    const size_t earlyReturn = meshBody.find("if(!meshletValid){return;}");
+    EXPECT_TRUE(setCounts != std::string::npos && earlyReturn != std::string::npos && setCounts < earlyReturn);
+    for (const std::string_view forbidden : { std::string_view("clusterTriangleSurvives"), std::string_view("clusterTriangleVisible"), std::string_view("survives"), std::string_view("loadVisMeshCluster"), std::string_view("InterlockedAdd"), std::string_view("Wave"), std::string_view(".cull"), std::string_view("visibleTris"), std::string_view("groupshared"), std::string_view("GroupMemoryBarrier") })
     {
         if (meshBody.find(forbidden) != std::string::npos)
         {
@@ -1547,7 +1804,7 @@ TEST(meshCull_invariant_mesh_only_code_is_guarded_by_engine_use_ms)
     const std::vector<std::string_view> meshletInclude = { "meshlet.hlsli" };
     EXPECT_EQ(linesOutsideMeshGuard(common, meshletInclude).size(), static_cast<size_t>(1));
     const std::vector<std::string_view> meshletDefines = { "L\"MESHLET_" };
-    EXPECT_EQ(linesOutsideMeshGuard(shaderSource, meshletDefines).size(), static_cast<size_t>(4));
+    EXPECT_EQ(linesOutsideMeshGuard(shaderSource, meshletDefines).size(), static_cast<size_t>(3));
 }
 
 TEST(meshCull_invariant_shader_loader_accepts_the_task_stage_and_the_off_build_skips_both_mesh_stages)

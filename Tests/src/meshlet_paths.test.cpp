@@ -90,8 +90,15 @@ namespace
 
     triangle loadMeshletTriangleModel(const byteAddressBuffer& triangles, const meshletHeader& header, const uint localTri)
     {
-        const uint word = triangles.load((static_cast<uint64_t>(header.triangleOffset) + localTri / meshlet::TRIANGLES_PER_DWORD) * 4);
-        const uint record = (word >> ((localTri % meshlet::TRIANGLES_PER_DWORD) * meshlet::TRIANGLE_BITS)) & ((1u << meshlet::TRIANGLE_BITS) - 1u);
+        const uint bitOffset = localTri * meshlet::TRIANGLE_BITS;
+        const uint64_t wordAddress = (static_cast<uint64_t>(header.triangleOffset) + (bitOffset >> 5)) * 4;
+        const uint shift = bitOffset & 31u;
+        uint record = triangles.load(wordAddress) >> shift;
+        if (shift + meshlet::TRIANGLE_BITS > 32u)
+        {
+            record |= triangles.load(wordAddress + 4) << (32u - shift);
+        }
+        record &= (1u << meshlet::TRIANGLE_BITS) - 1u;
         const uint base = record & ((1u << meshlet::BASE_BITS) - 1u);
         const uint delta1 = (record >> meshlet::BASE_BITS) & ((1u << meshlet::DELTA_BITS) - 1u);
         const uint delta2 = (record >> (meshlet::BASE_BITS + meshlet::DELTA_BITS)) & ((1u << meshlet::DELTA_BITS) - 1u);
@@ -140,7 +147,7 @@ namespace
         }
         const uint triangleCount = *rc::gen::inRange(1u, CLUSTER_LANES + 1u);
         const uint windowBase = *rc::gen::inRange(0u, sourceVertexCount);
-        const uint windowSize = *rc::gen::inRange(1u, 120u);
+        const uint windowSize = *rc::gen::oneOf(rc::gen::inRange(1u, meshlet::MAX_SPAN + 2u), rc::gen::inRange(1u, 200u));
         std::vector<uint> slice;
         for (uint i = 0; i < triangleCount * 3; ++i)
         {
@@ -334,16 +341,53 @@ namespace
             const uint payloadGlobalClusterIndex = rec[0];
             const uint payloadPackedID = rec[2];
             static_cast<void>(payloadPackedID);
+            const uint survivorCount = static_cast<uint>(std::popcount(triMask));
+            meshletHeader header{};
+            if (survivorCount > 0)
+            {
+                header = loadMeshletHeaderModel(gpu.headers, payloadGlobalClusterIndex);
+            }
+            const uint vertexCount = header.vertexCount;
+            const bool meshletValid = survivorCount > 0 && vertexCount >= 1 && vertexCount <= meshlet::MAX_VERTICES;
+            if (!meshletValid)
+            {
+                continue;
+            }
+            std::vector<uint> verts(vertexCount, 0xEEEEEEEEu);
+            std::vector<uint> vertexWrites(vertexCount, 0u);
+            for (uint threadID = 0; threadID < CLUSTER_LANES; ++threadID)
+            {
+                for (uint v = threadID; v < vertexCount; v += CLUSTER_LANES)
+                {
+                    verts[v] = loadMeshletSourceVertexModel(gpu.vertexTable, header, v);
+                    ++vertexWrites[v];
+                }
+            }
+            RC_ASSERT(std::all_of(vertexWrites.begin(), vertexWrites.end(), [](const uint writes) { return writes == 1u; }));
+            std::vector<triangle> tris(survivorCount, triangle{ 0xEEEEEEEEu, 0xEEEEEEEEu, 0xEEEEEEEEu });
+            std::vector<uint> visIDs(survivorCount, 0u);
             for (uint threadID = 0; threadID < CLUSTER_LANES; ++threadID)
             {
                 if (((triMask >> threadID) & 1u) == 0)
                 {
                     continue;
                 }
-                const meshletHeader header = loadMeshletHeaderModel(gpu.headers, payloadGlobalClusterIndex);
+                const uint outTri = static_cast<uint>(std::popcount(triMask & ((uint64_t{ 1 } << threadID) - 1u)));
+                RC_ASSERT(outTri < survivorCount);
+                const triangle corners = loadMeshletTriangleModel(gpu.triangles, header, threadID);
+                const bool cornersValid = corners[0] < vertexCount && corners[1] < vertexCount && corners[2] < vertexCount;
+                tris[outTri] = cornersValid ? corners : triangle{ 0u, 0u, 0u };
+                visIDs[outTri] = encodeVisID(clusterSlot, threadID);
+            }
+            for (uint outTri = 0; outTri < survivorCount; ++outTri)
+            {
                 rasterizedTriangle rasterized;
-                rasterized.sourceVertices = sourceTriangleModel(gpu, header, threadID);
-                rasterized.visID = encodeVisID(clusterSlot, threadID);
+                for (uint corner = 0; corner < 3; ++corner)
+                {
+                    RC_ASSERT(tris[outTri][corner] < vertexCount);
+                    rasterized.sourceVertices[corner] = verts[tris[outTri][corner]];
+                }
+                rasterized.visID = visIDs[outTri];
                 out.push_back(rasterized);
             }
         }
@@ -520,7 +564,7 @@ TEST(meshletPaths_p1_vertex_and_mesh_paths_rasterize_the_same_visids_and_corners
         }
         RC_ASSERT(vertexPath.size() == expectedTotal);
     };
-    EXPECT_PROPERTY("the VS path (visibleTris compaction) and the MS path (payload mask) emit the same multiset of (visID, source corners) and never reuse a visID", property);
+    EXPECT_PROPERTY("the VS path (visibleTris compaction) and the indexed MS path (each meshlet vertex slot written once, tris[outTri] = decoded local corners) emit the same multiset of (visID, source corners) and never reuse a visID", property);
 }
 
 TEST(meshletPaths_p6_zero_header_slots_rasterize_nothing_on_either_path)

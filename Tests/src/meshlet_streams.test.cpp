@@ -1,5 +1,6 @@
 #include "property_harness.hpp"
 
+#include <lod_builder.hpp>
 #include <render/buffer.hpp>
 #include <render/mesh.hpp>
 #include <render/meshlet.hpp>
@@ -43,9 +44,13 @@ namespace
     const std::filesystem::path TERRAIN_SHADER = "data/shader/source/terrain.hlsl";
     const std::filesystem::path SHADER_MANIFEST = "data/shader.json";
 
+    constexpr uint LOCKED_RECORD_BITS = 18;
+    constexpr uint LOCKED_VERTICES = 128;
+    constexpr uint LOCKED_WINDOW = 31;
+
     uint wordsFor(const uint triangleCount)
     {
-        return (triangleCount + 1u) / 2u;
+        return static_cast<uint>((static_cast<uint64_t>(triangleCount) * LOCKED_RECORD_BITS + 31u) / 32u);
     }
 
     struct meshCase
@@ -60,11 +65,99 @@ namespace
         std::vector<uint> indices;
         indices.reserve(static_cast<size_t>(triangleCount) * 3u);
         const uint windowBase = *rc::gen::inRange(0u, sourceVertexCount);
-        const uint windowSize = *rc::gen::inRange(1u, 200u);
+        const uint windowSize = *rc::gen::oneOf(rc::gen::inRange(1u, LOCKED_WINDOW + 2u), rc::gen::inRange(1u, 200u));
         for (uint i = 0; i < triangleCount * 3u; ++i)
         {
             const uint offset = *rc::gen::inRange(0u, windowSize);
             indices.push_back((windowBase + offset) % sourceVertexCount);
+        }
+        return indices;
+    }
+
+    std::vector<uint> fittingClusterIndices(const uint triangleCount, const uint sourceVertexCount)
+    {
+        std::vector<uint> indices;
+        indices.reserve(static_cast<size_t>(triangleCount) * 3u);
+        const uint windowBase = *rc::gen::inRange(0u, sourceVertexCount);
+        const uint windowSize = *rc::gen::inRange(1u, (std::min)(LOCKED_WINDOW + 2u, sourceVertexCount + 1u));
+        for (uint i = 0; i < triangleCount * 3u; ++i)
+        {
+            const uint offset = *rc::gen::inRange(0u, windowSize);
+            indices.push_back((windowBase + offset) % sourceVertexCount);
+        }
+        return indices;
+    }
+
+    constexpr uint SPAN_BREAKER_TRIANGLES = 12;
+
+    std::vector<uint> spanBreakerIndices(const uint triangleCount)
+    {
+        std::vector<uint> indices(30);
+        std::iota(indices.begin(), indices.end(), 0u);
+        indices.insert(indices.end(), { 30u, 31u, 31u, 0u, 1u, 32u });
+        while (indices.size() < static_cast<size_t>(triangleCount) * 3u)
+        {
+            indices.push_back(32u);
+        }
+        indices.resize(static_cast<size_t>(triangleCount) * 3u);
+        return indices;
+    }
+
+    std::vector<uint> stripIndices(const uint first, const uint triangleCount)
+    {
+        std::vector<uint> indices;
+        for (uint t = 0; t < triangleCount; ++t)
+        {
+            indices.insert(indices.end(), { first + t, first + t + 1u, first + t + 2u });
+        }
+        return indices;
+    }
+
+    std::vector<uint> distinctRimFan(const uint first, const uint triangleCount)
+    {
+        std::vector<uint> indices;
+        for (uint t = 0; t < triangleCount; ++t)
+        {
+            indices.insert(indices.end(), { first, first + 2u * t + 1u, first + 2u * t + 2u });
+        }
+        return indices;
+    }
+
+    struct bakedCluster
+    {
+        std::vector<uint> indices;
+        uint sourceCount = 0;
+        size_t windowEntries = 0;
+    };
+
+    bakedCluster bakeClusterWindow(const std::vector<uint>& raw, const uint sourceCount)
+    {
+        bakedCluster out;
+        out.sourceCount = sourceCount;
+        std::vector<uint> table;
+        std::vector<uint> locals;
+        meshrecon::buildMeshletWindowTable(raw, table, locals);
+        out.windowEntries = table.size();
+        std::vector<uint> globalOf;
+        for (size_t e = 0; e < table.size(); ++e)
+        {
+            const auto earlierEnd = table.begin() + static_cast<std::ptrdiff_t>(e);
+            const bool repeated = std::find(table.begin(), earlierEnd, table[e]) != earlierEnd;
+            globalOf.push_back(repeated ? out.sourceCount++ : table[e]);
+        }
+        for (const uint local : locals)
+        {
+            out.indices.push_back(local < globalOf.size() ? globalOf[local] : 0xFFFFFFFFu);
+        }
+        return out;
+    }
+
+    std::vector<uint> sharedRimFan(const uint first, const uint triangleCount)
+    {
+        std::vector<uint> indices;
+        for (uint t = 0; t < triangleCount; ++t)
+        {
+            indices.insert(indices.end(), { first, first + t + 1u, first + t + 2u });
         }
         return indices;
     }
@@ -393,6 +486,49 @@ namespace
         return indexOut;
     }
 
+    std::vector<uint> columnMajorTerrainModel()
+    {
+        constexpr uint TILE = 8;
+        constexpr uint ROWS_PER_CLUSTER = 4;
+        constexpr uint TILES = TERRAIN_SQUARES / TILE;
+        std::vector<uint> indexOut;
+        indexOut.reserve(static_cast<size_t>(TERRAIN_SQUARES) * TERRAIN_SQUARES * 6);
+        for (uint tileY = 0; tileY < TILES; ++tileY)
+        {
+            for (uint tileX = 0; tileX < TILES; ++tileX)
+            {
+                for (uint band = 0; band < TILE / ROWS_PER_CLUSTER; ++band)
+                {
+                    for (uint column = 0; column < TILE; ++column)
+                    {
+                        for (uint row = 0; row < ROWS_PER_CLUSTER; ++row)
+                        {
+                            const uint u = tileX * TILE + column;
+                            const uint v = tileY * TILE + band * ROWS_PER_CLUSTER + row;
+                            const uint topLeft = u + v * TERRAIN_VERTICES;
+                            const uint bottomLeft = topLeft + TERRAIN_VERTICES;
+                            const uint topRight = topLeft + 1;
+                            const uint bottomRight = bottomLeft + 1;
+                            indexOut.insert(indexOut.end(), { topLeft, bottomLeft, topRight, topRight, bottomLeft, bottomRight });
+                        }
+                    }
+                }
+            }
+        }
+        return indexOut;
+    }
+
+    std::vector<triangle> sortedClusterTriangles(const std::vector<uint>& indices, const size_t cluster)
+    {
+        std::vector<triangle> triangles;
+        for (size_t i = cluster * TERRAIN_CLUSTER_INDICES; i + 2 < (cluster + 1) * TERRAIN_CLUSTER_INDICES && i + 2 < indices.size(); i += 3)
+        {
+            triangles.push_back({ indices[i], indices[i + 1], indices[i + 2] });
+        }
+        std::sort(triangles.begin(), triangles.end());
+        return triangles;
+    }
+
     int64_t signedArea2(const std::vector<uint>& indices, const size_t t)
     {
         const auto uOf = [](const uint vertex) { return static_cast<int64_t>(vertex % TERRAIN_VERTICES); };
@@ -464,6 +600,7 @@ TEST(meshletStreams_p1_invariant_ranges_counts_extent_and_failure_tally)
             }
             RC_ASSERT(header.triangleCount >= 1u && header.triangleCount <= LOCKED_TRIANGLES);
             RC_ASSERT(header.vertexCount >= 1u && header.vertexCount <= 3u * header.triangleCount);
+            RC_ASSERT(header.vertexCount <= LOCKED_VERTICES);
             RC_ASSERT(header.vertexOffset == nextVertex);
             RC_ASSERT(header.triangleOffset == nextWord);
             nextVertex += header.vertexCount;
@@ -648,7 +785,7 @@ TEST(meshletStreams_p2_metamorphic_a_failing_slice_still_consumes_its_index_coun
         lod.clusterNum = clusterCount;
         for (uint k = 0; k < clusterCount; ++k)
         {
-            const std::vector<uint> slice = validClusterIndices(*rc::gen::inRange(1u, LOCKED_TRIANGLES + 1u), sourceVertexCount);
+            const std::vector<uint> slice = fittingClusterIndices(*rc::gen::inRange(1u, LOCKED_TRIANGLES + 1u), sourceVertexCount);
             lod.indexSize.push_back(static_cast<uint>(slice.size()));
             input.indices.insert(input.indices.end(), slice.begin(), slice.end());
         }
@@ -809,27 +946,215 @@ TEST(meshletStreams_p6_degenerate_meshes_fail_cleanly)
     }
 }
 
-TEST(meshletStreams_p6_fan_of_64_triangles_fills_one_slot_exactly)
+TEST(meshletStreams_p6_full_64_triangle_strip_fills_one_slot_exactly)
 {
-    meshCase fan;
-    fan.sourceVertexCount = 66;
-    for (uint t = 0; t < LOCKED_TRIANGLES; ++t)
-    {
-        fan.indices.insert(fan.indices.end(), { 0u, t + 1u, t + 2u });
-    }
-    fan.mesh.lodNum = 1;
-    fan.mesh.lodData.push_back(lodInfos{ 1, static_cast<uint>(fan.indices.size()), { static_cast<uint>(fan.indices.size()) } });
-    fan.mesh.dag.leaves.push_back(buf::meshDagLeaf{ 0, 0 });
-    const meshStreams streams = encodeStreams(fan);
+    meshCase strip;
+    strip.sourceVertexCount = 66;
+    strip.indices = stripIndices(0u, LOCKED_TRIANGLES);
+    strip.mesh.lodNum = 1;
+    strip.mesh.lodData.push_back(lodInfos{ 1, static_cast<uint>(strip.indices.size()), { static_cast<uint>(strip.indices.size()) } });
+    strip.mesh.dag.leaves.push_back(buf::meshDagLeaf{ 0, 0 });
+    const meshStreams streams = encodeStreams(strip);
     EXPECT_EQ(streams.failedClusters, 0u);
     EXPECT_EQ(streams.headers.size(), static_cast<size_t>(2));
     if (streams.headers.size() == 2)
     {
         EXPECT_EQ(streams.headers[0].triangleCount, LOCKED_TRIANGLES);
-        EXPECT_EQ(streams.triangleWords.size(), static_cast<size_t>(LOCKED_TRIANGLES / 2));
+        EXPECT_EQ(streams.headers[0].vertexCount, 66u);
+        EXPECT_EQ(streams.triangleWords.size(), static_cast<size_t>(36));
         EXPECT_TRUE(streams.headers[1] == streams.headers[0]);
-        EXPECT_TRUE(sliceRoundTripViolation(streams, streams.headers[0], fan.indices).empty());
+        EXPECT_TRUE(sliceRoundTripViolation(streams, streams.headers[0], strip.indices).empty());
     }
+}
+
+TEST(meshletStreams_p1_raw_64_triangle_fans_fail_but_the_baked_fans_pack_into_one_slot_without_more_copies)
+{
+    struct fanCase
+    {
+        const char* name;
+        std::vector<uint> raw;
+        uint sourceCount;
+        uint triangleCount;
+    };
+    const std::vector<fanCase> fans = {
+        { "shared-rim fan", sharedRimFan(0u, LOCKED_TRIANGLES), LOCKED_TRIANGLES + 2u, LOCKED_TRIANGLES },
+        { "distinct-rim fan", distinctRimFan(0u, 42u), 2u * 42u + 1u, 42u },
+    };
+    for (const fanCase& fan : fans)
+    {
+        meshCase raw;
+        raw.sourceVertexCount = fan.sourceCount;
+        raw.indices = fan.raw;
+        raw.mesh.lodNum = 1;
+        raw.mesh.lodData.push_back(lodInfos{ 1, static_cast<uint>(raw.indices.size()), { static_cast<uint>(raw.indices.size()) } });
+        const meshStreams rawStreams = encodeStreams(raw);
+        EXPECT_EQ(rawStreams.failedClusters, 1u);
+        EXPECT_TRUE(rawStreams.headers.size() == 1 && isZero(rawStreams.headers[0]));
+
+        const bakedCluster baked = bakeClusterWindow(fan.raw, fan.sourceCount);
+        EXPECT_TRUE(baked.sourceCount > fan.sourceCount);
+        meshCase input;
+        input.sourceVertexCount = baked.sourceCount;
+        input.indices = baked.indices;
+        input.mesh.lodNum = 1;
+        input.mesh.lodData.push_back(lodInfos{ 1, static_cast<uint>(input.indices.size()), { static_cast<uint>(input.indices.size()) } });
+        const meshStreams streams = encodeStreams(input);
+        if (streams.failedClusters != 0u || streams.headers.size() != 1 || isZero(streams.headers[0]))
+        {
+            STREAMS_FAIL(std::format("{}: the baked fan did not pack through encodeMeshStreams ({} failed of {} headers)", fan.name, streams.failedClusters, streams.headers.size()));
+            continue;
+        }
+        const meshletHeader& header = streams.headers[0];
+        EXPECT_EQ(header.triangleCount, fan.triangleCount);
+        EXPECT_EQ(static_cast<size_t>(header.vertexCount), baked.windowEntries);
+        EXPECT_TRUE(header.vertexCount <= LOCKED_VERTICES);
+        EXPECT_EQ(streams.vertexTable.size(), baked.windowEntries);
+        EXPECT_EQ(streams.triangleWords.size(), static_cast<size_t>(wordsFor(fan.triangleCount)));
+        EXPECT_TRUE(sliceRoundTripViolation(streams, header, baked.indices).empty());
+    }
+}
+
+TEST(meshletStreams_p6_a_64_triangle_distinct_rim_fan_overflows_the_128_entry_table_raw_and_baked)
+{
+    const std::vector<uint> raw = distinctRimFan(0u, LOCKED_TRIANGLES);
+    const uint sourceCount = 2u * LOCKED_TRIANGLES + 1u;
+    const bakedCluster baked = bakeClusterWindow(raw, sourceCount);
+    EXPECT_TRUE(baked.windowEntries > LOCKED_VERTICES);
+    for (const bool useBaked : { false, true })
+    {
+        meshCase input;
+        input.sourceVertexCount = useBaked ? baked.sourceCount : sourceCount;
+        input.indices = useBaked ? baked.indices : raw;
+        input.mesh.lodNum = 1;
+        input.mesh.lodData.push_back(lodInfos{ 1, static_cast<uint>(input.indices.size()), { static_cast<uint>(input.indices.size()) } });
+        input.mesh.dag.leaves.push_back(buf::meshDagLeaf{ 0, 0 });
+        const meshStreams streams = encodeStreams(input);
+        EXPECT_EQ(streams.failedClusters, 1u);
+        EXPECT_EQ(streams.headers.size(), static_cast<size_t>(2));
+        EXPECT_TRUE(streams.headers.size() == 2 && isZero(streams.headers[0]) && isZero(streams.headers[1]));
+        EXPECT_TRUE(streamsDifference(streams, referenceStreams(input.mesh, input.indices, input.sourceVertexCount)).empty());
+        EXPECT_TRUE(streams.vertexTable.empty());
+        EXPECT_TRUE(streams.triangleWords.empty());
+        encodedMeshlet probe;
+        const encodeResult expected = useBaked ? encodeResult::tooManyVertices : encodeResult::spanExceeded;
+        EXPECT_TRUE(meshlet::encodeMeshlet(input.indices, input.sourceVertexCount, probe) == expected);
+    }
+}
+
+TEST(meshletStreams_p1_span_failures_become_zero_headers_counted_once_in_failedClusters)
+{
+    meshCase mixed;
+    mixed.sourceVertexCount = 200;
+    const std::vector<uint> first = stripIndices(0u, 10u);
+    const std::vector<uint> fan = sharedRimFan(0u, LOCKED_TRIANGLES);
+    const std::vector<uint> last = stripIndices(100u, 3u);
+    mixed.indices = first;
+    mixed.indices.insert(mixed.indices.end(), fan.begin(), fan.end());
+    mixed.indices.insert(mixed.indices.end(), last.begin(), last.end());
+    mixed.mesh.lodNum = 1;
+    mixed.mesh.lodData.push_back(lodInfos{ 3, static_cast<uint>(mixed.indices.size()), { static_cast<uint>(first.size()), static_cast<uint>(fan.size()), static_cast<uint>(last.size()) } });
+    mixed.mesh.dag.leaves.push_back(buf::meshDagLeaf{ 0, 1 });
+    mixed.mesh.dag.leaves.push_back(buf::meshDagLeaf{ 0, 0 });
+    const std::vector<uint> dagFan = sharedRimFan(120u, 40u);
+    const std::vector<uint> dagStrip = stripIndices(150u, 4u);
+    mixed.mesh.dag.indices = dagFan;
+    mixed.mesh.dag.indices.insert(mixed.mesh.dag.indices.end(), dagStrip.begin(), dagStrip.end());
+    buf::meshDagCluster spanCluster;
+    spanCluster.indexOffset = 0;
+    spanCluster.indexCount = static_cast<uint>(dagFan.size());
+    buf::meshDagCluster stripCluster;
+    stripCluster.indexOffset = static_cast<uint>(dagFan.size());
+    stripCluster.indexCount = static_cast<uint>(dagStrip.size());
+    mixed.mesh.dag.clusters = { spanCluster, stripCluster };
+
+    encodedMeshlet probe;
+    EXPECT_TRUE(meshlet::encodeMeshlet(fan, mixed.sourceVertexCount, probe) == encodeResult::spanExceeded);
+    EXPECT_TRUE(meshlet::encodeMeshlet(dagFan, mixed.sourceVertexCount, probe) == encodeResult::spanExceeded);
+
+    meshStreams streams;
+    streams.headers.assign(3, meshletHeader{ 1, 2, 3, 4 });
+    streams.vertexTable.assign(9, 9u);
+    streams.failedClusters = 77;
+    meshlet::encodeMeshStreams(mixed.mesh, mixed.indices, mixed.sourceVertexCount, streams);
+    EXPECT_EQ(streams.headers.size(), static_cast<size_t>(7));
+    EXPECT_EQ(streams.failedClusters, 2u);
+    EXPECT_TRUE(streamsDifference(streams, referenceStreams(mixed.mesh, mixed.indices, mixed.sourceVertexCount)).empty());
+    if (streams.headers.size() != 7)
+    {
+        return;
+    }
+    EXPECT_FALSE(isZero(streams.headers[0]));
+    EXPECT_TRUE(isZero(streams.headers[1]));
+    EXPECT_FALSE(isZero(streams.headers[2]));
+    EXPECT_TRUE(isZero(streams.headers[3]));
+    EXPECT_TRUE(streams.headers[4] == streams.headers[0]);
+    EXPECT_TRUE(isZero(streams.headers[5]));
+    EXPECT_FALSE(isZero(streams.headers[6]));
+    EXPECT_EQ(streams.headers[2].vertexOffset, streams.headers[0].vertexCount);
+    EXPECT_EQ(streams.headers[2].triangleOffset, wordsFor(streams.headers[0].triangleCount));
+    EXPECT_EQ(streams.headers[6].vertexOffset, streams.headers[2].vertexOffset + streams.headers[2].vertexCount);
+    EXPECT_EQ(streams.vertexTable.size(), static_cast<size_t>(12 + 5 + 6));
+    EXPECT_TRUE(sliceRoundTripViolation(streams, streams.headers[0], first).empty());
+    EXPECT_TRUE(sliceRoundTripViolation(streams, streams.headers[2], last).empty());
+    EXPECT_TRUE(sliceRoundTripViolation(streams, streams.headers[6], dagStrip).empty());
+}
+
+TEST(meshletStreams_p2_metamorphic_a_span_exceeding_slice_zeroes_only_its_slot_and_shifts_later_offsets)
+{
+    const auto property = [] {
+        const uint sourceVertexCount = *rc::gen::inRange(LOCKED_WINDOW + 2u, 2000u);
+        const uint clusterCount = *rc::gen::inRange(2u, 7u);
+        meshCase input;
+        input.sourceVertexCount = sourceVertexCount;
+        lodInfos lod;
+        lod.clusterNum = clusterCount;
+        for (uint k = 0; k < clusterCount; ++k)
+        {
+            const std::vector<uint> slice = fittingClusterIndices(*rc::gen::inRange(SPAN_BREAKER_TRIANGLES, LOCKED_TRIANGLES + 1u), sourceVertexCount);
+            lod.indexSize.push_back(static_cast<uint>(slice.size()));
+            input.indices.insert(input.indices.end(), slice.begin(), slice.end());
+        }
+        input.mesh.lodData.push_back(lod);
+        input.mesh.lodNum = 1;
+        const meshStreams base = encodeStreams(input);
+        RC_ASSERT(base.failedClusters == 0u);
+
+        const uint broken = *rc::gen::inRange(0u, clusterCount);
+        uint offset = 0;
+        for (uint k = 0; k < broken; ++k)
+        {
+            offset += lod.indexSize[k];
+        }
+        meshCase poisoned = input;
+        const std::vector<uint> breaker = spanBreakerIndices(lod.indexSize[broken] / 3u);
+        std::copy(breaker.begin(), breaker.end(), poisoned.indices.begin() + static_cast<std::ptrdiff_t>(offset));
+        encodedMeshlet probe;
+        RC_ASSERT(meshlet::encodeMeshlet(breaker, sourceVertexCount, probe) == encodeResult::spanExceeded);
+
+        const meshStreams after = encodeStreams(poisoned);
+        RC_ASSERT(after.failedClusters == 1u);
+        RC_ASSERT(after.headers.size() == base.headers.size());
+        RC_ASSERT(isZero(after.headers[broken]));
+        RC_ASSERT(after.vertexTable.size() + base.headers[broken].vertexCount == base.vertexTable.size());
+        RC_ASSERT(after.triangleWords.size() + wordsFor(base.headers[broken].triangleCount) == base.triangleWords.size());
+        for (uint k = 0; k < clusterCount; ++k)
+        {
+            if (k == broken)
+            {
+                continue;
+            }
+            const encodedMeshlet expected = blockOf(base, base.headers[k]);
+            const encodedMeshlet actual = blockOf(after, after.headers[k]);
+            RC_ASSERT(actual.vertexTable == expected.vertexTable);
+            RC_ASSERT(actual.triangleWords == expected.triangleWords);
+            RC_ASSERT(actual.triangleCount == expected.triangleCount);
+            const uint vertexShift = k > broken ? base.headers[broken].vertexCount : 0u;
+            const uint wordShift = k > broken ? wordsFor(base.headers[broken].triangleCount) : 0u;
+            RC_ASSERT(after.headers[k].vertexOffset + vertexShift == base.headers[k].vertexOffset);
+            RC_ASSERT(after.headers[k].triangleOffset + wordShift == base.headers[k].triangleOffset);
+        }
+    };
+    EXPECT_PROPERTY("replacing one fitting slice by a same-length slice whose delta exceeds 31 zeroes only that slot, counts one failure, and every later slot moves back by exactly the dropped block", property);
 }
 
 TEST(meshletStreams_p6_running_offset_never_wraps_past_four_billion_indices)
@@ -869,6 +1194,15 @@ TEST(meshletStreams_p6_stream_extent_of_nothing_is_zero_and_resets_outputs)
     meshlet::streamExtent(odd, vertexWords, triangleWords);
     EXPECT_EQ(vertexWords, 15u);
     EXPECT_EQ(triangleWords, 6u);
+
+    const std::vector<meshletHeader> straddling = { meshletHeader{ 0, 0, 3, 16 }, meshletHeader{ 0, 100, 1, 64 }, meshletHeader{ 0, 200, 1, 17 } };
+    meshlet::streamExtent(straddling, vertexWords, triangleWords);
+    EXPECT_EQ(vertexWords, 3u);
+    EXPECT_EQ(triangleWords, 210u);
+    meshlet::streamExtent(std::span<const meshletHeader>(straddling).first(2), vertexWords, triangleWords);
+    EXPECT_EQ(triangleWords, 136u);
+    meshlet::streamExtent(std::span<const meshletHeader>(straddling).first(1), vertexWords, triangleWords);
+    EXPECT_EQ(triangleWords, 9u);
 }
 
 TEST(meshletStreams_p1_stream_extent_is_the_brute_force_maximum_and_order_free)
@@ -997,7 +1331,23 @@ TEST(terrainGrid_p1_invariant_size_range_coverage_and_winding)
     EXPECT_EQ(uniqueTriangles.size(), indices.size() / 3);
 }
 
-TEST(terrainGrid_p4_equals_the_deleted_gen_terrain_index_shader)
+TEST(terrainGrid_p4_equals_the_column_major_tile_order_model)
+{
+    const std::vector<uint> indices = msh::terrainGridIndices();
+    const std::vector<uint> model = columnMajorTerrainModel();
+    EXPECT_EQ(indices.size(), model.size());
+    if (indices.size() != model.size())
+    {
+        return;
+    }
+    const auto mismatch = std::mismatch(indices.begin(), indices.end(), model.begin());
+    if (mismatch.first != indices.end())
+    {
+        STREAMS_FAIL(std::format("terrain index {} is {} but the column-major model gives {}", std::distance(indices.begin(), mismatch.first), *mismatch.first, *mismatch.second));
+    }
+}
+
+TEST(terrainGrid_p5_each_cluster_holds_the_same_triangles_as_the_deleted_gen_terrain_index_shader)
 {
     const std::vector<uint> indices = msh::terrainGridIndices();
     const std::vector<uint> legacy = legacyTerrainIndexShaderModel();
@@ -1007,11 +1357,57 @@ TEST(terrainGrid_p4_equals_the_deleted_gen_terrain_index_shader)
     {
         return;
     }
-    const auto mismatch = std::mismatch(indices.begin(), indices.end(), legacy.begin());
-    if (mismatch.first != indices.end())
+    EXPECT_FALSE(indices == legacy);
+    size_t differing = 0;
+    size_t firstDiffering = TERRAIN_CLUSTERS;
+    for (size_t c = 0; c < TERRAIN_CLUSTERS; ++c)
     {
-        STREAMS_FAIL(std::format("terrain index {} is {} but genTerrainIndex_cs wrote {}", std::distance(indices.begin(), mismatch.first), *mismatch.first, *mismatch.second));
+        if (sortedClusterTriangles(indices, c) != sortedClusterTriangles(legacy, c))
+        {
+            ++differing;
+            firstDiffering = (std::min)(firstDiffering, c);
+        }
     }
+    if (differing != 0)
+    {
+        STREAMS_FAIL(std::format("{} clusters (first {}) hold different oriented triangles than the legacy row-order kernel", differing, firstDiffering));
+    }
+}
+
+TEST(terrainGrid_p1_every_cluster_lists_its_45_tile_vertices_once_and_fits_the_window)
+{
+    const std::vector<uint> indices = msh::terrainGridIndices();
+    if (indices.size() != static_cast<size_t>(TERRAIN_CLUSTERS) * TERRAIN_CLUSTER_INDICES)
+    {
+        STREAMS_FAIL("terrain index count is not 8192 clusters of 192");
+        return;
+    }
+    size_t wrongTable = 0;
+    size_t notFirstUse = 0;
+    for (uint c = 0; c < TERRAIN_CLUSTERS; ++c)
+    {
+        const std::span<const uint> slice = std::span<const uint>(indices).subspan(static_cast<size_t>(c) * TERRAIN_CLUSTER_INDICES, TERRAIN_CLUSTER_INDICES);
+        encodedMeshlet encoded;
+        if (meshlet::encodeMeshlet(slice, TERRAIN_VERTICES * TERRAIN_VERTICES, encoded) != encodeResult::ok || encoded.vertexTable.size() != 45u)
+        {
+            ++wrongTable;
+            continue;
+        }
+        std::vector<uint> firstUse;
+        for (const uint index : slice)
+        {
+            if (std::find(firstUse.begin(), firstUse.end(), index) == firstUse.end())
+            {
+                firstUse.push_back(index);
+            }
+        }
+        if (firstUse != encoded.vertexTable)
+        {
+            ++notFirstUse;
+        }
+    }
+    EXPECT_EQ(wrongTable, static_cast<size_t>(0));
+    EXPECT_EQ(notFirstUse, static_cast<size_t>(0));
 }
 
 TEST(terrainGrid_p3_deterministic_and_every_cluster_is_one_8x4_tile_of_64_triangles)
@@ -1066,7 +1462,8 @@ TEST(terrainGrid_p1_set_up_terrain_encodes_8192_meshlets_without_failures)
         EXPECT_EQ(terrain->meshlets.headers.size(), static_cast<size_t>(TERRAIN_CLUSTERS));
         EXPECT_EQ(terrain->meshlets.failedClusters, 0u);
         EXPECT_EQ(terrain->meshlets.sourceIndexCount, TERRAIN_CLUSTERS * TERRAIN_CLUSTER_INDICES);
-        EXPECT_EQ(terrain->meshlets.triangleWords.size(), static_cast<size_t>(TERRAIN_CLUSTERS) * (LOCKED_TRIANGLES / 2));
+        EXPECT_EQ(terrain->meshlets.triangleWords.size(), static_cast<size_t>(TERRAIN_CLUSTERS) * wordsFor(LOCKED_TRIANGLES));
+        EXPECT_EQ(wordsFor(LOCKED_TRIANGLES), 36u);
         if (!terrain->lodData.empty())
         {
             EXPECT_EQ(terrain->lodData[0].clusterNum, TERRAIN_CLUSTERS);

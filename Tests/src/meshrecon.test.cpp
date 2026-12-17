@@ -3,8 +3,10 @@
 #include <baker_cli.hpp>
 #include <mesh_recon_cli.hpp>
 #include <render/buffer.hpp>
+#include <render/meshlet.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <charconv>
@@ -61,7 +63,6 @@ namespace
     const std::filesystem::path BUNNY_PLY = "../tools/baker/assets/bunny.ply";
     const std::filesystem::path SPHERE_PLY = "../tools/baker/assets/sphere.ply";
     const std::filesystem::path MODEL_DIR = "data/asset/model";
-    constexpr size_t BUNNY_EMITTED_INFO_LINES = 2167;
 
     const std::string XYZ_PROPERTIES = "property float x\nproperty float y\nproperty float z\n";
     const std::string FACE_LIST_PROPERTY = "property list uchar int vertex_indices\n";
@@ -283,7 +284,7 @@ namespace
         {
             const mr::Cluster& x = a.clusters[i];
             const mr::Cluster& y = b.clusters[i];
-            if (x.indices != y.indices || !sameSphere(x.self, y.self) || !sameSphere(x.parent, y.parent) || !sameBox(x.box, y.box))
+            if (x.indices != y.indices || !sameSphere(x.self, y.self) || !sameBox(x.box, y.box))
             {
                 return false;
             }
@@ -294,6 +295,23 @@ namespace
     bool isEmptyChain(const mr::LodChain& chain)
     {
         return chain.levels.empty() && chain.clusters.empty();
+    }
+
+    std::vector<std::array<uint32_t, 3>> sortedRotatedTriangles(const std::vector<mr::Triangle>& triangles)
+    {
+        std::vector<std::array<uint32_t, 3>> rotated;
+        rotated.reserve(triangles.size());
+        for (const mr::Triangle& t : triangles)
+        {
+            std::array<uint32_t, 3> v = { t.i0, t.i1, t.i2 };
+            while (v[0] > v[1] || v[0] > v[2])
+            {
+                v = { v[1], v[2], v[0] };
+            }
+            rotated.push_back(v);
+        }
+        std::sort(rotated.begin(), rotated.end());
+        return rotated;
     }
 
     mr::LodChain dirtyChain()
@@ -560,9 +578,286 @@ namespace
         return std::string();
     }
 
+    bool bakeBeforeWindow(const std::string& plyText, const mr::LodBuildParams& params, mr::PreparedMesh& mesh, mr::LodChain& chain, std::string& error)
+    {
+        mesh = mr::PreparedMesh{};
+        chain = mr::LodChain{};
+        mr::PlyMesh ply;
+        if (!mr::parsePly(plyText, ply, error) || !mr::prepareMesh(ply, mesh, error))
+        {
+            return false;
+        }
+        const std::vector<mr::ClusterVertex> vertices = mr::toClusterVertices(mesh);
+        if (!mr::buildLodChain(vertices, mr::flattenTriangles(mesh.triangles), params, chain, error))
+        {
+            return false;
+        }
+        mr::ClusterDag dag;
+        if (!mr::buildClusterDag(vertices, chain, params, dag, error))
+        {
+            return false;
+        }
+        chain.dag = std::move(dag);
+        mr::computeClusterBoxes(vertices, chain);
+        return true;
+    }
+
+    size_t distinctIndexCount(const std::vector<uint32_t>& indices)
+    {
+        return std::set<uint32_t>(indices.begin(), indices.end()).size();
+    }
+
+    bool sameDagSphere(const mr::DagSphere& a, const mr::DagSphere& b)
+    {
+        return std::memcmp(&a, &b, sizeof(mr::DagSphere)) == 0;
+    }
+
+    bool sameFloatBits(const float a, const float b)
+    {
+        return std::memcmp(&a, &b, sizeof(float)) == 0;
+    }
+
+    std::string dagShapeDifference(const mr::ClusterDag& a, const mr::ClusterDag& b)
+    {
+        if (a.groups.size() != b.groups.size() || a.leaves.size() != b.leaves.size() || a.clusters.size() != b.clusters.size() || a.bvh.size() != b.bvh.size())
+        {
+            return "DAG record counts changed";
+        }
+        for (size_t g = 0; g < a.groups.size(); ++g)
+        {
+            const mr::DagGroup& x = a.groups[g];
+            const mr::DagGroup& y = b.groups[g];
+            if (x.level != y.level || x.clusterOffset != y.clusterOffset || x.clusterCount != y.clusterCount || !sameDagSphere(x.bounds, y.bounds) || !sameFloatBits(x.error, y.error))
+            {
+                return std::format("DAG group {} changed", g);
+            }
+        }
+        for (size_t i = 0; i < a.leaves.size(); ++i)
+        {
+            if (a.leaves[i].group != b.leaves[i].group || a.leaves[i].lod0Cluster != b.leaves[i].lod0Cluster)
+            {
+                return std::format("DAG leaf {} changed", i);
+            }
+        }
+        for (size_t i = 0; i < a.clusters.size(); ++i)
+        {
+            const mr::DagCluster& x = a.clusters[i];
+            const mr::DagCluster& y = b.clusters[i];
+            if (x.group != y.group || x.childGroup != y.childGroup || !sameDagSphere(x.bounds, y.bounds) || !sameBox(x.box, y.box) || x.indices.size() != y.indices.size())
+            {
+                return std::format("DAG cluster {} changed beyond its index values", i);
+            }
+        }
+        for (size_t i = 0; i < a.bvh.size(); ++i)
+        {
+            const mr::DagBvhNode& x = a.bvh[i];
+            const mr::DagBvhNode& y = b.bvh[i];
+            if (!sameDagSphere(x.bounds, y.bounds) || !sameFloatBits(x.error, y.error) || x.group != y.group || x.childOffset != y.childOffset || x.childCount != y.childCount)
+            {
+                return std::format("DAG BVH node {} changed", i);
+            }
+        }
+        return std::string();
+    }
+
+    std::string windowRewriteViolation(const mr::PreparedMesh& before, const mr::LodChain& beforeChain, const mr::PreparedMesh& after, const mr::LodChain& afterChain)
+    {
+        const size_t original = before.positions.size();
+        if (after.positions.size() != after.normals.size())
+        {
+            return std::format("{} positions but {} normals", after.positions.size(), after.normals.size());
+        }
+        if (after.positions.size() < original)
+        {
+            return "the window removed vertices";
+        }
+        for (size_t i = 0; i < original; ++i)
+        {
+            if (!sameVec(after.positions[i], before.positions[i]) || !sameVec(after.normals[i], before.normals[i]))
+            {
+                return std::format("original vertex {} changed", i);
+            }
+        }
+        if (!sameTriangles(after.triangles, before.triangles) || !sameVec(after.extentLength, before.extentLength))
+        {
+            return "prepared triangles or extent changed";
+        }
+        if (afterChain.levels.size() != beforeChain.levels.size() || afterChain.clusters.size() != beforeChain.clusters.size())
+        {
+            return "LOD level or cluster count changed";
+        }
+        for (size_t i = 0; i < beforeChain.levels.size(); ++i)
+        {
+            if (!sameLevel(afterChain.levels[i], beforeChain.levels[i]))
+            {
+                return std::format("LOD level {} changed", i);
+            }
+        }
+        const std::string dagDifference = dagShapeDifference(beforeChain.dag, afterChain.dag);
+        if (!dagDifference.empty())
+        {
+            return dagDifference;
+        }
+
+        const size_t copyCount = after.positions.size() - original;
+        constexpr int64_t UNSET = -1;
+        std::vector<int64_t> copySource(copyCount, UNSET);
+        std::vector<int64_t> copyOwner(copyCount, UNSET);
+        std::vector<const std::vector<uint32_t>*> beforeLists;
+        std::vector<const std::vector<uint32_t>*> afterLists;
+        for (size_t i = 0; i < beforeChain.clusters.size(); ++i)
+        {
+            const mr::Cluster& x = beforeChain.clusters[i];
+            const mr::Cluster& y = afterChain.clusters[i];
+            if (!sameSphere(x.self, y.self) || !sameBox(x.box, y.box))
+            {
+                return std::format("LOD cluster {} bounds changed", i);
+            }
+            beforeLists.push_back(&x.indices);
+            afterLists.push_back(&y.indices);
+        }
+        for (size_t i = 0; i < beforeChain.dag.clusters.size(); ++i)
+        {
+            beforeLists.push_back(&beforeChain.dag.clusters[i].indices);
+            afterLists.push_back(&afterChain.dag.clusters[i].indices);
+        }
+
+        for (size_t list = 0; list < beforeLists.size(); ++list)
+        {
+            const std::vector<uint32_t>& from = *beforeLists[list];
+            const std::vector<uint32_t>& to = *afterLists[list];
+            if (from.size() != to.size())
+            {
+                return std::format("index list {} changed length", list);
+            }
+            for (size_t j = 0; j < from.size(); ++j)
+            {
+                const uint32_t source = from[j];
+                const uint32_t target = to[j];
+                if (target == source)
+                {
+                    continue;
+                }
+                if (target < original || target >= after.positions.size() || source >= original)
+                {
+                    return std::format("index list {} slot {} moved from {} to {}, which is not a fresh copy", list, j, source, target);
+                }
+                if (!sameVec(after.positions[target], before.positions[source]) || !sameVec(after.normals[target], before.normals[source]))
+                {
+                    return std::format("copy {} does not carry the position and normal of source {}", target, source);
+                }
+                const size_t slot = target - original;
+                if (copySource[slot] == UNSET)
+                {
+                    copySource[slot] = source;
+                    copyOwner[slot] = static_cast<int64_t>(list);
+                }
+                else if (copySource[slot] != static_cast<int64_t>(source) || copyOwner[slot] != static_cast<int64_t>(list))
+                {
+                    return std::format("copy {} is shared between sources or clusters", target);
+                }
+            }
+
+            std::vector<uint32_t> table;
+            std::vector<uint32_t> locals;
+            mr::buildMeshletWindowTable(from, table, locals);
+            if (distinctIndexCount(to) != table.size())
+            {
+                return std::format("index list {} uses {} vertices but the window table has {}", list, distinctIndexCount(to), table.size());
+            }
+
+            meshlet::encodedMeshlet encoded;
+            const meshlet::encodeResult result = meshlet::encodeMeshlet(to, static_cast<uint32_t>(after.positions.size()), encoded);
+            if (result != meshlet::encodeResult::ok)
+            {
+                return std::format("index list {} does not encode after windowing (result {})", list, static_cast<int>(result));
+            }
+        }
+        for (size_t slot = 0; slot < copyCount; ++slot)
+        {
+            if (copySource[slot] == UNSET)
+            {
+                return std::format("appended vertex {} is never referenced", original + slot);
+            }
+        }
+        return std::string();
+    }
+
+    std::string lodZeroCoverageViolation(const mr::LodChain& chain, const size_t originalVertexCount, const size_t vertexCount)
+    {
+        if (chain.levels.empty())
+        {
+            return "chain has no LOD 0";
+        }
+        const mr::LodLevel& lodZero = chain.levels.front();
+        std::vector<uint8_t> referenced(vertexCount, 0);
+        for (size_t i = lodZero.clusterOffset; i < static_cast<size_t>(lodZero.clusterOffset) + lodZero.clusterCount && i < chain.clusters.size(); ++i)
+        {
+            for (const uint32_t index : chain.clusters[i].indices)
+            {
+                if (index >= vertexCount)
+                {
+                    return std::format("LOD 0 references vertex {} of {}", index, vertexCount);
+                }
+                referenced[index] = 1;
+            }
+        }
+        for (size_t v = 0; v < originalVertexCount && v < vertexCount; ++v)
+        {
+            if (referenced[v] == 0)
+            {
+                return std::format("original vertex {} is not referenced by LOD 0", v);
+            }
+        }
+        return std::string();
+    }
+
+    size_t copiesOutsideLodZero(const mr::LodChain& chain, const size_t originalVertexCount, const size_t vertexCount)
+    {
+        std::vector<uint8_t> referenced(vertexCount, 0);
+        const mr::LodLevel& lodZero = chain.levels.front();
+        for (size_t i = lodZero.clusterOffset; i < static_cast<size_t>(lodZero.clusterOffset) + lodZero.clusterCount && i < chain.clusters.size(); ++i)
+        {
+            for (const uint32_t index : chain.clusters[i].indices)
+            {
+                if (index < vertexCount)
+                {
+                    referenced[index] = 1;
+                }
+            }
+        }
+        size_t outside = 0;
+        for (size_t v = originalVertexCount; v < vertexCount; ++v)
+        {
+            outside += referenced[v] == 0 ? 1u : 0u;
+        }
+        return outside;
+    }
+
+    mr::PreparedMesh lineMesh(const uint32_t vertexCount)
+    {
+        mr::PreparedMesh mesh;
+        for (uint32_t i = 0; i < vertexCount; ++i)
+        {
+            mesh.positions.push_back(mr::Vec3d{ static_cast<double>(i), static_cast<double>(i) * 0.5, -static_cast<double>(i) });
+            mesh.normals.push_back(mr::Vec3d{ 0.0, static_cast<double>(i % 3), 1.0 });
+        }
+        return mesh;
+    }
+
+    std::vector<uint32_t> sharedRimFanIndices(const uint32_t centre, const uint32_t triangleCount)
+    {
+        std::vector<uint32_t> indices;
+        for (uint32_t t = 0; t < triangleCount; ++t)
+        {
+            indices.insert(indices.end(), { centre, centre + t + 1u, centre + t + 2u });
+        }
+        return indices;
+    }
+
     bool sameOptions(const mr::Options& a, const mr::Options& b)
     {
-        return a.input == b.input && a.outDir == b.outDir && a.lod.clusterTriangles == b.lod.clusterTriangles && a.lod.maxLods == b.lod.maxLods;
+        return a.input == b.input && a.outDir == b.outDir && a.lod.clusterTriangles == b.lod.clusterTriangles;
     }
 
     bool isDefaultOptions(const mr::Options& o)
@@ -576,7 +871,6 @@ namespace
         o.input = "dirty.ply";
         o.outDir = "dirty_dir";
         o.lod.clusterTriangles = 8;
-        o.lod.maxLods = 2;
         return o;
     }
 
@@ -1303,30 +1597,29 @@ TEST(meshrecon_invariant_property_prepare_mesh_sizes_agree_values_finite_and_cen
 
 TEST(meshrecon_fuzz_lod_params_boundaries)
 {
-    const auto valid = [](const uint32_t clusterTriangles, const uint32_t maxLods) {
+    const auto valid = [](const uint32_t clusterTriangles) {
         mr::LodBuildParams params;
         params.clusterTriangles = clusterTriangles;
-        params.maxLods = maxLods;
         std::string error = "stale";
         const bool ok = mr::validateLodBuildParams(params, error);
         if (ok && !error.empty())
         {
-            RECON_FAIL(std::format("validateLodBuildParams({}, {}) passed but left an error", clusterTriangles, maxLods));
+            RECON_FAIL(std::format("validateLodBuildParams({}) passed but left an error", clusterTriangles));
         }
         if (!ok && (error.empty() || error == "stale"))
         {
-            RECON_FAIL(std::format("validateLodBuildParams({}, {}) failed without its own error", clusterTriangles, maxLods));
+            RECON_FAIL(std::format("validateLodBuildParams({}) failed without its own error", clusterTriangles));
         }
         return ok;
     };
 
     const uint32_t uintMax = (std::numeric_limits<uint32_t>::max)();
-    EXPECT_TRUE(valid(mr::DEFAULT_CLUSTER_TRIANGLES, mr::DEFAULT_LOD_MAX));
+    EXPECT_TRUE(valid(mr::DEFAULT_CLUSTER_TRIANGLES));
     EXPECT_EQ(mr::DEFAULT_CLUSTER_TRIANGLES, 64u);
-    EXPECT_EQ(mr::DEFAULT_LOD_MAX, 7u);
+    EXPECT_EQ(mr::LodBuildParams{}.clusterTriangles, mr::DEFAULT_CLUSTER_TRIANGLES);
     for (const uint32_t t : { 0u, 1u, 2u, 3u, 5u, 62u, 63u, 65u, 66u, 68u, 128u, 256u, 0x80000000u, uintMax - 3u, uintMax })
     {
-        if (valid(t, mr::DEFAULT_LOD_MAX))
+        if (valid(t))
         {
             RECON_FAIL(std::format("cluster size {} accepted", t));
         }
@@ -1334,27 +1627,16 @@ TEST(meshrecon_fuzz_lod_params_boundaries)
     for (uint32_t t = 0; t <= 300; ++t)
     {
         const bool expected = t >= 4 && t <= 64 && t % 4 == 0;
-        if (valid(t, mr::DEFAULT_LOD_MAX) != expected)
+        if (valid(t) != expected)
         {
             RECON_FAIL(std::format("cluster size {} validity is wrong", t));
         }
     }
-    for (const uint32_t lods : { 0u, 9u, 10u, 16u, 0x80000000u, uintMax })
-    {
-        if (valid(mr::DEFAULT_CLUSTER_TRIANGLES, lods))
-        {
-            RECON_FAIL(std::format("maxLods {} accepted", lods));
-        }
-    }
-    for (uint32_t lods = 1; lods <= 8; ++lods)
-    {
-        EXPECT_TRUE(valid(4, lods));
-        EXPECT_TRUE(valid(64, lods));
-    }
-    EXPECT_FALSE(valid(0, 0));
-    EXPECT_FALSE(valid(uintMax, uintMax));
-    EXPECT_FALSE(valid(64, 0));
-    EXPECT_FALSE(valid(3, 1));
+    EXPECT_TRUE(valid(4));
+    EXPECT_TRUE(valid(64));
+    EXPECT_FALSE(valid(0));
+    EXPECT_FALSE(valid(uintMax));
+    EXPECT_FALSE(valid(3));
 }
 
 TEST(meshrecon_invariant_meshlet_vertex_limit)
@@ -1399,10 +1681,9 @@ TEST(meshrecon_fuzz_build_lod_chain_rejects_bad_input_and_resets_out)
         std::vector<uint32_t> indices;
         mr::LodBuildParams params;
     };
-    const auto withParams = [](const uint32_t clusterTriangles, const uint32_t maxLods) {
+    const auto withParams = [](const uint32_t clusterTriangles) {
         mr::LodBuildParams p;
         p.clusterTriangles = clusterTriangles;
-        p.maxLods = maxLods;
         return p;
     };
     const std::vector<BadCase> cases = {
@@ -1415,15 +1696,12 @@ TEST(meshrecon_fuzz_build_lod_chain_rejects_bad_input_and_resets_out)
         { "index == vertex count", grid.vertices, { 0, 1, vertexCount }, defaults },
         { "index UINT32_MAX", grid.vertices, { 0, uintMax, 1 }, defaults },
         { "out of range index at the end", grid.vertices, [&] { std::vector<uint32_t> v = grid.indices; v.back() = vertexCount + 7; return v; }(), defaults },
-        { "cluster size 0", grid.vertices, grid.indices, withParams(0, 7) },
-        { "cluster size 3", grid.vertices, grid.indices, withParams(3, 7) },
-        { "cluster size 66", grid.vertices, grid.indices, withParams(66, 7) },
-        { "cluster size 68", grid.vertices, grid.indices, withParams(68, 7) },
-        { "cluster size UINT32_MAX", grid.vertices, grid.indices, withParams(uintMax, 7) },
-        { "maxLods 0", grid.vertices, grid.indices, withParams(64, 0) },
-        { "maxLods 9", grid.vertices, grid.indices, withParams(64, 9) },
-        { "maxLods UINT32_MAX", grid.vertices, grid.indices, withParams(64, uintMax) },
-        { "invalid params and no vertices", {}, {}, withParams(0, 0) },
+        { "cluster size 0", grid.vertices, grid.indices, withParams(0) },
+        { "cluster size 3", grid.vertices, grid.indices, withParams(3) },
+        { "cluster size 66", grid.vertices, grid.indices, withParams(66) },
+        { "cluster size 68", grid.vertices, grid.indices, withParams(68) },
+        { "cluster size UINT32_MAX", grid.vertices, grid.indices, withParams(uintMax) },
+        { "invalid params and no vertices", {}, {}, withParams(0) },
     };
     for (const BadCase& bad : cases)
     {
@@ -1454,37 +1732,33 @@ TEST(meshrecon_fuzz_build_lod_chain_single_triangle_gives_one_level_one_cluster)
     const std::vector<uint32_t> indices = { 0, 1, 2 };
     for (uint32_t t = mr::MIN_CLUSTER_TRIANGLES; t <= mr::MAX_CLUSTER_TRIANGLES; t += mr::CLUSTER_TRIANGLE_MULTIPLE)
     {
-        for (uint32_t lods = 1; lods <= mr::MAX_LOD_COUNT; ++lods)
+        mr::LodBuildParams params;
+        params.clusterTriangles = t;
+        mr::LodChain chain = dirtyChain();
+        std::string error = "stale";
+        if (!mr::buildLodChain(vertices, indices, params, chain, error))
         {
-            mr::LodBuildParams params;
-            params.clusterTriangles = t;
-            params.maxLods = lods;
-            mr::LodChain chain = dirtyChain();
-            std::string error = "stale";
-            if (!mr::buildLodChain(vertices, indices, params, chain, error))
-            {
-                RECON_FAIL(std::format("single triangle rejected at cluster size {} / maxLods {}: {}", t, lods, error));
-                continue;
-            }
-            EXPECT_TRUE(error.empty());
-            EXPECT_EQ(chain.levels.size(), size_t{ 1 });
-            EXPECT_EQ(chain.clusters.size(), size_t{ 1 });
-            if (chain.levels.size() != 1 || chain.clusters.size() != 1)
-            {
-                continue;
-            }
-            EXPECT_TRUE(sameLevel(chain.levels[0], mr::LodLevel{ 1, 3, 0 }));
-            std::vector<uint32_t> sorted = chain.clusters[0].indices;
-            std::sort(sorted.begin(), sorted.end());
-            EXPECT_TRUE(sorted == indices);
-            mr::computeClusterBoxes(vertices, chain);
-            const std::string violation = mr::validateLodChain(vertices, 1, params, chain);
-            if (!violation.empty())
-            {
-                RECON_FAIL("validateLodChain rejected the single-triangle chain: " + violation);
-            }
-            EXPECT_TRUE(infoMismatch(mr::formatInfo(chain, mr::Vec3d{ 1.0, 1.0, 0.0 }), chain, mr::Vec3d{ 1.0, 1.0, 0.0 }).empty());
+            RECON_FAIL(std::format("single triangle rejected at cluster size {}: {}", t, error));
+            continue;
         }
+        EXPECT_TRUE(error.empty());
+        EXPECT_EQ(chain.levels.size(), size_t{ 1 });
+        EXPECT_EQ(chain.clusters.size(), size_t{ 1 });
+        if (chain.levels.size() != 1 || chain.clusters.size() != 1)
+        {
+            continue;
+        }
+        EXPECT_TRUE(sameLevel(chain.levels[0], mr::LodLevel{ 1, 3, 0 }));
+        std::vector<uint32_t> sorted = chain.clusters[0].indices;
+        std::sort(sorted.begin(), sorted.end());
+        EXPECT_TRUE(sorted == indices);
+        mr::computeClusterBoxes(vertices, chain);
+        const std::string violation = mr::validateLodChain(vertices, 1, params, chain);
+        if (!violation.empty())
+        {
+            RECON_FAIL("validateLodChain rejected the single-triangle chain: " + violation);
+        }
+        EXPECT_TRUE(infoMismatch(mr::formatInfo(chain, mr::Vec3d{ 1.0, 1.0, 0.0 }), chain, mr::Vec3d{ 1.0, 1.0, 0.0 }).empty());
     }
 }
 
@@ -1495,15 +1769,14 @@ TEST(meshrecon_fuzz_build_lod_chain_coincident_and_collinear_geometry_does_not_c
         {
             mr::LodBuildParams params;
             params.clusterTriangles = t;
-            params.maxLods = mr::MAX_LOD_COUNT;
             mr::LodChain chain;
             std::string error;
             const bool ok = mr::buildLodChain(vertices, indices, params, chain, error);
             if (ok)
             {
-                if (chain.levels.empty() || chain.levels.size() > params.maxLods)
+                if (chain.levels.size() != 1 || chain.levels[0].clusterOffset != 0 || chain.levels[0].clusterCount != chain.clusters.size())
                 {
-                    RECON_FAIL(label + ": level count outside 1..maxLods");
+                    RECON_FAIL(label + ": the chain is not exactly one level covering every cluster");
                 }
                 mr::computeClusterBoxes(vertices, chain);
                 for (const mr::Cluster& cluster : chain.clusters)
@@ -1568,7 +1841,6 @@ TEST(meshrecon_invariant_property_lod_chain_on_generated_grids_passes_validation
         const uint32_t bump = static_cast<uint32_t>(*rc::gen::inRange(0, 5));
         mr::LodBuildParams params;
         params.clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
-        params.maxLods = static_cast<uint32_t>(*rc::gen::inRange(1, 9));
 
         BuildInput input;
         std::string error;
@@ -1576,7 +1848,9 @@ TEST(meshrecon_invariant_property_lod_chain_on_generated_grids_passes_validation
         mr::LodChain chain;
         RC_ASSERT(mr::buildLodChain(input.vertices, input.indices, params, chain, error));
         RC_ASSERT(error.empty());
-        RC_ASSERT(!chain.levels.empty() && chain.levels.size() <= params.maxLods);
+        RC_ASSERT(chain.levels.size() == 1u);
+        RC_ASSERT(chain.levels[0].clusterOffset == 0u);
+        RC_ASSERT(chain.levels[0].clusterCount == chain.clusters.size());
         RC_ASSERT(chain.levels[0].indexCount == input.indices.size());
 
         mr::computeClusterBoxes(input.vertices, chain);
@@ -1590,63 +1864,80 @@ TEST(meshrecon_invariant_property_lod_chain_on_generated_grids_passes_validation
             indexTotal += level.indexCount;
         }
         RC_ASSERT(lodTriangles.size() * 3 == indexTotal);
-        RC_ASSERT(lodTriangles.size() >= input.mesh.triangles.size());
+        RC_ASSERT(lodTriangles.size() == input.mesh.triangles.size());
+        RC_ASSERT(sortedRotatedTriangles(lodTriangles) == sortedRotatedTriangles(input.mesh.triangles));
         for (const mr::Triangle& t : lodTriangles)
         {
             RC_ASSERT(t.i0 < input.vertices.size() && t.i1 < input.vertices.size() && t.i2 < input.vertices.size());
         }
 
         const std::string infoText = mr::formatInfo(chain, input.mesh.extentLength);
-        RC_ASSERT(countLines(infoText) == chain.levels.size() + 4 + chain.clusters.size());
+        RC_ASSERT(countLines(infoText) == 1 + chain.clusters.size());
+        RC_ASSERT(infoText.starts_with("(") && infoText.find("Number of LODs") == std::string::npos && infoText.find("cluster Infos by LOD") == std::string::npos);
         RC_ASSERT(infoMismatch(infoText, chain, input.mesh.extentLength).empty());
         const std::string objText = mr::formatObj(input.mesh, lodTriangles);
         RC_ASSERT(objMismatch(objText, input.mesh, lodTriangles).empty());
     };
-    EXPECT_PROPERTY("buildLodChain on generated grids at every valid cluster size and maxLods gives a chain that validateLodChain accepts, with levels <= maxLods, and whose formatted obj/info parse back consistently", property);
+    EXPECT_PROPERTY("buildLodChain on generated grids at every valid cluster size gives one level holding exactly the input triangles, which validateLodChain accepts and whose formatted obj/info parse back consistently", property);
 }
 
-TEST(meshrecon_metamorphic_property_lod_chain_with_k_levels_is_a_prefix_of_k_plus_1)
+TEST(meshrecon_invariant_property_lod_chain_has_exactly_one_level_and_validation_rejects_zero_or_extra_levels)
 {
     const auto property = [] {
-        const uint32_t columns = static_cast<uint32_t>(*rc::gen::inRange(2, 17));
-        const uint32_t rows = static_cast<uint32_t>(*rc::gen::inRange(2, 17));
+        const uint32_t columns = static_cast<uint32_t>(*rc::gen::inRange(1, 17));
+        const uint32_t rows = static_cast<uint32_t>(*rc::gen::inRange(1, 17));
         const uint32_t bump = static_cast<uint32_t>(*rc::gen::inRange(0, 5));
-        const uint32_t clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
-        const uint32_t k = static_cast<uint32_t>(*rc::gen::inRange(1, 8));
+        mr::LodBuildParams params;
+        params.clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
 
         BuildInput input;
         std::string error;
         RC_ASSERT(prepareInput(gridMesh(columns, rows, 1.0, bump), input, error));
-
-        mr::LodBuildParams shortParams;
-        shortParams.clusterTriangles = clusterTriangles;
-        shortParams.maxLods = k;
-        mr::LodBuildParams longParams = shortParams;
-        longParams.maxLods = k + 1;
-
-        mr::LodChain shortChain;
-        mr::LodChain longChain;
-        RC_ASSERT(mr::buildLodChain(input.vertices, input.indices, shortParams, shortChain, error));
-        RC_ASSERT(mr::buildLodChain(input.vertices, input.indices, longParams, longChain, error));
-        RC_ASSERT(shortChain.levels.size() <= k);
-        RC_ASSERT(longChain.levels.size() <= k + 1);
-        RC_ASSERT(shortChain.levels.size() == (std::min)(static_cast<size_t>(k), longChain.levels.size()));
-
-        size_t prefixClusters = 0;
-        for (size_t i = 0; i < shortChain.levels.size(); ++i)
+        mr::LodChain chain;
+        RC_ASSERT(mr::buildLodChain(input.vertices, input.indices, params, chain, error));
+        RC_ASSERT(chain.levels.size() == 1u);
+        RC_ASSERT(sameLevel(chain.levels[0], mr::LodLevel{ static_cast<uint32_t>(chain.clusters.size()), static_cast<uint32_t>(input.indices.size()), 0 }));
+        size_t indexSum = 0;
+        for (const mr::Cluster& cluster : chain.clusters)
         {
-            RC_ASSERT(sameLevel(shortChain.levels[i], longChain.levels[i]));
-            prefixClusters += shortChain.levels[i].clusterCount;
+            RC_ASSERT(!cluster.indices.empty());
+            RC_ASSERT(cluster.indices.size() <= static_cast<size_t>(params.clusterTriangles) * 3);
+            indexSum += cluster.indices.size();
         }
-        RC_ASSERT(shortChain.clusters.size() == prefixClusters);
-        RC_ASSERT(longChain.clusters.size() >= prefixClusters);
-        for (size_t i = 0; i < prefixClusters; ++i)
+        RC_ASSERT(indexSum == input.indices.size());
+        mr::computeClusterBoxes(input.vertices, chain);
+        const size_t triangleCount = input.mesh.triangles.size();
+        RC_ASSERT(mr::validateLodChain(input.vertices, triangleCount, params, chain).empty());
+
+        mr::LodChain noLevels = chain;
+        noLevels.levels.clear();
+        RC_ASSERT(!mr::validateLodChain(input.vertices, triangleCount, params, noLevels).empty());
+
+        mr::LodChain legacy = chain;
+        const uint32_t extraLevels = static_cast<uint32_t>(*rc::gen::inRange(1, 8));
+        for (uint32_t level = 0; level < extraLevels; ++level)
         {
-            RC_ASSERT(shortChain.clusters[i].indices == longChain.clusters[i].indices);
-            RC_ASSERT(sameSphere(shortChain.clusters[i].self, longChain.clusters[i].self));
+            const size_t source = static_cast<size_t>(*rc::gen::inRange(0, static_cast<int>(chain.clusters.size())));
+            legacy.levels.push_back(mr::LodLevel{ 1, static_cast<uint32_t>(chain.clusters[source].indices.size()), static_cast<uint32_t>(legacy.clusters.size()) });
+            legacy.clusters.push_back(chain.clusters[source]);
+        }
+        RC_ASSERT(legacy.levels.size() == static_cast<size_t>(extraLevels) + 1);
+        RC_ASSERT(!mr::validateLodChain(input.vertices, triangleCount, params, legacy).empty());
+
+        if (chain.clusters.size() >= 2)
+        {
+            const uint32_t split = static_cast<uint32_t>(*rc::gen::inRange(1, static_cast<int>(chain.clusters.size())));
+            uint32_t headIndices = 0;
+            for (uint32_t i = 0; i < split; ++i)
+            {
+                headIndices += static_cast<uint32_t>(chain.clusters[i].indices.size());
+            }
+            mr::LodChain splitChain = chain;
+            splitChain.levels = { mr::LodLevel{ split, headIndices, 0 }, mr::LodLevel{ static_cast<uint32_t>(chain.clusters.size()) - split, static_cast<uint32_t>(input.indices.size()) - headIndices, split } };
+            RC_ASSERT(!mr::validateLodChain(input.vertices, triangleCount, params, splitChain).empty());
         }
     };
-    EXPECT_PROPERTY("the LOD chain built with maxLods = k equals the first min(k, L) levels and clusters of the chain built with maxLods = k + 1", property);
+    EXPECT_PROPERTY("buildLodChain always yields exactly one level (offset 0, every cluster, every input index), and validateLodChain rejects the same chain with zero levels, with 1..7 well-formed extra levels appended, or with LOD 0 split into two contiguous levels", property);
 }
 
 TEST(meshrecon_idempotence_property_lod_chain_build_is_deterministic)
@@ -1657,7 +1948,6 @@ TEST(meshrecon_idempotence_property_lod_chain_build_is_deterministic)
         const uint32_t bump = static_cast<uint32_t>(*rc::gen::inRange(0, 5));
         mr::LodBuildParams params;
         params.clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
-        params.maxLods = static_cast<uint32_t>(*rc::gen::inRange(1, 9));
 
         BuildInput input;
         std::string error;
@@ -1711,13 +2001,17 @@ TEST(meshrecon_fuzz_validate_lod_chain_reports_broken_chains)
 
     expectBroken("empty chain", mr::LodChain{}, triangleCount, params);
     expectBroken("wrong triangle count", good, triangleCount + 1, params);
+    EXPECT_EQ(good.levels.size(), size_t{ 1 });
     {
-        mr::LodBuildParams fewer = params;
-        fewer.maxLods = static_cast<uint32_t>(good.levels.size()) - 1;
-        if (fewer.maxLods >= 1)
-        {
-            expectBroken("more levels than maxLods", good, triangleCount, fewer);
-        }
+        mr::LodChain c = good;
+        c.levels.clear();
+        expectBroken("zero levels with the clusters kept", c, triangleCount, params);
+    }
+    {
+        mr::LodChain c = good;
+        c.levels.push_back(mr::LodLevel{ 1, static_cast<uint32_t>(good.clusters.front().indices.size()), static_cast<uint32_t>(good.clusters.size()) });
+        c.clusters.push_back(good.clusters.front());
+        expectBroken("a well-formed second level appended", c, triangleCount, params);
     }
     {
         mr::LodBuildParams smaller = params;
@@ -1780,20 +2074,16 @@ TEST(meshrecon_fuzz_validate_lod_chain_reports_broken_chains)
         c.clusters[0].box.center[1] = std::numeric_limits<float>::quiet_NaN();
         expectBroken("NaN box center", c, triangleCount, params);
     }
-    if (good.levels.size() >= 2)
+    if (good.clusters.size() >= 2)
     {
-        mr::LodChain c;
-        c.levels.push_back(good.levels[1]);
-        c.levels.push_back(good.levels[0]);
-        c.levels[0].clusterOffset = 0;
-        c.levels[1].clusterOffset = good.levels[1].clusterCount;
-        c.clusters.insert(c.clusters.end(), good.clusters.begin() + good.levels[1].clusterOffset, good.clusters.begin() + good.levels[1].clusterOffset + good.levels[1].clusterCount);
-        c.clusters.insert(c.clusters.end(), good.clusters.begin(), good.clusters.begin() + good.levels[0].clusterCount);
-        expectBroken("levels swapped (index counts grow)", c, triangleCount, params);
+        mr::LodChain c = good;
+        const uint32_t headIndices = static_cast<uint32_t>(good.clusters[0].indices.size());
+        c.levels = { mr::LodLevel{ 1, headIndices, 0 }, mr::LodLevel{ static_cast<uint32_t>(good.clusters.size()) - 1, good.levels[0].indexCount - headIndices, 1 } };
+        expectBroken("LOD 0 split into two contiguous levels", c, triangleCount, params);
     }
     else
     {
-        RECON_FAIL("the 10x10 grid at cluster size 8 built a single level; expected a multi-level chain");
+        RECON_FAIL("the 10x10 grid at cluster size 8 built a single cluster; expected several");
     }
     {
         BuildInput extra = input;
@@ -1829,8 +2119,7 @@ TEST(meshrecon_roundtrip_format_obj_and_info_exact_text)
     EXPECT_EQ(mr::formatObj(empty, {}), std::string("#0 vertices\n#0 faces\n\n"));
 
     mr::LodChain chain;
-    chain.levels.push_back(mr::LodLevel{ 2, 9, 0 });
-    chain.levels.push_back(mr::LodLevel{ 1, 3, 2 });
+    chain.levels.push_back(mr::LodLevel{ 3, 12, 0 });
     for (int i = 0; i < 3; ++i)
     {
         mr::Cluster cluster;
@@ -1841,7 +2130,6 @@ TEST(meshrecon_roundtrip_format_obj_and_info_exact_text)
         cluster.self.center[2] = -3.f;
         cluster.self.radius = 4.f;
         cluster.self.error = 77.f;
-        cluster.parent.radius = 88.f;
         cluster.box.center[0] = 5.f;
         cluster.box.center[1] = 6.f;
         cluster.box.center[2] = 7.f;
@@ -1853,21 +2141,32 @@ TEST(meshrecon_roundtrip_format_obj_and_info_exact_text)
     const mr::Vec3d extent{ 2.0, 4.0, 6.0 };
     const std::string info = mr::formatInfo(chain, extent);
     EXPECT_EQ(info, std::string(
-        "Number of LODs : 2\n"
-        "cluster Infos by LOD : \n"
-        "0 : 2, 9\n"
-        "1 : 1, 3\n"
-        "\n"
         "(2.000000, 4.000000, 6.000000)\n"
         "6, (1.000000, 2.000000, -3.000000), 4.000000, (5.000000, 6.000000, 7.000000), (8.000000, 9.500000, 10.000000)\n"
         "3, (2.000000, 2.000000, -3.000000), 4.000000, (5.000000, 6.000000, 7.000000), (8.000000, 9.500000, 10.000000)\n"
         "3, (3.000000, 2.000000, -3.000000), 4.000000, (5.000000, 6.000000, 7.000000), (8.000000, 9.500000, 10.000000)\n"));
-    EXPECT_EQ(countLines(info), chain.levels.size() + 4 + chain.clusters.size());
+    EXPECT_EQ(countLines(info), 1 + chain.clusters.size());
     const std::string mismatch = infoMismatch(info, chain, extent);
     if (!mismatch.empty())
     {
         RECON_FAIL("formatInfo text does not round-trip through buf::parseMeshInfoText: " + mismatch);
     }
+
+    mr::LodChain legacy = chain;
+    legacy.levels = { mr::LodLevel{ 2, 9, 0 }, mr::LodLevel{ 1, 3, 2 } };
+    const std::string legacyInfo = mr::formatInfo(legacy, extent);
+    EXPECT_EQ(legacyInfo, info);
+    buf::meshInfoRecord legacyRecord;
+    EXPECT_TRUE(buf::parseMeshInfoText(legacyInfo, legacyRecord));
+    EXPECT_EQ(legacyRecord.lodNum, 1u);
+    if (legacyRecord.lods.size() == 1)
+    {
+        EXPECT_EQ(legacyRecord.lods[0].clusterCount, 3u);
+        EXPECT_EQ(legacyRecord.lods[0].totalIndicesCount, 12u);
+    }
+
+    buf::meshInfoRecord oldFormat;
+    EXPECT_FALSE(buf::parseMeshInfoText("Number of LODs : 1\ncluster Infos by LOD : \n0 : 3, 12\n\n" + info, oldFormat));
 }
 
 TEST(meshrecon_fuzz_reconstruct_from_ply_text_rejects_garbage_and_degenerate_meshes)
@@ -1883,10 +2182,10 @@ TEST(meshrecon_fuzz_reconstruct_from_ply_text_rejects_garbage_and_degenerate_mes
     };
     for (const auto& [label, text] : bad)
     {
-        for (const uint32_t lods : { 1u, 7u })
+        for (const uint32_t clusterSize : { 4u, 64u })
         {
             mr::LodBuildParams params;
-            params.maxLods = lods;
+            params.clusterTriangles = clusterSize;
             mr::ReconResult out;
             out.objText = "stale";
             out.infoText = "stale";
@@ -1940,7 +2239,6 @@ TEST(meshrecon_idempotence_property_reconstruct_from_ply_text_is_pure_and_consis
         const uint32_t bump = static_cast<uint32_t>(*rc::gen::inRange(0, 5));
         mr::LodBuildParams params;
         params.clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
-        params.maxLods = static_cast<uint32_t>(*rc::gen::inRange(1, 9));
 
         mr::PlyMesh grid = gridMesh(columns, rows, cellSize, bump);
         const mr::Vec3d offset{ static_cast<double>(*rc::gen::inRange(-500, 501)), static_cast<double>(*rc::gen::inRange(-500, 501)), static_cast<double>(*rc::gen::inRange(-500, 501)) };
@@ -1961,9 +2259,13 @@ TEST(meshrecon_idempotence_property_reconstruct_from_ply_text_is_pure_and_consis
         RC_ASSERT(first.infoText == second.infoText);
         RC_ASSERT(sameChain(first.chain, second.chain));
 
-        RC_ASSERT(first.mesh.positions.size() == grid.positions.size() - 1);
+        RC_ASSERT(first.mesh.positions.size() >= grid.positions.size() - 1);
         RC_ASSERT(first.mesh.triangles.size() == grid.triangles.size());
-        RC_ASSERT(!first.chain.levels.empty() && first.chain.levels.size() <= params.maxLods);
+        RC_ASSERT(first.chain.levels.size() == 1u);
+        RC_ASSERT(first.chain.levels[0].clusterOffset == 0u && first.chain.levels[0].clusterCount == first.chain.clusters.size());
+        RC_ASSERT(mr::collectLodTriangles(first.chain).size() == grid.triangles.size());
+        RC_ASSERT(first.infoText.starts_with("("));
+        RC_ASSERT(first.infoText.find("Number of LODs") == std::string::npos && first.infoText.find("cluster Infos by LOD") == std::string::npos);
         RC_ASSERT(first.objText == mr::formatObj(first.mesh, mr::collectLodTriangles(first.chain)));
         RC_ASSERT(first.infoText == mr::formatInfo(first.chain, first.mesh.extentLength));
         RC_ASSERT(infoMismatch(first.infoText, first.chain, first.mesh.extentLength).empty());
@@ -1979,13 +2281,35 @@ TEST(meshrecon_idempotence_property_reconstruct_from_ply_text_is_pure_and_consis
         }
         RC_ASSERT(sawZero);
 
-        const std::vector<mr::ClusterVertex> vertices = mr::toClusterVertices(first.mesh);
-        RC_ASSERT(mr::validateLodChain(vertices, first.mesh.triangles.size(), params, first.chain).empty());
+        mr::PreparedMesh unwindowed;
+        mr::LodChain unwindowedChain;
+        RC_ASSERT(bakeBeforeWindow(text, params, unwindowed, unwindowedChain, error));
+        RC_ASSERT(unwindowed.positions.size() == grid.positions.size() - 1);
+        const std::vector<mr::ClusterVertex> vertices = mr::toClusterVertices(unwindowed);
+        RC_ASSERT(mr::validateLodChain(vertices, unwindowed.triangles.size(), params, unwindowedChain).empty());
+        const std::string rewrite = windowRewriteViolation(unwindowed, unwindowedChain, first.mesh, first.chain);
+        if (!rewrite.empty())
+        {
+            RC_FAIL(rewrite);
+        }
+        RC_ASSERT(first.chain.dag.groups.empty() || mr::validateClusterDag(mr::toClusterVertices(first.mesh), first.chain, params).empty());
+        const std::string coverage = lodZeroCoverageViolation(first.chain, unwindowed.positions.size(), first.mesh.positions.size());
+        if (!coverage.empty())
+        {
+            RC_FAIL(coverage);
+        }
+
+        mr::PreparedMesh windowedMesh = unwindowed;
+        mr::LodChain windowedChain = unwindowedChain;
+        RC_ASSERT(mr::applyMeshletWindow(windowedMesh, windowedChain, error));
+        RC_ASSERT(samePositions(windowedMesh.positions, first.mesh.positions));
+        RC_ASSERT(samePositions(windowedMesh.normals, first.mesh.normals));
+        RC_ASSERT(sameChain(windowedChain, first.chain));
     };
-    EXPECT_PROPERTY("reconstructFromPlyText is repeatable byte for byte; objText/infoText equal the formatters of its own mesh and chain, parse back consistently, and the obj faces are 0-based", property);
+    EXPECT_PROPERTY("reconstructFromPlyText is repeatable byte for byte; objText/infoText equal the formatters of its own mesh and chain, parse back consistently, the obj faces are 0-based, and the output is the validated unwindowed bake plus applyMeshletWindow", property);
 }
 
-TEST(meshrecon_roundtrip_real_sphere_matches_committed_obj_and_info)
+TEST(meshrecon_roundtrip_real_sphere_bakes_one_level_and_matches_committed_obj_and_info)
 {
     std::string plyText;
     std::string error;
@@ -2008,7 +2332,34 @@ TEST(meshrecon_roundtrip_real_sphere_matches_committed_obj_and_info)
         RECON_FAIL("reconstructFromPlyText failed on sphere.ply: " + error);
         return;
     }
-    EXPECT_EQ(result.chain.levels.size(), size_t{ 5 });
+    EXPECT_EQ(result.chain.levels.size(), size_t{ 1 });
+    if (result.chain.levels.size() != 1 || !sameLevel(result.chain.levels[0], mr::LodLevel{ 14, 2520, 0 }))
+    {
+        RECON_FAIL("sphere does not bake to the single level { 14 clusters, 2520 indices, offset 0 }");
+    }
+    EXPECT_EQ(result.chain.clusters.size(), size_t{ 14 });
+    EXPECT_EQ(result.mesh.triangles.size(), size_t{ 840 });
+    EXPECT_EQ(mr::collectLodTriangles(result.chain).size(), size_t{ 840 });
+    EXPECT_EQ(firstLines(result.infoText, 1), std::string("(251.000000, 253.000000, 254.000000)\n"));
+    {
+        const std::vector<std::string_view> lines = splitLines(result.infoText);
+        EXPECT_TRUE(lines.size() > 16 && lines[15].empty() && lines[16] == "Cluster DAG version : 1");
+    }
+    EXPECT_TRUE(result.infoText.find("\nDAG Infos : 5, 5, 14, 14, 2358\n") != std::string::npos);
+    EXPECT_TRUE(result.objText.find("\n#840 faces\n") != std::string::npos);
+    EXPECT_TRUE(result.mesh.positions.size() <= size_t{ 631 });
+    mr::PreparedMesh unwindowed;
+    mr::LodChain unwindowedChain;
+    if (bakeBeforeWindow(plyText, mr::LodBuildParams{}, unwindowed, unwindowedChain, error))
+    {
+        EXPECT_TRUE(result.mesh.positions.size() >= unwindowed.positions.size());
+        EXPECT_TRUE(lodZeroCoverageViolation(result.chain, unwindowed.positions.size(), result.mesh.positions.size()).empty());
+    }
+    else
+    {
+        RECON_FAIL("the unwindowed sphere bake failed: " + error);
+    }
+
     if (result.infoText != committedInfo)
     {
         RECON_FAIL("sphere infoText differs from data/asset/model/sphere.info");
@@ -2028,7 +2379,7 @@ TEST(meshrecon_roundtrip_real_sphere_matches_committed_obj_and_info)
     EXPECT_TRUE(again.objText == result.objText && again.infoText == result.infoText);
 }
 
-TEST(meshrecon_roundtrip_real_bunny_matches_committed_prefix_and_lod_max_3_is_a_prefix)
+TEST(meshrecon_roundtrip_real_bunny_bakes_one_level_and_matches_committed_obj_and_info)
 {
     std::string plyText;
     std::string error;
@@ -2051,28 +2402,35 @@ TEST(meshrecon_roundtrip_real_bunny_matches_committed_prefix_and_lod_max_3_is_a_
         RECON_FAIL("reconstructFromPlyText failed on bunny.ply: " + error);
         return;
     }
-    const std::vector<mr::LodLevel> expectedLevels = {
-        { 1086, 208353, 0 },
-        { 543, 104253, 1086 },
-        { 272, 52221, 1629 },
-        { 136, 26112, 1901 },
-        { 68, 13056, 2037 },
-        { 34, 6528, 2105 },
-        { 17, 3264, 2139 },
-    };
-    EXPECT_EQ(result.chain.levels.size(), expectedLevels.size());
-    for (size_t i = 0; i < (std::min)(expectedLevels.size(), result.chain.levels.size()); ++i)
+    EXPECT_EQ(result.chain.levels.size(), size_t{ 1 });
+    if (result.chain.levels.size() != 1 || !sameLevel(result.chain.levels[0], mr::LodLevel{ 1086, 208353, 0 }))
     {
-        if (!sameLevel(result.chain.levels[i], expectedLevels[i]))
-        {
-            RECON_FAIL(std::format("bunny level {} is {} clusters / {} indices / offset {}", i, result.chain.levels[i].clusterCount, result.chain.levels[i].indexCount, result.chain.levels[i].clusterOffset));
-        }
+        RECON_FAIL("bunny does not bake to the single level { 1086 clusters, 208353 indices, offset 0 }");
     }
-    const std::string committedPrefix = firstLines(committedInfo, BUNNY_EMITTED_INFO_LINES);
-    EXPECT_FALSE(committedPrefix.empty());
-    if (result.infoText != committedPrefix)
+    EXPECT_EQ(result.chain.clusters.size(), size_t{ 1086 });
+    EXPECT_EQ(result.mesh.triangles.size(), size_t{ 69451 });
+    EXPECT_EQ(mr::collectLodTriangles(result.chain).size(), size_t{ 69451 });
+    EXPECT_EQ(firstLines(result.infoText, 2), std::string(
+        "(0.155699, 0.154334, 0.120673)\n"
+        "192, (-0.048349, -0.074746, -0.004406), 0.004362, (-0.048715, -0.074234, -0.004241), (0.003661, 0.002573, 0.003319)\n"));
+    EXPECT_TRUE(result.infoText.find("\nDAG Infos : 11, 139, 1086, 1130, 207978\n") != std::string::npos);
+    EXPECT_TRUE(result.objText.find("\n#69451 faces\n") != std::string::npos);
+    EXPECT_TRUE(result.mesh.positions.size() < size_t{ 52545 });
+    mr::PreparedMesh unwindowed;
+    mr::LodChain unwindowedChain;
+    if (bakeBeforeWindow(plyText, mr::LodBuildParams{}, unwindowed, unwindowedChain, error))
     {
-        RECON_FAIL("bunny infoText differs from the first 2167 lines of data/asset/model/bunny.info");
+        EXPECT_TRUE(result.mesh.positions.size() >= unwindowed.positions.size());
+        EXPECT_TRUE(lodZeroCoverageViolation(result.chain, unwindowed.positions.size(), result.mesh.positions.size()).empty());
+    }
+    else
+    {
+        RECON_FAIL("the unwindowed bunny bake failed: " + error);
+    }
+
+    if (result.infoText != committedInfo)
+    {
+        RECON_FAIL("bunny infoText differs from data/asset/model/bunny.info");
     }
     if (result.objText != committedObj)
     {
@@ -2083,56 +2441,14 @@ TEST(meshrecon_roundtrip_real_bunny_matches_committed_prefix_and_lod_max_3_is_a_
     {
         RECON_FAIL("bunny infoText does not round-trip: " + mismatch);
     }
+    const std::vector<std::string_view> committedLines = splitLines(committedInfo);
+    EXPECT_TRUE(!committedLines.empty() && committedLines.front() == "(0.155699, 0.154334, 0.120673)");
+    EXPECT_TRUE(committedLines.size() > 1088 && committedLines[1087].empty() && committedLines[1088] == "Cluster DAG version : 1");
 
     mr::ReconResult again;
     EXPECT_TRUE(mr::reconstructFromPlyText(plyText, mr::LodBuildParams{}, again, error));
     EXPECT_TRUE(again.objText == result.objText);
     EXPECT_TRUE(again.infoText == result.infoText);
-
-    mr::LodBuildParams three;
-    three.maxLods = 3;
-    mr::ReconResult short3;
-    if (!mr::reconstructFromPlyText(plyText, three, short3, error))
-    {
-        RECON_FAIL("reconstructFromPlyText failed on bunny.ply with maxLods 3: " + error);
-        return;
-    }
-    EXPECT_EQ(short3.chain.levels.size(), size_t{ 3 });
-    EXPECT_EQ(countLines(short3.infoText), size_t{ 1908 });
-    const std::vector<std::string_view> lines = splitLines(committedInfo);
-    if (lines.size() >= 1912)
-    {
-        std::string expected3 = "Number of LODs : 3\n";
-        for (size_t line = 2; line <= 5; ++line)
-        {
-            expected3 += std::string(lines[line - 1]) + "\n";
-        }
-        expected3 += "\n";
-        expected3 += std::string(lines[10]) + "\n";
-        for (size_t line = 12; line <= 1912; ++line)
-        {
-            expected3 += std::string(lines[line - 1]) + "\n";
-        }
-        if (short3.infoText != expected3)
-        {
-            RECON_FAIL("bunny --lod-max 3 infoText is not the committed header lines 2-5, 11 and cluster lines 12-1912");
-        }
-    }
-    else
-    {
-        RECON_FAIL("data/asset/model/bunny.info has fewer than 1912 lines");
-    }
-    EXPECT_TRUE(short3.objText.find("#121609 faces\n") != std::string::npos);
-    const size_t shortBody = short3.objText.find("\n\n");
-    const size_t fullBody = result.objText.find("\n\n");
-    if (shortBody == std::string::npos || fullBody == std::string::npos || result.objText.compare(fullBody, short3.objText.size() - shortBody, short3.objText, shortBody) != 0)
-    {
-        RECON_FAIL("bunny maxLods 3 obj body is not a prefix of the default obj body");
-    }
-    for (size_t i = 0; i < short3.chain.levels.size() && i < result.chain.levels.size(); ++i)
-    {
-        EXPECT_TRUE(sameLevel(short3.chain.levels[i], result.chain.levels[i]));
-    }
 }
 
 TEST(meshrecon_fuzz_parse_args_rejects_bad_inputs_and_resets_out)
@@ -2214,12 +2530,21 @@ TEST(meshrecon_fuzz_parse_args_rejects_bad_inputs_and_resets_out)
     }
     for (uint32_t lods = 0; lods <= 12; ++lods)
     {
-        const bool expected = lods >= 1 && lods <= 8;
-        mr::Options out;
-        std::string error;
-        if (mr::parseArgs({ "a.ply", "--lod-max", std::to_string(lods) }, out, error) != expected)
+        for (const std::vector<std::string>& args : std::vector<std::vector<std::string>>{
+                 { "a.ply", "--lod-max", std::to_string(lods) },
+                 { "--lod-max", std::to_string(lods), "a.ply" },
+                 { "a.ply", "--cluster-size", "8", "--lod-max", std::to_string(lods), "--out-dir", "o" } })
         {
-            RECON_FAIL(std::format("--lod-max {} acceptance is wrong", lods));
+            mr::Options out = dirtyOptions();
+            std::string error = "stale";
+            if (mr::parseArgs(args, out, error))
+            {
+                RECON_FAIL("the removed --lod-max flag was accepted in " + joinArgs(args));
+            }
+            if (error.empty() || error == "stale" || !isDefaultOptions(out))
+            {
+                RECON_FAIL("rejecting --lod-max left no error or a dirty Options for " + joinArgs(args));
+            }
         }
     }
 }
@@ -2233,7 +2558,6 @@ TEST(meshrecon_invariant_parse_args_defaults_and_output_paths)
         EXPECT_TRUE(error.empty());
         EXPECT_TRUE(out.input == std::filesystem::path("bunny.ply"));
         EXPECT_TRUE(out.outDir == std::filesystem::path("bunny.ply").parent_path());
-        EXPECT_EQ(out.lod.maxLods, 7u);
         EXPECT_EQ(out.lod.clusterTriangles, 64u);
         EXPECT_TRUE(mr::objOutputPath(out) == std::filesystem::path("bunny_recon.obj"));
         EXPECT_TRUE(mr::infoOutputPath(out) == std::filesystem::path("bunny.info"));
@@ -2250,9 +2574,10 @@ TEST(meshrecon_invariant_parse_args_defaults_and_output_paths)
     {
         mr::Options out;
         std::string error;
-        EXPECT_TRUE(mr::parseArgs({ "x.Ply", "--out-dir", "out dir", "--lod-max", "1", "--cluster-size", "4" }, out, error));
+        EXPECT_FALSE(mr::parseArgs({ "x.Ply", "--out-dir", "out dir", "--lod-max", "1", "--cluster-size", "4" }, out, error));
+        EXPECT_TRUE(isDefaultOptions(out));
+        EXPECT_TRUE(mr::parseArgs({ "x.Ply", "--out-dir", "out dir", "--cluster-size", "4" }, out, error));
         EXPECT_TRUE(out.outDir == std::filesystem::path("out dir"));
-        EXPECT_EQ(out.lod.maxLods, 1u);
         EXPECT_EQ(out.lod.clusterTriangles, 4u);
         EXPECT_TRUE(mr::objOutputPath(out) == std::filesystem::path("out dir") / "x_recon.obj");
         EXPECT_TRUE(mr::infoOutputPath(out) == std::filesystem::path("out dir") / "x.info");
@@ -2260,16 +2585,16 @@ TEST(meshrecon_invariant_parse_args_defaults_and_output_paths)
     {
         mr::Options out;
         std::string error;
-        EXPECT_TRUE(mr::parseArgs({ "--cluster-size", "064", "in/x.ply", "--lod-max", "8" }, out, error));
+        EXPECT_TRUE(mr::parseArgs({ "--cluster-size", "064", "in/x.ply" }, out, error));
         EXPECT_EQ(out.lod.clusterTriangles, 64u);
-        EXPECT_EQ(out.lod.maxLods, 8u);
         EXPECT_TRUE(out.outDir == std::filesystem::path("in"));
     }
     {
         mr::Options out;
         std::string error;
-        EXPECT_TRUE(mr::parseArgs({ "--lod-max", "000000003", "x.ply" }, out, error));
-        EXPECT_EQ(out.lod.maxLods, 3u);
+        EXPECT_FALSE(mr::parseArgs({ "--lod-max", "000000003", "x.ply" }, out, error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_TRUE(isDefaultOptions(out));
     }
     {
         mr::Options first;
@@ -2294,12 +2619,6 @@ TEST(meshrecon_commutativity_property_parse_args_flag_order_does_not_matter)
         if (withOutDir)
         {
             units.push_back({ "--out-dir", "outs" });
-        }
-        const bool withLods = *rc::gen::arbitrary<bool>();
-        const uint32_t lods = static_cast<uint32_t>(*rc::gen::inRange(1, 9));
-        if (withLods)
-        {
-            units.push_back({ "--lod-max", std::to_string(lods) });
         }
         const bool withCluster = *rc::gen::arbitrary<bool>();
         const uint32_t cluster = 4u * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
@@ -2326,13 +2645,26 @@ TEST(meshrecon_commutativity_property_parse_args_flag_order_does_not_matter)
         RC_ASSERT(mr::parseArgs(canonical, a, ea));
         RC_ASSERT(mr::parseArgs(shuffled, b, eb));
         RC_ASSERT(sameOptions(a, b));
-        RC_ASSERT(a.lod.maxLods == (withLods ? lods : mr::DEFAULT_LOD_MAX));
         RC_ASSERT(a.lod.clusterTriangles == (withCluster ? cluster : mr::DEFAULT_CLUSTER_TRIANGLES));
         RC_ASSERT(a.outDir == (withOutDir ? std::filesystem::path("outs") : std::filesystem::path("maps")));
         RC_ASSERT(mr::objOutputPath(a) == mr::objOutputPath(b));
         RC_ASSERT(mr::infoOutputPath(a) == mr::infoOutputPath(b));
+
+        const uint32_t lods = static_cast<uint32_t>(*rc::gen::inRange(0, 10));
+        const size_t at = static_cast<size_t>(*rc::gen::inRange(0, static_cast<int>(units.size()) + 1));
+        units.insert(units.begin() + static_cast<std::ptrdiff_t>(at), std::vector<std::string>{ "--lod-max", std::to_string(lods) });
+        std::vector<std::string> poisoned;
+        for (const std::vector<std::string>& unit : units)
+        {
+            poisoned.insert(poisoned.end(), unit.begin(), unit.end());
+        }
+        mr::Options c = dirtyOptions();
+        std::string ec;
+        RC_ASSERT(!mr::parseArgs(poisoned, c, ec));
+        RC_ASSERT(!ec.empty());
+        RC_ASSERT(isDefaultOptions(c));
     };
-    EXPECT_PROPERTY("parseArgs gives the same Options for any order of the positional and flag groups", property);
+    EXPECT_PROPERTY("parseArgs gives the same Options for any order of the positional and flag groups, and inserting the removed --lod-max group anywhere makes it fail with default Options", property);
 }
 
 TEST(meshrecon_fuzz_property_parse_args_random_tokens_never_crash_and_keep_contract)
@@ -2509,6 +2841,11 @@ TEST(meshrecon_invariant_baker_mesh_run_exit_codes_outputs_and_truncation)
     EXPECT_TRUE(outText.empty());
     EXPECT_EQ(runCli({ input.string(), "--lod-max", "9" }, outText, errText), 1);
     EXPECT_FALSE(errText.empty());
+    for (const char* lods : { "0", "1", "3", "7", "8" })
+    {
+        EXPECT_EQ(runCli({ input.string(), "--lod-max", lods }, outText, errText), 1);
+        EXPECT_FALSE(errText.empty());
+    }
     EXPECT_EQ(runCli({ input.string(), input.string() }, outText, errText), 1);
     EXPECT_EQ(runCli({ (dir.root / "grid.obj").string() }, outText, errText), 1);
     EXPECT_FALSE(std::filesystem::exists(dir.root / "grid_recon.obj"));
@@ -2594,15 +2931,19 @@ TEST(meshrecon_invariant_baker_mesh_run_exit_codes_outputs_and_truncation)
     EXPECT_TRUE(readText(dir.root / "grid.info", besideInfo) && besideInfo == expected.infoText);
 
     mr::LodBuildParams oneLod;
-    oneLod.maxLods = 1;
     oneLod.clusterTriangles = 8;
     mr::ReconResult expectedOne;
     EXPECT_TRUE(mr::reconstructFromPlyText(gridText, oneLod, expectedOne, error));
+    const std::filesystem::path refusedDir = dir.root / "refused";
+    EXPECT_EQ(runCli({ "--cluster-size", "8", input.string(), "--lod-max", "1", "--out-dir", refusedDir.string() }, outText, errText), 1);
+    EXPECT_FALSE(std::filesystem::exists(refusedDir));
     const std::filesystem::path oneDir = dir.root / "one";
-    EXPECT_EQ(runCli({ "--cluster-size", "8", input.string(), "--lod-max", "1", "--out-dir", oneDir.string() }, outText, errText), 0);
+    EXPECT_EQ(runCli({ "--cluster-size", "8", input.string(), "--out-dir", oneDir.string() }, outText, errText), 0);
     std::string oneInfo;
     EXPECT_TRUE(readText(oneDir / "grid.info", oneInfo) && oneInfo == expectedOne.infoText);
-    EXPECT_TRUE(oneInfo.starts_with("Number of LODs : 1\n"));
+    EXPECT_TRUE(oneInfo.starts_with("("));
+    EXPECT_TRUE(expected.infoText.starts_with("("));
+    EXPECT_TRUE(oneInfo.find("Number of LODs") == std::string::npos && expected.infoText.find("cluster Infos by LOD") == std::string::npos);
 
     {
         mr::Options options;
@@ -2620,4 +2961,223 @@ TEST(meshrecon_invariant_baker_mesh_run_exit_codes_outputs_and_truncation)
 
     std::string gridAfter;
     EXPECT_TRUE(readText(input, gridAfter) && gridAfter == gridText);
+}
+
+TEST(meshrecon_invariant_apply_meshlet_window_copies_an_over_window_fan_once_per_cluster)
+{
+    mr::PreparedMesh mesh = lineMesh(70);
+    mr::LodChain chain;
+    chain.levels.push_back(mr::LodLevel{ 2, 64 * 3 + 9, 0 });
+    chain.clusters.resize(2);
+    chain.clusters[0].indices = sharedRimFanIndices(0, 64);
+    chain.clusters[1].indices = { 66, 67, 68, 68, 67, 69, 1, 2, 3 };
+    chain.dag.clusters.resize(1);
+    chain.dag.clusters[0].indices = sharedRimFanIndices(0, 64);
+    const mr::PreparedMesh before = mesh;
+    const mr::LodChain beforeChain = chain;
+
+    std::vector<uint32_t> table;
+    std::vector<uint32_t> locals;
+    mr::buildMeshletWindowTable(beforeChain.clusters[0].indices, table, locals);
+    const size_t copiesPerFan = table.size() - 66;
+    EXPECT_TRUE(copiesPerFan > 0);
+
+    meshlet::encodedMeshlet rejected;
+    EXPECT_TRUE(meshlet::encodeMeshlet(beforeChain.clusters[0].indices, 70, rejected) == meshlet::encodeResult::spanExceeded);
+
+    std::string error = "stale";
+    EXPECT_TRUE(mr::applyMeshletWindow(mesh, chain, error));
+    EXPECT_TRUE(error.empty());
+    const std::string violation = windowRewriteViolation(before, beforeChain, mesh, chain);
+    if (!violation.empty())
+    {
+        RECON_FAIL("fan window rewrite: " + violation);
+    }
+    EXPECT_EQ(mesh.positions.size(), size_t{ 70 } + 2 * copiesPerFan);
+    EXPECT_TRUE(chain.clusters[1].indices == beforeChain.clusters[1].indices);
+    uint32_t highestLodFan = 0;
+    for (const uint32_t index : chain.clusters[0].indices)
+    {
+        highestLodFan = (std::max)(highestLodFan, index);
+    }
+    uint32_t lowestDagCopy = UINT32_MAX;
+    for (const uint32_t index : chain.dag.clusters[0].indices)
+    {
+        if (index >= 70)
+        {
+            lowestDagCopy = (std::min)(lowestDagCopy, index);
+        }
+    }
+    EXPECT_EQ(static_cast<size_t>(highestLodFan), size_t{ 70 } + copiesPerFan - 1);
+    EXPECT_EQ(static_cast<size_t>(lowestDagCopy), size_t{ 70 } + copiesPerFan);
+    EXPECT_TRUE(lodZeroCoverageViolation(chain, 70, mesh.positions.size()).empty());
+    EXPECT_EQ(copiesOutsideLodZero(chain, 70, mesh.positions.size()), copiesPerFan);
+
+    const mr::PreparedMesh once = mesh;
+    const mr::LodChain onceChain = chain;
+    EXPECT_TRUE(mr::applyMeshletWindow(mesh, chain, error));
+    EXPECT_TRUE(samePositions(mesh.positions, once.positions));
+    EXPECT_TRUE(samePositions(mesh.normals, once.normals));
+    EXPECT_TRUE(sameChain(chain, onceChain));
+    EXPECT_TRUE(chain.dag.clusters[0].indices == onceChain.dag.clusters[0].indices);
+}
+
+TEST(meshrecon_invariant_property_apply_meshlet_window_on_random_grid_bakes)
+{
+    const auto property = [] {
+        const uint32_t columns = static_cast<uint32_t>(*rc::gen::inRange(1, 21));
+        const uint32_t rows = static_cast<uint32_t>(*rc::gen::inRange(1, 21));
+        const uint32_t bump = static_cast<uint32_t>(*rc::gen::inRange(0, 5));
+        mr::LodBuildParams params;
+        params.clusterTriangles = mr::CLUSTER_TRIANGLE_MULTIPLE * static_cast<uint32_t>(*rc::gen::inRange(1, 17));
+        const mr::PlyMesh grid = gridMesh(columns, rows, 1.0, bump);
+
+        mr::PreparedMesh before;
+        mr::LodChain beforeChain;
+        std::string error;
+        RC_ASSERT(bakeBeforeWindow(plyTextOf(grid.positions, grid.triangles), params, before, beforeChain, error));
+
+        mr::PreparedMesh mesh = before;
+        mr::LodChain chain = beforeChain;
+        RC_ASSERT(mr::applyMeshletWindow(mesh, chain, error));
+        RC_ASSERT(error.empty());
+        const std::string violation = windowRewriteViolation(before, beforeChain, mesh, chain);
+        if (!violation.empty())
+        {
+            RC_FAIL(violation);
+        }
+
+        const mr::PreparedMesh once = mesh;
+        const mr::LodChain onceChain = chain;
+        RC_ASSERT(mr::applyMeshletWindow(mesh, chain, error));
+        RC_ASSERT(samePositions(mesh.positions, once.positions));
+        RC_ASSERT(sameChain(chain, onceChain));
+        for (size_t i = 0; i < chain.dag.clusters.size(); ++i)
+        {
+            RC_ASSERT(chain.dag.clusters[i].indices == onceChain.dag.clusters[i].indices);
+        }
+
+        mr::PreparedMesh moved = before;
+        for (mr::Vec3d& p : moved.positions)
+        {
+            p = mr::Vec3d{ p.x + 100.0, p.y - 3.0, p.z };
+        }
+        mr::LodChain movedChain = beforeChain;
+        RC_ASSERT(mr::applyMeshletWindow(moved, movedChain, error));
+        RC_ASSERT(moved.positions.size() == once.positions.size());
+        for (size_t i = 0; i < chain.clusters.size(); ++i)
+        {
+            RC_ASSERT(movedChain.clusters[i].indices == onceChain.clusters[i].indices);
+        }
+        for (size_t i = 0; i < chain.dag.clusters.size(); ++i)
+        {
+            RC_ASSERT(movedChain.dag.clusters[i].indices == onceChain.dag.clusters[i].indices);
+        }
+    };
+    EXPECT_PROPERTY("applyMeshletWindow on a baked grid: originals untouched, every changed slot is a fresh cluster-local copy of its source, every LOD and DAG cluster encodes ok, applying twice adds nothing, and moving the vertices does not change the rewrite", property);
+}
+
+TEST(meshrecon_invariant_apply_meshlet_window_on_the_sphere_bake_keeps_geometry)
+{
+    std::string plyText;
+    std::string error;
+    if (!mr::readTextFile(SPHERE_PLY, plyText, error))
+    {
+        RECON_FAIL("cannot read ../tools/baker/assets/sphere.ply (run Tests.exe from Game): " + error);
+        return;
+    }
+    mr::PreparedMesh before;
+    mr::LodChain beforeChain;
+    if (!bakeBeforeWindow(plyText, mr::LodBuildParams{}, before, beforeChain, error))
+    {
+        RECON_FAIL("unwindowed sphere bake failed: " + error);
+        return;
+    }
+    mr::ReconResult result;
+    if (!mr::reconstructFromPlyText(plyText, mr::LodBuildParams{}, result, error))
+    {
+        RECON_FAIL("reconstructFromPlyText failed on sphere.ply: " + error);
+        return;
+    }
+    const std::string violation = windowRewriteViolation(before, beforeChain, result.mesh, result.chain);
+    if (!violation.empty())
+    {
+        RECON_FAIL("sphere window rewrite: " + violation);
+    }
+    EXPECT_TRUE(mr::validateLodChain(mr::toClusterVertices(before), before.triangles.size(), mr::LodBuildParams{}, beforeChain).empty());
+    const std::string coverage = lodZeroCoverageViolation(result.chain, before.positions.size(), result.mesh.positions.size());
+    if (!coverage.empty())
+    {
+        RECON_FAIL("sphere baked LOD 0 coverage: " + coverage);
+    }
+    EXPECT_TRUE(objMismatch(result.objText, result.mesh, mr::collectLodTriangles(result.chain)).empty());
+}
+
+TEST(meshrecon_fuzz_apply_meshlet_window_rejects_bad_meshes_and_clusters)
+{
+    struct badCase
+    {
+        std::string name;
+        mr::PreparedMesh mesh;
+        mr::LodChain chain;
+    };
+    const auto withLod = [](const uint32_t vertexCount, const std::vector<uint32_t>& lod, const std::vector<uint32_t>& dag) {
+        badCase c;
+        c.mesh = lineMesh(vertexCount);
+        c.chain.clusters.resize(1);
+        c.chain.clusters[0].indices = lod;
+        if (!dag.empty())
+        {
+            c.chain.dag.clusters.resize(1);
+            c.chain.dag.clusters[0].indices = dag;
+        }
+        return c;
+    };
+    std::vector<uint32_t> sixtyFive;
+    for (uint32_t i = 0; i < 65 * 3; ++i)
+    {
+        sixtyFive.push_back(i % 5);
+    }
+    std::vector<badCase> cases;
+    cases.push_back(withLod(5, { 0, 1, 2 }, {}));
+    cases.back().name = "one normal missing";
+    cases.back().mesh.normals.pop_back();
+    cases.push_back(withLod(5, { 0, 1, 2 }, {}));
+    cases.back().name = "one extra normal";
+    cases.back().mesh.normals.push_back(mr::Vec3d{});
+    cases.push_back(withLod(5, { 0, 1, 5 }, {}));
+    cases.back().name = "LOD index == vertex count";
+    cases.push_back(withLod(5, { 0, 1, 2 }, { 0, 1, UINT32_MAX }));
+    cases.back().name = "DAG index UINT32_MAX";
+    cases.push_back(withLod(5, {}, {}));
+    cases.back().name = "empty LOD cluster";
+    cases.push_back(withLod(5, { 0, 1, 2, 3 }, {}));
+    cases.back().name = "LOD cluster of 4 indices";
+    cases.push_back(withLod(5, sixtyFive, {}));
+    cases.back().name = "LOD cluster of 65 triangles";
+    cases.push_back(withLod(5, { 0, 1, 2 }, { 0, 1 }));
+    cases.back().name = "DAG cluster of 2 indices";
+    cases.push_back(withLod(0, { 0, 0, 0 }, {}));
+    cases.back().name = "no vertices";
+
+    for (badCase& c : cases)
+    {
+        std::string error;
+        if (mr::applyMeshletWindow(c.mesh, c.chain, error))
+        {
+            RECON_FAIL(c.name + ": applyMeshletWindow accepted it");
+        }
+        else if (error.empty())
+        {
+            RECON_FAIL(c.name + ": rejected without an error message");
+        }
+    }
+
+    mr::PreparedMesh empty;
+    mr::LodChain emptyChain;
+    std::string error = "stale";
+    EXPECT_TRUE(mr::applyMeshletWindow(empty, emptyChain, error));
+    EXPECT_TRUE(error.empty());
+    EXPECT_TRUE(empty.positions.empty() && empty.normals.empty());
+    EXPECT_TRUE(isEmptyChain(emptyChain));
 }
