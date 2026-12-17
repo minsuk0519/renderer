@@ -12,11 +12,6 @@ namespace
 {
 	constexpr uint INVALID_RECORD = 0xFFFFFFFFu;
 
-	uint trianglesToWordCount(const uint triangleCount)
-	{
-		return (triangleCount + TRIANGLES_PER_DWORD - 1u) / TRIANGLES_PER_DWORD;
-	}
-
 	uint findOrAppendSource(std::vector<uint>& table, const uint source)
 	{
 		for (uint i = 0; i < table.size(); ++i)
@@ -29,6 +24,11 @@ namespace
 		table.push_back(source);
 		return static_cast<uint>(table.size()) - 1u;
 	}
+}
+
+uint triangleWordCount(const uint triangleCount)
+{
+	return static_cast<uint>((static_cast<uint64_t>(triangleCount) * TRIANGLE_BITS + 31u) / 32u);
 }
 
 uint packTriangleRecord(const uint base, const uint delta1, const uint delta2)
@@ -49,13 +49,24 @@ void unpackTriangleRecord(const uint record, uint& base, uint& delta1, uint& del
 
 uint readTriangleRecord(const std::span<const uint> triangleWords, const uint localTri)
 {
-	const uint wordIndex = localTri / TRIANGLES_PER_DWORD;
+	const uint64_t bitOffset = static_cast<uint64_t>(localTri) * TRIANGLE_BITS;
+	const uint64_t wordIndex = bitOffset >> 5;
+	const uint shift = static_cast<uint>(bitOffset & 31u);
 	if (wordIndex >= triangleWords.size())
 	{
 		return INVALID_RECORD;
 	}
-	const uint word = triangleWords[wordIndex];
-	return (word >> ((localTri % TRIANGLES_PER_DWORD) * TRIANGLE_BITS)) & ((1u << TRIANGLE_BITS) - 1u);
+	const bool straddles = shift + TRIANGLE_BITS > 32u;
+	if (straddles && wordIndex + 1u >= triangleWords.size())
+	{
+		return INVALID_RECORD;
+	}
+	uint value = triangleWords[wordIndex] >> shift;
+	if (straddles)
+	{
+		value |= triangleWords[wordIndex + 1u] << (32u - shift);
+	}
+	return value & ((1u << TRIANGLE_BITS) - 1u);
 }
 
 std::array<uint, 3> decodeLocalTriangle(const std::span<const uint> triangleWords, const uint localTri)
@@ -98,7 +109,7 @@ encodeResult encodeMeshlet(const std::span<const uint> clusterIndices, const uin
 
 	const uint triangleCount = static_cast<uint>(clusterIndices.size() / 3);
 	out.triangleCount = triangleCount;
-	out.triangleWords.assign(trianglesToWordCount(triangleCount), 0u);
+	out.triangleWords.assign(triangleWordCount(triangleCount), 0u);
 	out.vertexTable.reserve(MAX_VERTICES);
 
 	for (uint t = 0; t < triangleCount; ++t)
@@ -107,6 +118,11 @@ encodeResult encodeMeshlet(const std::span<const uint> clusterIndices, const uin
 		for (uint k = 0; k < 3; ++k)
 		{
 			local[k] = findOrAppendSource(out.vertexTable, clusterIndices[t * 3u + k]);
+		}
+		if (out.vertexTable.size() > MAX_VERTICES)
+		{
+			out = encodedMeshlet{};
+			return encodeResult::tooManyVertices;
 		}
 
 		uint rotation = 0;
@@ -128,12 +144,20 @@ encodeResult encodeMeshlet(const std::span<const uint> clusterIndices, const uin
 		const uint record = packTriangleRecord(base, delta1, delta2);
 		TC_ASSERT(record != INVALID_RECORD);
 		TC_ASSERT(base < out.vertexTable.size());
-		out.triangleWords[t / TRIANGLES_PER_DWORD] |= record << ((t % TRIANGLES_PER_DWORD) * TRIANGLE_BITS);
+		const uint bitOffset = t * TRIANGLE_BITS;
+		const uint wordIndex = bitOffset >> 5;
+		const uint shift = bitOffset & 31u;
+		out.triangleWords[wordIndex] |= record << shift;
+		if (shift + TRIANGLE_BITS > 32u)
+		{
+			TC_ASSERT(wordIndex + 1u < out.triangleWords.size());
+			out.triangleWords[wordIndex + 1u] |= record >> (32u - shift);
+		}
 	}
 
 	TC_ASSERT(out.vertexTable.size() <= static_cast<size_t>(triangleCount) * 3u);
 	TC_ASSERT(out.vertexTable.size() <= MAX_VERTICES);
-	TC_ASSERT(out.triangleWords.size() == trianglesToWordCount(triangleCount));
+	TC_ASSERT(out.triangleWords.size() == triangleWordCount(triangleCount));
 	return encodeResult::ok;
 }
 
@@ -141,7 +165,11 @@ bool decodeMeshlet(const encodedMeshlet& encoded, std::vector<uint>& outIndices)
 {
 	outIndices.clear();
 
-	if (encoded.triangleCount > MAX_TRIANGLES || encoded.triangleWords.size() < trianglesToWordCount(encoded.triangleCount))
+	if (encoded.triangleCount > MAX_TRIANGLES || encoded.triangleWords.size() < triangleWordCount(encoded.triangleCount))
+	{
+		return false;
+	}
+	if (encoded.vertexTable.size() > MAX_VERTICES)
 	{
 		return false;
 	}
@@ -151,6 +179,11 @@ bool decodeMeshlet(const encodedMeshlet& encoded, std::vector<uint>& outIndices)
 	for (uint t = 0; t < encoded.triangleCount; ++t)
 	{
 		const uint record = readTriangleRecord(encoded.triangleWords, t);
+		if (record == INVALID_RECORD || (record >> RESERVED_SHIFT) != 0u)
+		{
+			outIndices.clear();
+			return false;
+		}
 		uint base = 0;
 		uint delta1 = 0;
 		uint delta2 = 0;
@@ -173,19 +206,23 @@ std::string validateMeshlet(const encodedMeshlet& encoded)
 	{
 		return std::format("triangleCount {} exceeds {}", encoded.triangleCount, MAX_TRIANGLES);
 	}
-	if (encoded.triangleWords.size() != trianglesToWordCount(encoded.triangleCount))
+	if (encoded.triangleWords.size() != triangleWordCount(encoded.triangleCount))
 	{
-		return std::format("triangleWords has {} dwords, expected {}", encoded.triangleWords.size(), trianglesToWordCount(encoded.triangleCount));
+		return std::format("triangleWords has {} dwords, expected {}", encoded.triangleWords.size(), triangleWordCount(encoded.triangleCount));
+	}
+	if (encoded.vertexTable.size() > MAX_VERTICES)
+	{
+		return std::format("vertexTable has {} entries, exceeds {}", encoded.vertexTable.size(), MAX_VERTICES);
 	}
 	if (encoded.vertexTable.size() > 3u * static_cast<size_t>(encoded.triangleCount))
 	{
 		return std::format("vertexTable has {} entries for {} triangles", encoded.vertexTable.size(), encoded.triangleCount);
 	}
 
-	const uint usedRecordsInLastWord = encoded.triangleCount % TRIANGLES_PER_DWORD;
-	if (usedRecordsInLastWord != 0)
+	const uint usedBitsInLastWord = (encoded.triangleCount * TRIANGLE_BITS) % 32u;
+	if (usedBitsInLastWord != 0)
 	{
-		const uint unusedBits = encoded.triangleWords.back() >> (usedRecordsInLastWord * TRIANGLE_BITS);
+		const uint unusedBits = encoded.triangleWords.back() >> usedBitsInLastWord;
 		if (unusedBits != 0)
 		{
 			return "unused trailing record bits are not zero";
@@ -195,6 +232,10 @@ std::string validateMeshlet(const encodedMeshlet& encoded)
 	const uint tableSize = static_cast<uint>(encoded.vertexTable.size());
 	for (uint t = 0; t < encoded.triangleCount; ++t)
 	{
+		if ((readTriangleRecord(encoded.triangleWords, t) >> RESERVED_SHIFT) != 0u)
+		{
+			return std::format("reserved bit set in triangle {}", t);
+		}
 		const std::array<uint, 3> local = decodeLocalTriangle(encoded.triangleWords, t);
 		for (const uint index : local)
 		{
@@ -238,6 +279,7 @@ void encodeMeshStreams(const meshData& meshdata, const std::span<const uint> ind
 	out.headers.reserve(static_cast<size_t>(totalLodClusters) + dag.leaves.size() + dag.clusters.size());
 
 	uint spanFailures = 0;
+	uint vertexTableFailures = 0;
 	const auto appendSlice = [&](const std::span<const uint> slice, const bool sliceInRange)
 	{
 		meshletHeader header;
@@ -246,6 +288,10 @@ void encodeMeshStreams(const meshData& meshdata, const std::span<const uint> ind
 		if (result == encodeResult::spanExceeded)
 		{
 			++spanFailures;
+		}
+		if (result == encodeResult::tooManyVertices)
+		{
+			++vertexTableFailures;
 		}
 		if (result == encodeResult::ok)
 		{
@@ -300,13 +346,17 @@ void encodeMeshStreams(const meshData& meshdata, const std::span<const uint> ind
 	{
 		TC_LOG_ERROR(std::format("[Meshlet] {} clusters exceed the meshlet delta window of {}; re-bake the mesh", spanFailures, MAX_SPAN).c_str());
 	}
+	if (vertexTableFailures > 0)
+	{
+		TC_LOG_ERROR(std::format("[Meshlet] {} clusters exceed the meshlet vertex table of {} entries; re-bake the mesh", vertexTableFailures, MAX_VERTICES).c_str());
+	}
 
 	TC_ASSERT(out.headers.size() == static_cast<size_t>(totalLodClusters) + dag.leaves.size() + dag.clusters.size());
 	uint64_t triangleSum = 0;
 	for (const meshletHeader& header : out.headers)
 	{
 		TC_ASSERT(static_cast<uint64_t>(header.vertexOffset) + header.vertexCount <= out.vertexTable.size());
-		TC_ASSERT(static_cast<uint64_t>(header.triangleOffset) + trianglesToWordCount(header.triangleCount) <= out.triangleWords.size());
+		TC_ASSERT(static_cast<uint64_t>(header.triangleOffset) + triangleWordCount(header.triangleCount) <= out.triangleWords.size());
 		triangleSum += header.triangleCount;
 	}
 	TC_ASSERT(out.vertexTable.size() <= 3u * triangleSum);
@@ -319,7 +369,7 @@ void streamExtent(const std::span<const meshletHeader> headers, uint& vertexWord
 	for (const meshletHeader& header : headers)
 	{
 		const uint64_t vertexEnd = static_cast<uint64_t>(header.vertexOffset) + header.vertexCount;
-		const uint64_t triangleEnd = static_cast<uint64_t>(header.triangleOffset) + (static_cast<uint64_t>(header.triangleCount) + TRIANGLES_PER_DWORD - 1u) / TRIANGLES_PER_DWORD;
+		const uint64_t triangleEnd = static_cast<uint64_t>(header.triangleOffset) + (static_cast<uint64_t>(header.triangleCount) * TRIANGLE_BITS + 31u) / 32u;
 		vertexWords = (std::max)(vertexWords, static_cast<uint>((std::min)(vertexEnd, static_cast<uint64_t>(0xFFFFFFFFu))));
 		triangleWords = (std::max)(triangleWords, static_cast<uint>((std::min)(triangleEnd, static_cast<uint64_t>(0xFFFFFFFFu))));
 	}

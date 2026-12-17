@@ -25,8 +25,15 @@ uint loadMeshletSourceVertex(ByteAddressBuffer vertexTable, meshletHeader header
 
 uint3 loadMeshletTriangle(ByteAddressBuffer triangles, meshletHeader header, uint localTri)
 {
-    uint word = triangles.Load((header.triangleOffset + localTri / MESHLET_TRIANGLES_PER_DWORD) * 4);
-    uint record = (word >> ((localTri % MESHLET_TRIANGLES_PER_DWORD) * MESHLET_TRIANGLE_BITS)) & ((1u << MESHLET_TRIANGLE_BITS) - 1u);
+    uint bitOffset = localTri * MESHLET_TRIANGLE_BITS;
+    uint wordAddress = (header.triangleOffset + (bitOffset >> 5)) * 4;
+    uint shift = bitOffset & 31u;
+    uint record = triangles.Load(wordAddress) >> shift;
+    if (shift + MESHLET_TRIANGLE_BITS > 32u)
+    {
+        record |= triangles.Load(wordAddress + 4) << (32u - shift);
+    }
+    record &= (1u << MESHLET_TRIANGLE_BITS) - 1u;
     uint base = record & ((1u << MESHLET_BASE_BITS) - 1u);
     uint delta1 = (record >> MESHLET_BASE_BITS) & ((1u << MESHLET_DELTA_BITS) - 1u);
     uint delta2 = (record >> (MESHLET_BASE_BITS + MESHLET_DELTA_BITS)) & ((1u << MESHLET_DELTA_BITS) - 1u);

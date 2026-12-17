@@ -1625,6 +1625,11 @@ namespace meshrecon
 				error = std::format("{} cluster {} cannot be windowed ({} indices)", kind, clusterNumber, indices.size());
 				return false;
 			}
+			if (table.size() > meshlet::MAX_VERTICES)
+			{
+				error = std::format("{} cluster {} needs {} vertex-table entries, the meshlet limit is {}", kind, clusterNumber, table.size(), meshlet::MAX_VERTICES);
+				return false;
+			}
 
 			std::vector<uint32_t> globalOf(table.size(), 0);
 			for (size_t e = 0; e < table.size(); ++e)

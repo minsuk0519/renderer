@@ -12,16 +12,19 @@ struct meshData;
 
 namespace meshlet
 {
-	constexpr uint DELTA_BITS = 4;
-	constexpr uint BASE_BITS = 8;
-	constexpr uint TRIANGLE_BITS = BASE_BITS + 2 * DELTA_BITS;
-	constexpr uint TRIANGLES_PER_DWORD = 32 / TRIANGLE_BITS;
+	constexpr uint DELTA_BITS = 5;
+	constexpr uint BASE_BITS = 7;
+	constexpr uint RESERVED_BITS = 1;
+	constexpr uint RESERVED_SHIFT = BASE_BITS + 2 * DELTA_BITS;
+	constexpr uint TRIANGLE_BITS = RESERVED_SHIFT + RESERVED_BITS;
 	constexpr uint MAX_SPAN = (1u << DELTA_BITS) - 1u;
 	constexpr uint MAX_TRIANGLES = THREADS_NUM_CLUSTERS;
-	constexpr uint MAX_VERTICES = 3 * MAX_TRIANGLES;
+	constexpr uint MAX_VERTICES = 1u << BASE_BITS;
 	constexpr uint HEADER_DWORDS = 4;
-	static_assert(32 % TRIANGLE_BITS == 0, "triangle records must tile a dword without straddling");
-	static_assert(MAX_VERTICES <= (1u << BASE_BITS), "the base field must address every local vertex");
+	static_assert(TRIANGLE_BITS <= 32, "a triangle record must fit within two dwords");
+	static_assert(TRIANGLE_BITS == 18, "the meshlet triangle record format is locked at 18 bits");
+	static_assert(MAX_VERTICES == (1u << BASE_BITS), "the base field must address every local vertex");
+	static_assert(MAX_SPAN + 1u <= MAX_VERTICES, "the delta window must fit the vertex table");
 	static_assert(MAX_SPAN >= 2, "an all-new triangle must always fit the delta window");
 
 	enum class encodeResult : uint_8
@@ -31,7 +34,8 @@ namespace meshlet
 		notTriangleList,
 		tooManyTriangles,
 		sourceOutOfRange,
-		spanExceeded
+		spanExceeded,
+		tooManyVertices
 	};
 
 	struct meshletHeader
@@ -60,6 +64,7 @@ namespace meshlet
 		uint failedClusters = 0;
 	};
 
+	uint triangleWordCount(uint triangleCount);
 	uint packTriangleRecord(uint base, uint delta1, uint delta2);
 	void unpackTriangleRecord(uint record, uint& base, uint& delta1, uint& delta2);
 	uint readTriangleRecord(std::span<const uint> triangleWords, uint localTri);
