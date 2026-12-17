@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <shlobj.h>
 #include <string>
+#include <objbase.h>
 
 #include <wrl.h>
 #include <d3d12.h>
@@ -22,6 +23,8 @@
 configJson configFile{};
 
 engine e_globEngine;
+
+static bool comInitialized = false;
 
 #if CONFIG_CAPTURE_ENABLED
 static std::wstring GetLatestWinPixGpuCapturerPath()
@@ -135,6 +138,10 @@ bool engine::init(HINSTANCE hInstance, int nCmdShow, LPSTR cmdArgs)
 
     TC_INIT(e_globWindow.init(hInstance, nCmdShow, configFile.width, configFile.height));
 
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    TC_CONDITIONB(SUCCEEDED(comResult), "engine::init: CoInitializeEx failed");
+    comInitialized = true;
+
     TC_INIT(e_globRenderer.init(factory, adapter));
 
 #if ENGINE_USE_MS
@@ -230,6 +237,12 @@ void engine::close()
     e_globWorld.close();
     e_globRenderer.close();
     e_globWindow.close();
+
+    if (comInitialized)
+    {
+        CoUninitialize();
+        comInitialized = false;
+    }
 
 #if ENGINE_DEBUG_CPUPROF
     prof::closeCPUProf();

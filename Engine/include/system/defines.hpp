@@ -20,7 +20,7 @@ typedef unsigned __int8 uint_8;
 #endif // ENGINE_VALIDATOR_ON
 
 #ifndef ENGINE_USE_MS
-#define ENGINE_USE_MS				0
+#define ENGINE_USE_MS				1
 #endif // #ifndef ENGINE_USE_MS
 
 #if ENGINE_USE_MS

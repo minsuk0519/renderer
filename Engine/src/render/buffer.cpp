@@ -16,6 +16,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cwctype>
+#include <filesystem>
+#include <string>
 #include <cstdint>
 #include <utility>
 #include <cstddef>
@@ -1142,64 +1145,111 @@ namespace buf
         e_globRenderer.uploadMeshToUB(vbs, norm, meshdata, id, 0);
     }
 
+    static HRESULT loadImageByExtension(const std::wstring& filename, DirectX::TexMetadata& metadata, DirectX::ScratchImage& image)
+    {
+        std::wstring extension = std::filesystem::path(filename).extension().wstring();
+        for (wchar_t& c : extension)
+        {
+            c = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+        }
+
+        if (extension == L".dds")
+        {
+            return DirectX::LoadFromDDSFile(filename.c_str(), DirectX::DDS_FLAGS_NONE, &metadata, image);
+        }
+        if (extension == L".hdr")
+        {
+            return DirectX::LoadFromHDRFile(filename.c_str(), &metadata, image);
+        }
+        if (extension == L".tga")
+        {
+            return DirectX::LoadFromTGAFile(filename.c_str(), DirectX::TGA_FLAGS_NONE, &metadata, image);
+        }
+        return DirectX::LoadFromWICFile(filename.c_str(), DirectX::WIC_FLAGS_NONE, &metadata, image);
+    }
+
     buffer* loadTextureFromFile(const std::wstring& filename, bool mip)
     {
+        const std::string path = std::filesystem::path(filename).string();
+
         DirectX::TexMetadata metadata{};
         DirectX::ScratchImage scratchImage;
         DirectX::ScratchImage mipImage;
 
-        const HRESULT loadResult = DirectX::LoadFromHDRFile(filename.c_str(), &metadata, scratchImage);
+        const HRESULT loadResult = loadImageByExtension(filename, metadata, scratchImage);
         if (FAILED(loadResult))
         {
-            TC_LOG_ERROR("loadTextureFromFile: LoadFromHDRFile failed");
+            TC_LOG_ERROR(std::format("loadTextureFromFile: load failed for {} hr=0x{:08X}", path, static_cast<uint>(loadResult)).c_str());
             return nullptr;
         }
 
-        //we assume there will be only one image from one file
-        const DirectX::Image* image = scratchImage.GetImages();
-        if (image == nullptr || scratchImage.GetImageCount() == 0)
+        if (metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.IsCubemap() || metadata.arraySize != 1 || metadata.depth != 1)
         {
-            TC_LOG_ERROR("loadTextureFromFile: no image data after load");
+            TC_LOG_ERROR(std::format("loadTextureFromFile: {} is not a plain 2D texture", path).c_str());
+            return nullptr;
+        }
+        if (metadata.width == 0 || metadata.height == 0 || metadata.mipLevels == 0)
+        {
+            TC_LOG_ERROR(std::format("loadTextureFromFile: {} has empty dimensions or no mips", path).c_str());
+            return nullptr;
+        }
+        if (metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || metadata.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            TC_LOG_ERROR(std::format("loadTextureFromFile: {} exceeds the maximum texture dimension", path).c_str());
             return nullptr;
         }
 
-        const uint maxDim = std::max(static_cast<uint>(image->width), static_cast<uint>(image->height));
+        const DirectX::ScratchImage* source = &scratchImage;
+        uint mipCount = static_cast<uint>(metadata.mipLevels);
 
-        uint mipSize = 1;
-
-        if (mip)
+        if (mip && metadata.mipLevels == 1 && !DirectX::IsCompressed(metadata.format))
         {
-            mipSize = static_cast<uint>(log2(maxDim));
-            DirectX::GenerateMipMaps(*image, DirectX::TEX_FILTER_DEFAULT, mipSize, mipImage);
-            image = mipImage.GetImages();
+            const HRESULT mipResult = DirectX::GenerateMipMaps(*scratchImage.GetImage(0, 0, 0), DirectX::TEX_FILTER_DEFAULT, 0, mipImage);
+            if (FAILED(mipResult))
+            {
+                TC_LOG_ERROR(std::format("loadTextureFromFile: GenerateMipMaps failed for {} hr=0x{:08X}", path, static_cast<uint>(mipResult)).c_str());
+                return nullptr;
+            }
+            source = &mipImage;
+            mipCount = static_cast<uint>(mipImage.GetMetadata().mipLevels);
         }
 
         std::vector<D3D12_SUBRESOURCE_DATA> subresources;
+        subresources.reserve(mipCount);
 
-        for (uint i = 0; i < mipSize; ++i)
+        for (uint m = 0; m < mipCount; ++m)
         {
-            D3D12_SUBRESOURCE_DATA subresource;
-            subresource.RowPitch = image[i].rowPitch;
-            subresource.SlicePitch = image[i].slicePitch;
-            subresource.pData = image[i].pixels;
+            const DirectX::Image* img = source->GetImage(m, 0, 0);
+            if (img == nullptr || img->pixels == nullptr)
+            {
+                TC_LOG_ERROR(std::format("loadTextureFromFile: {} is missing mip {}", path, m).c_str());
+                return nullptr;
+            }
+
+            D3D12_SUBRESOURCE_DATA subresource{};
+            subresource.RowPitch = static_cast<LONG_PTR>(img->rowPitch);
+            subresource.SlicePitch = static_cast<LONG_PTR>(img->slicePitch);
+            subresource.pData = img->pixels;
 
             subresources.push_back(subresource);
         }
 
-        const uint uWidth = static_cast<uint>(image->width);
-        const uint uHeight = static_cast<uint>(image->height);
-        buffer* buf = e_globBufAllocator.alloc(nullptr, uWidth * uHeight, 1, buf::GBF_SRV, buf::RESOURCE_TEXTURE, image->format, uWidth, uHeight, static_cast<UINT16>(mipSize));
+        const uint uWidth = static_cast<uint>(metadata.width);
+        const uint uHeight = static_cast<uint>(metadata.height);
+        buffer* buf = e_globBufAllocator.alloc(nullptr, uWidth * uHeight, 1, buf::GBF_SRV, buf::RESOURCE_TEXTURE, metadata.format, uWidth, uHeight, static_cast<UINT16>(mipCount),
+            DirectX::XMFLOAT4(0, 0, 0, 0), nullptr, 0, 0, "DirectXTex texture");
+        if (buf == nullptr)
+        {
+            TC_LOG_ERROR(std::format("loadTextureFromFile: failed to allocate texture for {}", path).c_str());
+            return nullptr;
+        }
 
         {
             const HRESULT allocResetResult = render::getCmdQueue(render::QUEUE_COPY)->getAllocator()->Reset();
             TC_CONDITION(SUCCEEDED(allocResetResult), "Failed to reset copy allocator for texture upload");
             const HRESULT listResetResult = render::getCmdQueue(render::QUEUE_COPY)->getCmdList()->Reset(render::getCmdQueue(render::QUEUE_COPY)->getAllocator().Get(), nullptr);
             TC_CONDITION(SUCCEEDED(listResetResult), "Failed to reset copy command list for texture upload");
-            //render::getCmdQueue(render::QUEUE_COPY)->getCmdList()->Close();
-            //// The "before" state is not important. It will be resolved by the resource state tracker.
-            //CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(buffer->resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
-            //render::getCmdQueue(render::QUEUE_COPY)->getCmdList()->ResourceBarrier(1, &barrier);
-        
+
             const UINT64 requiredSize = GetRequiredIntermediateSize(buf->getResource(), 0, static_cast<uint>(subresources.size()));
             
             // Create a temporary (intermediate) resource for uploading the subresources
@@ -1221,6 +1271,7 @@ namespace buf
         render::getCmdQueue(render::QUEUE_COPY)->flush();
         intermediates.clear();
 
+        TC_LOG_INFO(std::format("loadTextureFromFile: {} loaded {}x{} mips {} format {}", path, uWidth, uHeight, mipCount, static_cast<uint>(metadata.format)).c_str());
         return buf;
     }
 }
@@ -1321,10 +1372,10 @@ namespace buf
 
             e_globBufAllocator.alloc(nullptr, 0, 3, buf::GBF_RT | buf::GBF_SRV, buf::RESOURCE_TEXTURE, DXGI_FORMAT_R32_UINT, width, height, 1);
 
-            //{
-            //    bufferContainer[IMAGE_IRRADIANCE] = loadTextureFromFile(L"asset/texture/Sierra_Madre_B_Ref.irr.hdr", true);
-            //    bufferContainer[IMAGE_ENVIRONMENT] = loadTextureFromFile(L"asset/texture/Sierra_Madre_B_Ref.hdr", true);
-            //}
+            if (loadTextureFromFile(L"data/asset/texture/directxtex_test.jpg", false) == nullptr)
+            {
+                TC_LOG_ERROR("loadResources: DirectXTex prototype texture failed to load");
+            }
 
             //after copying all image buffer flush
             //cmdqueue::getCmdQueue(cmdqueue::QUEUE_COPY)->execute({ render::getCmdQueue(render::QUEUE_COPY)->getCmdList().Get() });
