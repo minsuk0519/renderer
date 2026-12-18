@@ -240,7 +240,7 @@ void world::uploadObjectInfo(void* viewInfoLoc, void* materialLoc)
 		objects[i].uploadMaterial(materialGpuAddress);
 
 		viewInfoGpuAddress += sizeof(uint) * 10;
-		materialGpuAddress += sizeof(uint) * 5;
+		materialGpuAddress += sizeof(uint) * consts::MATERIAL_RECORD_DWORDS;
 	}
 }
 

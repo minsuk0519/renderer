@@ -1,5 +1,6 @@
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include <render/renderer.hpp>
@@ -17,6 +18,7 @@ namespace render
 
 	private:
 		buffer* unifiedVertexBuffer = nullptr;
+		buffer* texcoordBuffer = nullptr;
 		buffer* vertexIDBuffer = nullptr;
 
 		buffer* meshInfoBuffer = nullptr;
@@ -38,7 +40,7 @@ namespace render
 		uint curMeshletTriangleOffset = 0;
 
 		bool init();
-		void uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags);
+		void uploadMeshToUB(buffer* vertex, buffer* norm, std::span<const float> texcoords, meshData* meshdata, uint meshID, uint flags);
 		void uploadChunked(buffer* dst, uint dstOffset, std::vector<uint>& data);
 		void uploadMeshlets(const meshlet::meshStreams& streams, uint uploadClusterCount, uint globalClusterBase, uint meshID);
 	};

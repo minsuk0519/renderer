@@ -35,6 +35,8 @@ private:
 	DirectX::XMFLOAT4 albedo = DirectX::XMFLOAT4{ 1,1,1,1 };
 
 	bool useDag = true;
+	std::string albedoTexturePath;
+	bool useAlbedoTexture = false;
 	uint id = 0;
 	uint pso = 0;
 
@@ -60,6 +62,8 @@ public:
 
 	void setMaterial(float m, float r);
 	void setAlbedo(float r, float g, float b);
+	void setAlbedoTexture(const std::string& path);
+	const std::string& getAlbedoTexturePath() const;
 
 	void setName(const std::string& n);
 	const std::string& getName() const;

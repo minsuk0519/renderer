@@ -13,6 +13,7 @@ Texture2D<float> sceneDepth : register(t1);
 ByteAddressBuffer clusterArgs : register(t2);
 ByteAddressBuffer visibleTris : register(t3);
 ByteAddressBuffer clusterIndirection : register(t4);
+Texture2D<float4> materialAlbedoTexture : register(t5);
 RWByteAddressBuffer materialPixelCounts : register(u0);
 RWByteAddressBuffer materialMemoryOffset : register(u1);
 RWByteAddressBuffer materialPixelArgs : register(u2);
@@ -22,6 +23,7 @@ RWByteAddressBuffer materialGbufferArgs : register(u5);
 
 RWTexture2D<float4> gbufferPosition : register(u6);
 RWTexture2D<uint>   gbufferNormal   : register(u7);
+RWTexture2D<unorm float4> gbufferAlbedo : register(u9);
 
 cbuffer cb_gbufferMaterial : register(b0)
 {
@@ -277,6 +279,7 @@ struct gbufferTriangle
     float3 worldPos[3];
     float3 worldNormal[3];
     float4 clipPos[3];
+    float2 uv[3];
 };
 
 void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint objID,
@@ -300,6 +303,7 @@ void fetchGbufferTriangle(uint clusterSlot, uint localTri, uint meshIndex, uint 
         getVertex(mesh.vertexOffset + sourceVertex, localPos);
         float3 localNorm;
         getNormal(mesh.vertexOffset + sourceVertex, localNorm);
+        getTexcoord(mesh.vertexOffset + sourceVertex, tri.uv[c]);
 
         float3 worldPos = transformToWorld(view.scale, view.rotation, view.translate, localPos);
         tri.worldPos[c] = worldPos;
@@ -332,6 +336,11 @@ void computeGbufferBary(gbufferTriangle tri, float2 pixelCentre, out gbufferBary
 
     bary.valid = abs(edgeSum) > 0.0f;
     bary.perspBary = bary.valid ? edges / edgeSum : float3(1.0f, 0.0f, 0.0f);
+}
+
+float2 interpolateGbufferUV(gbufferTriangle tri, float3 bary)
+{
+    return bary.x * tri.uv[0] + bary.y * tri.uv[1] + bary.z * tri.uv[2];
 }
 
 [numthreads(GBUFFER_RECORD_THREAD_NUM, 1, 1)]
@@ -393,6 +402,21 @@ void visBuffer_gbuffer_cs(uint3 groupID : SV_GroupID, uint3 gtid : SV_GroupThrea
 
         gbufferPosition[pixel] = float4(worldPos, 1.0f);
         gbufferNormal[pixel]   = encodeOct(normalize(worldNormal));
+
+        float3 baseColor = asfloat(materialInfos.Load3((materialID * MATERIAL_RECORD_DWORDS + 0) * 4));
+        uint materialFlags = materialInfos.Load((materialID * MATERIAL_RECORD_DWORDS + 5) * 4);
+        if ((materialFlags & MATERIAL_FLAG_ALBEDO_TEXTURE) != 0)
+        {
+            float2 uv = interpolateGbufferUV(tri, bary.perspBary);
+            gbufferBary baryRight;
+            gbufferBary baryDown;
+            computeGbufferBary(tri, float2(pixel) + float2(1.5f, 0.5f), baryRight);
+            computeGbufferBary(tri, float2(pixel) + float2(0.5f, 1.5f), baryDown);
+            float2 uvDx = baryRight.valid ? interpolateGbufferUV(tri, baryRight.perspBary) - uv : float2(0.0f, 0.0f);
+            float2 uvDy = baryDown.valid ? interpolateGbufferUV(tri, baryDown.perspBary) - uv : float2(0.0f, 0.0f);
+            baseColor *= materialAlbedoTexture.SampleGrad(samp, uv, uvDx, uvDy).rgb;
+        }
+        gbufferAlbedo[pixel] = float4(baseColor, 1.0f);
     }
 }
 struct visBufferVertex

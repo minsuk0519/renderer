@@ -125,9 +125,10 @@ namespace buf
 	bool commitMeshInfo(const meshInfoRecord& info, meshData& out);
 
 	void loadFiletoMesh(const std::string& fileName, meshData* meshdata, uint id);
-	void uploadLoadedMesh(meshData* meshdata, float* p, float* n, uint* i, uint vNum, uint iNum, uint id);
+	void uploadLoadedMesh(meshData* meshdata, float* p, float* n, const float* t, uint* i, uint vNum, uint iNum, uint id);
 
 	buffer* loadTextureFromFile(const std::wstring& filename, bool mip);
+	buffer* createSolidColorTexture(uint rgba8, const char* debugName);
 
 	uint estimateBufferSize(uint_8 flags);
 

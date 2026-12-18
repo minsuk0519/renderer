@@ -20,6 +20,7 @@ struct mapMaterialJson
 	std::array<float, 3> albedo{ 1.0f, 1.0f, 1.0f };
 	float metal = 0.5f;
 	float roughness = 0.5f;
+	std::string albedoTexture;
 };
 
 struct mapEntityJson

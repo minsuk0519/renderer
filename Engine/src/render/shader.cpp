@@ -173,6 +173,8 @@ namespace shaders
 			defines.push_back(makeShaderDefine(L"MESH_MS_MAX_VERTICES", MESH_MS_MAX_VERTICES));
 			defines.push_back(makeShaderDefine(L"MESH_MS_TASK_THREADS", MESH_MS_TASK_THREADS));
 #endif // ENGINE_USE_MS
+			defines.push_back(makeShaderDefine(L"MATERIAL_RECORD_DWORDS", consts::MATERIAL_RECORD_DWORDS));
+			defines.push_back(makeShaderDefine(L"MATERIAL_FLAG_ALBEDO_TEXTURE", consts::MATERIAL_FLAG_ALBEDO_TEXTURE));
 			return defines;
 		}
 	}

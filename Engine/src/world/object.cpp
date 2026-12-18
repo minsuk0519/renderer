@@ -3,10 +3,14 @@
 #include <render/pipelinestate.hpp>
 #include <render/camera.hpp>
 #include <render/descriptorheap.hpp>
+#include <render/renderer.hpp>
+#include <render/shader_defines.hpp>
 #include <system/gui.hpp>
 #include <system/config.hpp>
 
 #include <algorithm>
+#include <cstring>
+#include <format>
 
 namespace obj
 {
@@ -37,6 +41,8 @@ bool object::reset(const msh::MESH_INDEX meshIdx, const uint psoIndex)
 	albedo = DirectX::XMFLOAT4{ 1, 1, 1, 1 };
 	useDag = true;
 	name.clear();
+	albedoTexturePath.clear();
+	useAlbedoTexture = false;
 
 	trans->setPosition({ 0, 0, 0 });
 	trans->setScale({ 1, 1, 1 });
@@ -99,6 +105,9 @@ void object::uploadMaterial(unsigned char* dataLoc)
 	};
 
 	memcpy(dataLoc, &a, sizeof(float) * (5));
+
+	const uint materialFlags = useAlbedoTexture ? consts::MATERIAL_FLAG_ALBEDO_TEXTURE : 0u;
+	memcpy(dataLoc + sizeof(float) * 5, &materialFlags, sizeof(uint));
 }
 
 void object::boundData(unsigned char* data)
@@ -135,6 +144,8 @@ void object::guiSetting()
 	gui::color("Albedo##" + std::to_string(id), &albedo.x);
 	gui::editfloat("Metal##" + std::to_string(id), 1, &metal, 0.0f, 1.0f);
 	gui::editfloat("Roughness##" + std::to_string(id), 1, &roughness, 0.0f, 1.0f);
+	const std::string albedoTextureLine = std::format("Albedo texture: {} [{}]", albedoTexturePath.empty() ? "(none)" : albedoTexturePath, useAlbedoTexture ? "active" : "inactive");
+	ImGui::TextUnformatted(albedoTextureLine.c_str());
 
 	gui::editfloat("Position##" + std::to_string(id), 3, trans->getPosPointer(), 0.0f, 0.0f);
 	gui::editfloat("Scale##" + std::to_string(id), 3, trans->getScalePointer(), 0.0f, 0.0f);
@@ -215,6 +226,17 @@ uint object::getPSO() const
 float object::getMetal() const
 {
 	return metal;
+}
+
+void object::setAlbedoTexture(const std::string& path)
+{
+	albedoTexturePath = path;
+	useAlbedoTexture = !path.empty() && e_globRenderer.requestMaterialAlbedoTexture(path);
+}
+
+const std::string& object::getAlbedoTexturePath() const
+{
+	return albedoTexturePath;
 }
 
 float object::getRoughness() const

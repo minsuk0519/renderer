@@ -18,6 +18,7 @@ ByteAddressBuffer viewInfos : register(t57);
 ByteAddressBuffer materialInfos : register(t56);
 ByteAddressBuffer clusterLodSelects : register(t55);
 ByteAddressBuffer meshletVertices : register(t53);
+ByteAddressBuffer texcoords : register(t52);
 ByteAddressBuffer dagBvh : register(t54);
 
 cbuffer cb_cmdBuf : register(b63)

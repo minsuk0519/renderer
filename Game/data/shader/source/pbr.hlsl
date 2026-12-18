@@ -16,8 +16,10 @@ Texture2D<uint> debugGbuffer 		: register(t3);
 ByteAddressBuffer clusterArgs : register(t5);
 
 Texture2D aoTexBuffer 		: register(t4);
+Texture2D albedoGbuffer : register(t6);
 
 #define FEATURE_AO (1 << 0)
+#define FEATURE_ALBEDO_GBUFFER (1 << 1)
 
 cbuffer cb_debugInfo : register(b3)
 {
@@ -60,6 +62,10 @@ float4 pbr_ps(PSInput input) : SV_TARGET
 	{
 		return float4(ao, ao, ao, 1.0f);
 	}
+	else if(debugDraw == 5)
+	{
+		return float4(albedoGbuffer[texPos].rgb, 1.0f);
+	}
 	
 	if(debugInfo == 0)
 	{
@@ -78,9 +84,13 @@ float4 pbr_ps(PSInput input) : SV_TARGET
     
 	float3 viewDir = normalize(proj.camPos - position);
 
-	float3 albedo = asfloat(materialInfos.Load3((objID * 5 + 0) * 4));
-	float metal = asfloat(materialInfos.Load((objID * 5 + 3) * 4));
-	float roughness = asfloat(materialInfos.Load((objID * 5 + 4) * 4));
+	float3 albedo = asfloat(materialInfos.Load3((objID * MATERIAL_RECORD_DWORDS + 0) * 4));
+	if (features & FEATURE_ALBEDO_GBUFFER)
+	{
+		albedo = albedoGbuffer[texPos].rgb;
+	}
+	float metal = asfloat(materialInfos.Load((objID * MATERIAL_RECORD_DWORDS + 3) * 4));
+	float roughness = asfloat(materialInfos.Load((objID * MATERIAL_RECORD_DWORDS + 4) * 4));
 	
 	float ambientStrength = 0.1;
     float3 ambient = ambientStrength * albedo;

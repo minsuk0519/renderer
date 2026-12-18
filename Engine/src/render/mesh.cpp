@@ -95,6 +95,15 @@ namespace msh
                 -1.0f, 0.0f, 0.0f,
             };
 
+            float cubeTexcoords[] = {
+                1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f,
+                1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f,
+                1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f,
+                1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f,
+                1.0f, 0.0f,  0.0f, 0.0f,  1.0f, 1.0f,  0.0f, 1.0f,
+                1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f,
+            };
+
             uint cubeIndices[] = {
                 3, 0, 2,
                 0, 3, 1,
@@ -140,7 +149,7 @@ namespace msh
 
             meshes[MESH_CUBE] = newData;
 
-            buf::uploadLoadedMesh(newData->getData(), cubeVertices, cubeNorm, cubeIndices, 24, 36, MESH_CUBE);
+            buf::uploadLoadedMesh(newData->getData(), cubeVertices, cubeNorm, cubeTexcoords, cubeIndices, 24, 36, MESH_CUBE);
         }
 
         {

@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <climits>
+#include <span>
+#include <string>
 #include <vector>
 #include <system/defines.hpp>
 #include <render/descriptorheap.hpp>
@@ -125,6 +127,11 @@ private:
 	buffer* materialGbufferArgsBuffer = nullptr;
 	buffer* gbufferPositionTex = nullptr;
 	buffer* gbufferNormalTex = nullptr;
+	buffer* gbufferAlbedoTex = nullptr;
+	buffer* materialAlbedoTexture = nullptr;
+	buffer* materialAlbedoFallback = nullptr;
+	std::string materialAlbedoTexturePath;
+	bool materialAlbedoTextureAttempted = false;
 	buffer* clusterArgsBuffer = nullptr;
 	buffer* visibleTriBuffer = nullptr;
 	buffer* fbDepth = nullptr;
@@ -274,7 +281,8 @@ private:
 
 public:
 	render::UBManager* ubManager = nullptr;
-	void uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags);
+	void uploadMeshToUB(buffer* vertex, buffer* norm, std::span<const float> texcoords, meshData* meshdata, uint meshID, uint flags);
+	bool requestMaterialAlbedoTexture(const std::string& path);
 
 	void setVertexBuffer(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, uint slot, buffer* buf);
 	void setIndexBuffer(Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& cmdList, buffer* buf);

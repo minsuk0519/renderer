@@ -36,6 +36,7 @@
 #define SRV_DAG_BVH_BUFFER			GET_HLSL_LOC_SRV(54)
 //t53 meshlet local vertex table
 #define SRV_MESHLET_VERTEX_BUFFER	GET_HLSL_LOC_SRV(53)
+#define SRV_TEXCOORD_BUFFER			GET_HLSL_LOC_SRV(52)
 
 //b63 cmdBuf constants
 #define CBV_CMDBUFCONSTS			GET_HLSL_LOC_CBV(63)
@@ -72,6 +73,7 @@
 #define SRV_LIGHT_AO			GET_HLSL_LOC_SRV(4)
 //t5 cluster args
 #define SRV_LIGHT_CLUSTERARGS		GET_HLSL_LOC_SRV(5)
+#define SRV_LIGHT_ALBEDO			GET_HLSL_LOC_SRV(6)
 ////////////////////light Buffer Begin
 
 ////////////////////SSAO Buffer Begin
@@ -364,6 +366,8 @@ static_assert(static_cast<size_t>(culltestcapture::BYTES) <= static_cast<size_t>
 #define UAV_VISBUFFER_POSITION      GET_HLSL_LOC_UAV(6)
 //u7 deferred gbuffer oct-encoded normal output
 #define UAV_VISBUFFER_NORMAL        GET_HLSL_LOC_UAV(7)
+#define SRV_VISBUFFER_MATERIAL_TEX  GET_HLSL_LOC_SRV(5)
+#define UAV_VISBUFFER_ALBEDO        GET_HLSL_LOC_UAV(9)
 //b0 per-command material id root constant (set by ExecuteIndirect, never by sendData)
 #define CBV_VISBUFFER_MATERIALID    GET_HLSL_LOC_CBV(0)
 #if ENGINE_USE_MS
@@ -406,6 +410,7 @@ static_assert(static_cast<size_t>(culltestcapture::BYTES) <= static_cast<size_t>
 ////////////////////TexPreview Ends
 
 #define FEATURE_AO (1 << 0)
+#define FEATURE_ALBEDO_GBUFFER (1 << 1)
 
 namespace render
 {
@@ -452,6 +457,8 @@ namespace consts
 	constexpr uint CONST_OBJ_SIZE = sizeof(float) * (4 * 4 + 3 + 1 + 1);
 	constexpr uint CONST_OBJ_SIZE_ALLIGNMENT = 96;
 	constexpr uint CONST_PROJ_SIZE = sizeof(float) * (4 * 4 + 4 + 4 * 4);
+	constexpr uint MATERIAL_RECORD_DWORDS = 6;
+	constexpr uint MATERIAL_FLAG_ALBEDO_TEXTURE = 1u;
 }
 
 //define flags

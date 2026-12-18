@@ -12,6 +12,7 @@
 #include <array>
 #include <cfloat>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <span>
 #include <string>
@@ -53,6 +54,7 @@ struct dagBvhGpuNode
 static_assert(sizeof(dagBvhGpuNode) == 32);
 
 constexpr uint DAG_BVH_LEAF_BIT = 0x80000000u;
+constexpr uint TEXCOORD_BYTES_PER_VERTEX = 2 * sizeof(float);
 
 namespace
 {
@@ -209,6 +211,7 @@ bool UBManager::init()
 	curMeshletTriangleOffset = 0;
 
 	unifiedVertexBuffer = e_globBufAllocator.alloc(nullptr, UVB_MAX_SIZE, 3, buf::GBF_SRV);
+	texcoordBuffer = e_globBufAllocator.alloc(nullptr, MAX_VERTICES * 2 * sizeof(float), 2, buf::GBF_SRV);
 
 	//todo : maybe we need to move it to renderer
 	vertexIDBuffer = e_globBufAllocator.alloc(nullptr, VERTEXID_MAX_SIZE, 1, buf::GBF_UAV | buf::GBF_SRV);
@@ -223,6 +226,10 @@ bool UBManager::init()
 	meshletTriangleBuffer = e_globBufAllocator.alloc(nullptr, MESHLET_TRIANGLE_MAX_SIZE, 1, buf::GBF_SRV);
 
 	if (!unifiedVertexBuffer)
+	{
+		return false;
+	}
+	if (!texcoordBuffer)
 	{
 		return false;
 	}
@@ -266,7 +273,7 @@ bool UBManager::init()
 	return true;
 }
 
-void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata, uint meshID, uint flags)
+void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, std::span<const float> texcoords, meshData* meshdata, uint meshID, uint flags)
 {
 	{
 		meshInfo meshinfo;
@@ -499,6 +506,26 @@ void UBManager::uploadMeshToUB(buffer* vertex, buffer* norm, meshData* meshdata,
 		}
 		render::getCmdQueue(render::QUEUE_COPY)->execute({ cmdList });
 		render::getCmdQueue(render::QUEUE_COPY)->flush();
+
+		const uint vertexCount = vertex->getElemSize();
+		const bool texcoordsFitBuffer = static_cast<uint64_t>(meshinfo.vertexOffset) + vertexCount <= MAX_VERTICES;
+		TC_CONDITION(texcoordsFitBuffer, "texcoord upload runs past the texcoord buffer");
+		if (!texcoordsFitBuffer)
+		{
+			TC_LOG_WARNING(std::format("mesh {}: texcoords skipped, vertex range exceeds the texcoord buffer", meshID).c_str());
+			return;
+		}
+
+		std::vector<uint> texcoordWords(static_cast<size_t>(vertexCount) * 2, 0u);
+		if (texcoords.size() == texcoordWords.size())
+		{
+			std::memcpy(texcoordWords.data(), texcoords.data(), texcoords.size() * sizeof(float));
+		}
+		else if (!texcoords.empty())
+		{
+			TC_LOG_WARNING(std::format("mesh {}: texcoord count {} does not match vertex count {}; using zero UVs", meshID, texcoords.size() / 2, vertexCount).c_str());
+		}
+		uploadChunked(texcoordBuffer, meshinfo.vertexOffset * TEXCOORD_BYTES_PER_VERTEX, texcoordWords);
 	}
 }
 

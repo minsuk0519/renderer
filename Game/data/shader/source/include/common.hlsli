@@ -11,6 +11,11 @@ void getNormal(uint index, out float3 normal)
     normal = asfloat(UVB.Load3((index + vertexMax) * VERTEX_STRUCT_SIZE));
 }
 
+void getTexcoord(uint index, out float2 uv)
+{
+    uv = asfloat(texcoords.Load2(index * 8));
+}
+
 void getViewInfoFromBuffer(ByteAddressBuffer buffer, uint index, out viewInfo result)
 {
     float3 data1 = asfloat(buffer.Load3((VIEWINFO_STRUCT_ELEMENT_SIZE * index + 0) * BUFFER_ELEMENT_SIZE));
