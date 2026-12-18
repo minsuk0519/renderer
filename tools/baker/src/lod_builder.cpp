@@ -646,6 +646,31 @@ namespace meshrecon
 			}
 		}
 
+		bool dropsLockedPosition(const std::vector<uint32_t>& merged, const std::vector<uint32_t>& lod, const std::vector<uint32_t>& remap, const std::vector<unsigned char>& locks)
+		{
+			std::vector<uint32_t> kept;
+			kept.reserve(lod.size());
+			for (const uint32_t index : lod)
+			{
+				TC_ASSERT(index < remap.size());
+				kept.push_back(remap[index]);
+			}
+			std::ranges::sort(kept);
+			const auto duplicates = std::ranges::unique(kept);
+			kept.erase(duplicates.begin(), duplicates.end());
+
+			for (const uint32_t index : merged)
+			{
+				TC_ASSERT(index < remap.size());
+				TC_ASSERT(index < locks.size());
+				if (locks[index] != 0 && !std::ranges::binary_search(kept, remap[index]))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		bool buildNextLevel(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& remap, const std::vector<DagWork>& pending, const uint32_t level, const uint32_t clusterTriangles, ClusterDag& dag, std::vector<unsigned char>& locks, std::vector<DagWork>& next, std::string& error)
 		{
 			PartitionBuckets buckets;
@@ -687,7 +712,7 @@ namespace meshrecon
 				const size_t lodCount = meshopt_simplifyWithAttributes(lod.data(), merged.data(), merged.size(), positionsOf(vertices), vertices.size(), sizeof(ClusterVertex), normalsOf(vertices), sizeof(ClusterVertex), normalWeights, 3, locks.data(), targetCount, FLT_MAX, DAG_SIMPLIFY_OPTIONS, &simplifyError);
 				lod.resize(lodCount);
 
-				const bool stuck = lod.empty() || static_cast<float>(lod.size()) > static_cast<float>(merged.size()) * SIMPLIFY_STUCK_RATIO;
+				const bool stuck = lod.empty() || static_cast<float>(lod.size()) > static_cast<float>(merged.size()) * SIMPLIFY_STUCK_RATIO || dropsLockedPosition(merged, lod, remap, locks);
 				if (stuck)
 				{
 					emitGroup(dag, vertices, level, groupBounds, FLT_MAX, members);
