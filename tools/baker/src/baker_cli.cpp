@@ -21,12 +21,12 @@ namespace
 	constexpr const char* USAGE =
 		"usage: Baker.exe\n"
 		"       Baker.exe bvh <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]\n"
-		"       Baker.exe mesh <input.ply> [--out-dir DIR] [--cluster-size 4-64, multiple of 4]\n"
+		"       Baker.exe mesh <input.ply|input.glb> [--out-dir DIR] [--cluster-size 4-64, multiple of 4]\n"
 		"       Baker.exe <level.json> [<out.sgh>] [--threads N] [--fold greedy|dp]";
 	constexpr const char* MENU =
 		"Baker\n"
 		"  1. Build BVH  (level .json -> .sgh)\n"
-		"  2. Build mesh (.ply -> <name>_recon.obj + <name>.info)\n"
+		"  2. Build mesh (.ply/.glb -> <name>_recon.obj + <name>.info)\n"
 		"  0. Quit\n";
 	constexpr size_t MAX_THREAD_DIGITS = 9;
 
@@ -190,7 +190,7 @@ namespace
 		tokens.assign(1, "mesh");
 
 		std::string input;
-		if (!readAnswer(in, out, "Mesh .ply path: ", input))
+		if (!readAnswer(in, out, "Mesh .ply/.glb path: ", input))
 		{
 			return AnswerResult::EndOfInput;
 		}

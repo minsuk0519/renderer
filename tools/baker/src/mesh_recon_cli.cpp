@@ -172,7 +172,7 @@ namespace meshrecon
 
 		if (positionals.empty())
 		{
-			error = "missing input .ply file";
+			error = "missing input .ply or .glb file";
 			return false;
 		}
 		if (positionals.size() > 1)
@@ -182,9 +182,10 @@ namespace meshrecon
 		}
 
 		result.input = positionals[0];
-		if (lowerExtension(result.input) != ".ply")
+		const std::string inputExtension = lowerExtension(result.input);
+		if (inputExtension != ".ply" && inputExtension != ".glb")
 		{
-			error = std::format("input '{}' must have the .ply extension", positionals[0]);
+			error = std::format("input '{}' must have the .ply or .glb extension", positionals[0]);
 			return false;
 		}
 
@@ -224,8 +225,8 @@ namespace meshrecon
 	{
 		MeshBakeOutcome outcome;
 
-		std::string plyText;
-		if (!readTextFile(options.input, plyText, outcome.error))
+		std::string sourceBytes;
+		if (!readTextFile(options.input, sourceBytes, outcome.error))
 		{
 			outcome.failure = MeshBakeFailure::Read;
 			return outcome;
@@ -233,7 +234,9 @@ namespace meshrecon
 
 		PlyMesh ply;
 		std::string parseError;
-		if (!parsePly(plyText, ply, parseError))
+		const bool isGlb = lowerExtension(options.input) == ".glb";
+		const bool parsed = isGlb ? parseGlb(sourceBytes, ply, parseError) : parsePly(sourceBytes, ply, parseError);
+		if (!parsed)
 		{
 			outcome.failure = MeshBakeFailure::Read;
 			outcome.error = std::format("cannot parse '{}': {}", options.input.string(), parseError);

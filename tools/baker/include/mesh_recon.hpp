@@ -17,6 +17,12 @@ namespace meshrecon
 		double z = 0.0;
 	};
 
+	struct Vec2d
+	{
+		double u = 0.0;
+		double v = 0.0;
+	};
+
 	struct Triangle
 	{
 		uint32_t i0 = 0;
@@ -28,6 +34,8 @@ namespace meshrecon
 	{
 		std::vector<Vec3d> positions;
 		std::vector<Triangle> triangles;
+		std::vector<Vec3d> normals;
+		std::vector<Vec2d> texcoords;
 	};
 
 	struct PreparedMesh
@@ -36,9 +44,11 @@ namespace meshrecon
 		std::vector<Vec3d> normals;
 		std::vector<Triangle> triangles;
 		Vec3d extentLength;
+		std::vector<Vec2d> texcoords;
 	};
 
 	bool parsePly(std::string_view text, PlyMesh& out, std::string& error);
+	bool parseGlb(std::string_view bytes, PlyMesh& out, std::string& error);
 	bool readTextFile(const std::filesystem::path& path, std::string& out, std::string& error);
 	bool compactUnusedVertices(PlyMesh& mesh, std::string& error);
 	Vec3d centerOnBoundsMidpoint(std::vector<Vec3d>& positions);

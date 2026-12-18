@@ -116,12 +116,9 @@ namespace meshrecon
 			return result;
 		}
 
-		std::vector<Cluster> clusterize(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const uint32_t clusterTriangles)
+		std::vector<Cluster> clusterizeWithLimits(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const size_t maxVertices, const size_t maxTriangles)
 		{
 			TC_ASSERT(!indices.empty());
-
-			const size_t maxVertices = meshletVertexLimit(clusterTriangles);
-			const size_t maxTriangles = clusterTriangles;
 
 			const size_t maxMeshlets = meshopt_buildMeshletsBound(indices.size(), maxVertices, maxTriangles);
 
@@ -146,6 +143,55 @@ namespace meshrecon
 				}
 			}
 
+			return clusters;
+		}
+
+		constexpr uint32_t FALLBACK_VERTEX_CAPS[] = { 96, 64, 48 };
+		constexpr uint32_t TRIANGLE_INDEX_COUNT = static_cast<uint32_t>(INDICES_PER_TRIANGLE);
+		constexpr uint32_t SAFE_CLUSTER_TRIANGLES = (meshlet::MAX_VERTICES / TRIANGLE_INDEX_COUNT) / CLUSTER_TRIANGLE_MULTIPLE * CLUSTER_TRIANGLE_MULTIPLE;
+		static_assert(SAFE_CLUSTER_TRIANGLES * TRIANGLE_INDEX_COUNT <= meshlet::MAX_VERTICES);
+		static_assert(SAFE_CLUSTER_TRIANGLES >= MIN_CLUSTER_TRIANGLES);
+
+		bool clustersFitMeshletTable(const std::vector<Cluster>& clusters)
+		{
+			std::vector<uint32_t> table;
+			std::vector<uint32_t> local;
+			for (const Cluster& cluster : clusters)
+			{
+				buildMeshletWindowTable(cluster.indices, table, local);
+				if (table.empty() || table.size() > meshlet::MAX_VERTICES)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		std::vector<Cluster> clusterize(const std::vector<ClusterVertex>& vertices, const std::vector<uint32_t>& indices, const uint32_t clusterTriangles)
+		{
+			const uint32_t limit = meshletVertexLimit(clusterTriangles);
+			std::vector<Cluster> clusters = clusterizeWithLimits(vertices, indices, limit, clusterTriangles);
+			if (clustersFitMeshletTable(clusters))
+			{
+				return clusters;
+			}
+
+			for (const uint32_t cap : FALLBACK_VERTEX_CAPS)
+			{
+				if (cap >= limit)
+				{
+					continue;
+				}
+				clusters = clusterizeWithLimits(vertices, indices, cap, clusterTriangles);
+				if (clustersFitMeshletTable(clusters))
+				{
+					return clusters;
+				}
+			}
+
+			const uint32_t safeTriangles = (std::min)(clusterTriangles, SAFE_CLUSTER_TRIANGLES);
+			clusters = clusterizeWithLimits(vertices, indices, meshletVertexLimit(safeTriangles), safeTriangles);
+			TC_ASSERT(clustersFitMeshletTable(clusters));
 			return clusters;
 		}
 
@@ -1641,6 +1687,11 @@ namespace meshrecon
 					const Vec3d copiedNormal = mesh.normals[table[e]];
 					mesh.positions.push_back(copiedPosition);
 					mesh.normals.push_back(copiedNormal);
+					if (!mesh.texcoords.empty())
+					{
+						const Vec2d copiedTexcoord = mesh.texcoords[table[e]];
+						mesh.texcoords.push_back(copiedTexcoord);
+					}
 					globalOf[e] = static_cast<uint32_t>(mesh.positions.size() - 1u);
 				}
 				else
@@ -1726,6 +1777,11 @@ namespace meshrecon
 			error = std::format("position count {} differs from normal count {}", mesh.positions.size(), mesh.normals.size());
 			return false;
 		}
+		if (!mesh.texcoords.empty() && mesh.texcoords.size() != mesh.positions.size())
+		{
+			error = std::format("position count {} differs from texcoord count {}", mesh.positions.size(), mesh.texcoords.size());
+			return false;
+		}
 
 		for (size_t i = 0; i < chain.clusters.size(); ++i)
 		{
@@ -1743,6 +1799,7 @@ namespace meshrecon
 		}
 
 		TC_ASSERT(mesh.positions.size() == mesh.normals.size());
+		TC_ASSERT(mesh.texcoords.empty() || mesh.texcoords.size() == mesh.positions.size());
 		return true;
 	}
 
@@ -1780,6 +1837,16 @@ namespace meshrecon
 		for (const Vec3d& normal : mesh.normals)
 		{
 			text += "vn " + vec3Text(normal) + "\n";
+		}
+
+		const bool texcoordsMatch = mesh.texcoords.size() == mesh.positions.size();
+		TC_CONDITION(mesh.texcoords.empty() || texcoordsMatch, "[Baker] formatObj texcoord count differs from position count");
+		if (!mesh.texcoords.empty() && texcoordsMatch)
+		{
+			for (const Vec2d& uv : mesh.texcoords)
+			{
+				text += "vt " + std::to_string(uv.u) + " " + std::to_string(1.0 - uv.v) + "\n";
+			}
 		}
 
 		for (const Triangle& triangle : lodTriangles)

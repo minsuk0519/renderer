@@ -7,12 +7,16 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <system_error>
 #include <utility>
+
+#include <glaze/glaze.hpp>
 
 namespace meshrecon
 {
@@ -516,6 +520,880 @@ namespace meshrecon
 		{
 			return Vec3d{ a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
 		}
+
+		void applyAuthoredNormals(const std::vector<Vec3d>& authored, std::vector<Vec3d>& normals)
+		{
+			constexpr double MIN_AUTHORED_NORMAL_LENGTH = 1e-12;
+			if (authored.empty() || authored.size() != normals.size())
+			{
+				return;
+			}
+			for (size_t i = 0; i < authored.size(); ++i)
+			{
+				const Vec3d& n = authored[i];
+				const double length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+				if (!std::isfinite(length) || length <= MIN_AUTHORED_NORMAL_LENGTH)
+				{
+					continue;
+				}
+				normals[i] = Vec3d{ n.x / length, n.y / length, n.z / length };
+			}
+		}
+
+		using Mat4 = std::array<double, 16>;
+		using Mat3 = std::array<double, 9>;
+
+		constexpr uint32_t GLB_MAGIC = 0x46546C67u;
+		constexpr uint32_t GLB_VERSION = 2u;
+		constexpr uint32_t GLB_CHUNK_JSON = 0x4E4F534Au;
+		constexpr uint32_t GLB_CHUNK_BIN = 0x004E4942u;
+		constexpr size_t GLB_HEADER_BYTES = 12;
+		constexpr size_t GLB_CHUNK_HEADER_BYTES = 8;
+		constexpr uint32_t GLTF_MODE_TRIANGLES = 4;
+		constexpr uint32_t GLTF_COMPONENT_UNSIGNED_BYTE = 5121;
+		constexpr uint32_t GLTF_COMPONENT_UNSIGNED_SHORT = 5123;
+		constexpr uint32_t GLTF_COMPONENT_UNSIGNED_INT = 5125;
+		constexpr uint32_t GLTF_COMPONENT_FLOAT = 5126;
+		constexpr size_t MAX_NODE_DEPTH = 64;
+		constexpr size_t NODE_SINGLE_BUFFER_INDEX = 0;
+		constexpr double MIN_QUATERNION_LENGTH = 1e-12;
+	}
+
+	namespace gltf_dto
+	{
+		struct GltfTextureRef
+		{
+			uint32_t index = 0;
+			uint32_t texCoord = 0;
+		};
+
+		struct GltfPbr
+		{
+			std::optional<GltfTextureRef> baseColorTexture;
+			std::optional<GltfTextureRef> metallicRoughnessTexture;
+		};
+
+		struct GltfMaterial
+		{
+			std::optional<GltfPbr> pbrMetallicRoughness;
+			std::optional<GltfTextureRef> normalTexture;
+			std::optional<GltfTextureRef> occlusionTexture;
+			std::optional<GltfTextureRef> emissiveTexture;
+		};
+
+		struct GltfPrimitive
+		{
+			std::map<std::string, uint32_t> attributes;
+			std::optional<uint32_t> indices;
+			std::optional<uint32_t> material;
+			uint32_t mode = GLTF_MODE_TRIANGLES;
+		};
+
+		struct GltfMesh
+		{
+			std::vector<GltfPrimitive> primitives;
+		};
+
+		struct GltfNode
+		{
+			std::optional<uint32_t> mesh;
+			std::vector<uint32_t> children;
+			std::optional<std::array<double, 16>> matrix;
+			std::optional<std::array<double, 3>> translation;
+			std::optional<std::array<double, 3>> scale;
+			std::optional<std::array<double, 4>> rotation;
+		};
+
+		struct GltfScene
+		{
+			std::vector<uint32_t> nodes;
+		};
+
+		struct GltfSparse
+		{
+			uint32_t count = 0;
+		};
+
+		struct GltfAccessor
+		{
+			std::optional<uint32_t> bufferView;
+			uint64_t byteOffset = 0;
+			uint32_t componentType = 0;
+			bool normalized = false;
+			uint32_t count = 0;
+			std::string type;
+			std::optional<GltfSparse> sparse;
+		};
+
+		struct GltfBufferView
+		{
+			uint32_t buffer = 0;
+			uint64_t byteOffset = 0;
+			uint64_t byteLength = 0;
+			std::optional<uint32_t> byteStride;
+		};
+
+		struct GltfBuffer
+		{
+			uint64_t byteLength = 0;
+			std::optional<std::string> uri;
+		};
+
+		struct GltfDocument
+		{
+			std::optional<uint32_t> scene;
+			std::vector<GltfScene> scenes;
+			std::vector<GltfNode> nodes;
+			std::vector<GltfMesh> meshes;
+			std::vector<GltfAccessor> accessors;
+			std::vector<GltfBufferView> bufferViews;
+			std::vector<GltfBuffer> buffers;
+			std::vector<GltfMaterial> materials;
+			std::vector<std::string> extensionsRequired;
+		};
+	} // namespace gltf_dto
+
+	namespace
+	{
+		using gltf_dto::GltfAccessor;
+		using gltf_dto::GltfBuffer;
+		using gltf_dto::GltfBufferView;
+		using gltf_dto::GltfDocument;
+		using gltf_dto::GltfMaterial;
+		using gltf_dto::GltfMesh;
+		using gltf_dto::GltfNode;
+		using gltf_dto::GltfPbr;
+		using gltf_dto::GltfPrimitive;
+		using gltf_dto::GltfScene;
+		using gltf_dto::GltfSparse;
+		using gltf_dto::GltfTextureRef;
+
+		enum class AccessorKind
+		{
+			Float,
+			Texcoord,
+			Index
+		};
+
+		struct NodeTransform
+		{
+			Mat4 world = {};
+			Mat3 cofactor = {};
+			double determinantSign = 1.0;
+		};
+
+		struct PendingNode
+		{
+			uint32_t index = 0;
+			Mat4 parentWorld = {};
+			size_t depth = 0;
+		};
+
+		struct GlbAccumulator
+		{
+			PlyMesh mesh;
+			bool allHaveNormals = true;
+		};
+
+		uint32_t readLittleEndianU32(const std::string_view bytes, const size_t offset)
+		{
+			TC_ASSERT(offset + sizeof(uint32_t) <= bytes.size());
+			uint32_t value = 0;
+			std::memcpy(&value, bytes.data() + offset, sizeof(value));
+			return value;
+		}
+
+		bool rangeFits(const uint64_t offset, const uint64_t length, const uint64_t total)
+		{
+			return offset <= total && length <= total - offset;
+		}
+
+		bool splitGlbChunks(const std::string_view bytes, std::string_view& json, std::string_view& bin, std::string& error)
+		{
+			if (bytes.size() < GLB_HEADER_BYTES)
+			{
+				error = "glb is shorter than its 12-byte header";
+				return false;
+			}
+			if (readLittleEndianU32(bytes, 0) != GLB_MAGIC)
+			{
+				error = "missing 'glTF' magic";
+				return false;
+			}
+			const uint32_t version = readLittleEndianU32(bytes, 4);
+			if (version != GLB_VERSION)
+			{
+				error = std::format("unsupported glb version {}", version);
+				return false;
+			}
+			const uint64_t declaredLength = readLittleEndianU32(bytes, 8);
+			if (declaredLength < GLB_HEADER_BYTES || declaredLength > bytes.size())
+			{
+				error = std::format("glb header length {} is outside the file size {}", declaredLength, bytes.size());
+				return false;
+			}
+
+			bool jsonSeen = false;
+			bool binSeen = false;
+			uint64_t offset = GLB_HEADER_BYTES;
+			while (offset < declaredLength)
+			{
+				if (!rangeFits(offset, GLB_CHUNK_HEADER_BYTES, declaredLength))
+				{
+					error = "truncated glb chunk header";
+					return false;
+				}
+				const uint32_t chunkLength = readLittleEndianU32(bytes, static_cast<size_t>(offset));
+				const uint32_t chunkType = readLittleEndianU32(bytes, static_cast<size_t>(offset) + sizeof(uint32_t));
+				offset += GLB_CHUNK_HEADER_BYTES;
+				if (!rangeFits(offset, chunkLength, declaredLength))
+				{
+					error = std::format("glb chunk length {} exceeds the file", chunkLength);
+					return false;
+				}
+				const std::string_view payload = bytes.substr(static_cast<size_t>(offset), chunkLength);
+				offset += chunkLength;
+
+				if (!jsonSeen)
+				{
+					if (chunkType != GLB_CHUNK_JSON)
+					{
+						error = "first glb chunk is not JSON";
+						return false;
+					}
+					json = payload;
+					jsonSeen = true;
+				}
+				else if (chunkType == GLB_CHUNK_BIN && !binSeen)
+				{
+					bin = payload;
+					binSeen = true;
+				}
+			}
+			if (!jsonSeen)
+			{
+				error = "glb has no JSON chunk";
+				return false;
+			}
+			return true;
+		}
+
+		bool parseGltfJson(const std::string_view json, GltfDocument& doc, std::string& error)
+		{
+			const std::string jsonText(json);
+			const glz::error_ctx parseResult = glz::read<glz::opts{ .error_on_unknown_keys = false }>(doc, jsonText);
+			if (parseResult.ec != glz::error_code::none)
+			{
+				error = "invalid glTF JSON: " + glz::format_error(parseResult, jsonText);
+				return false;
+			}
+			if (!doc.extensionsRequired.empty())
+			{
+				error = std::format("required glTF extension '{}' is not supported", doc.extensionsRequired.front());
+				return false;
+			}
+			return true;
+		}
+
+		size_t componentCountOf(const std::string_view type)
+		{
+			if (type == "SCALAR")
+			{
+				return 1;
+			}
+			if (type == "VEC2")
+			{
+				return 2;
+			}
+			if (type == "VEC3")
+			{
+				return 3;
+			}
+			return 0;
+		}
+
+		size_t componentSizeOf(const uint32_t componentType)
+		{
+			switch (componentType)
+			{
+			case GLTF_COMPONENT_UNSIGNED_BYTE:
+				return 1;
+			case GLTF_COMPONENT_UNSIGNED_SHORT:
+				return 2;
+			case GLTF_COMPONENT_UNSIGNED_INT:
+			case GLTF_COMPONENT_FLOAT:
+				return 4;
+			default:
+				return 0;
+			}
+		}
+
+		bool componentTypeAllowed(const GltfAccessor& accessor, const AccessorKind kind)
+		{
+			switch (kind)
+			{
+			case AccessorKind::Float:
+				return accessor.componentType == GLTF_COMPONENT_FLOAT;
+			case AccessorKind::Texcoord:
+				return accessor.componentType == GLTF_COMPONENT_FLOAT
+					|| (accessor.normalized && (accessor.componentType == GLTF_COMPONENT_UNSIGNED_BYTE || accessor.componentType == GLTF_COMPONENT_UNSIGNED_SHORT));
+			case AccessorKind::Index:
+				return !accessor.normalized && (accessor.componentType == GLTF_COMPONENT_UNSIGNED_BYTE || accessor.componentType == GLTF_COMPONENT_UNSIGNED_SHORT || accessor.componentType == GLTF_COMPONENT_UNSIGNED_INT);
+			}
+			return false;
+		}
+
+		bool decodeComponent(const std::string_view bytes, const uint64_t offset, const GltfAccessor& accessor, double& value, std::string& error)
+		{
+			const char* const source = bytes.data() + offset;
+			switch (accessor.componentType)
+			{
+			case GLTF_COMPONENT_FLOAT:
+			{
+				float decoded = 0.0f;
+				std::memcpy(&decoded, source, sizeof(decoded));
+				if (!std::isfinite(decoded))
+				{
+					error = "accessor contains a non-finite float";
+					return false;
+				}
+				value = static_cast<double>(decoded);
+				return true;
+			}
+			case GLTF_COMPONENT_UNSIGNED_BYTE:
+			{
+				uint8_t decoded = 0;
+				std::memcpy(&decoded, source, sizeof(decoded));
+				value = accessor.normalized ? static_cast<double>(decoded) / static_cast<double>(UINT8_MAX) : static_cast<double>(decoded);
+				return true;
+			}
+			case GLTF_COMPONENT_UNSIGNED_SHORT:
+			{
+				uint16_t decoded = 0;
+				std::memcpy(&decoded, source, sizeof(decoded));
+				value = accessor.normalized ? static_cast<double>(decoded) / static_cast<double>(UINT16_MAX) : static_cast<double>(decoded);
+				return true;
+			}
+			case GLTF_COMPONENT_UNSIGNED_INT:
+			{
+				uint32_t decoded = 0;
+				std::memcpy(&decoded, source, sizeof(decoded));
+				value = static_cast<double>(decoded);
+				return true;
+			}
+			default:
+				error = std::format("unsupported accessor component type {}", accessor.componentType);
+				return false;
+			}
+		}
+
+		bool readAccessor(const GltfDocument& doc, const std::string_view bin, const uint32_t index, const std::string_view expectedType, const AccessorKind kind, std::vector<double>& out, std::string& error)
+		{
+			out.clear();
+			if (index >= doc.accessors.size())
+			{
+				error = std::format("accessor index {} is out of range", index);
+				return false;
+			}
+			const GltfAccessor& accessor = doc.accessors[index];
+			if (accessor.sparse.has_value())
+			{
+				error = std::format("accessor {} uses sparse storage, which is not supported", index);
+				return false;
+			}
+			if (!accessor.bufferView.has_value())
+			{
+				error = std::format("accessor {} has no bufferView", index);
+				return false;
+			}
+			if (accessor.type != expectedType)
+			{
+				error = std::format("accessor {} has type '{}', expected '{}'", index, accessor.type, expectedType);
+				return false;
+			}
+			if (accessor.count > MAX_PLY_ELEMENT_COUNT)
+			{
+				error = std::format("accessor {} count {} exceeds the limit {}", index, accessor.count, MAX_PLY_ELEMENT_COUNT);
+				return false;
+			}
+			if (!componentTypeAllowed(accessor, kind))
+			{
+				error = std::format("accessor {} component type {} is not supported for this attribute", index, accessor.componentType);
+				return false;
+			}
+			if (*accessor.bufferView >= doc.bufferViews.size())
+			{
+				error = std::format("accessor {} bufferView {} is out of range", index, *accessor.bufferView);
+				return false;
+			}
+			const GltfBufferView& view = doc.bufferViews[*accessor.bufferView];
+			if (view.buffer != NODE_SINGLE_BUFFER_INDEX || doc.buffers.empty() || doc.buffers[NODE_SINGLE_BUFFER_INDEX].uri.has_value())
+			{
+				error = std::format("bufferView {} does not reference the embedded GLB buffer; external buffers are not supported", *accessor.bufferView);
+				return false;
+			}
+			if (!rangeFits(view.byteOffset, view.byteLength, bin.size()))
+			{
+				error = std::format("bufferView {} lies outside the BIN chunk", *accessor.bufferView);
+				return false;
+			}
+
+			const size_t components = componentCountOf(accessor.type);
+			const size_t elementSize = componentSizeOf(accessor.componentType) * components;
+			if (elementSize == 0)
+			{
+				error = std::format("accessor {} has an unsupported layout", index);
+				return false;
+			}
+			const uint64_t stride = view.byteStride.has_value() ? *view.byteStride : elementSize;
+			if (stride < elementSize)
+			{
+				error = std::format("accessor {} stride {} is smaller than its element size {}", index, stride, elementSize);
+				return false;
+			}
+			if (accessor.count == 0)
+			{
+				return true;
+			}
+			if (accessor.byteOffset > view.byteLength)
+			{
+				error = std::format("accessor {} byteOffset lies outside its bufferView", index);
+				return false;
+			}
+			const uint64_t lastElementEnd = accessor.byteOffset + stride * (static_cast<uint64_t>(accessor.count) - 1u) + elementSize;
+			if (lastElementEnd > view.byteLength)
+			{
+				error = std::format("accessor {} reads past the end of its bufferView", index);
+				return false;
+			}
+
+			const size_t componentSize = componentSizeOf(accessor.componentType);
+			out.reserve(static_cast<size_t>(accessor.count) * components);
+			for (uint32_t element = 0; element < accessor.count; ++element)
+			{
+				const uint64_t elementOffset = view.byteOffset + accessor.byteOffset + stride * element;
+				for (size_t c = 0; c < components; ++c)
+				{
+					double value = 0.0;
+					if (!decodeComponent(bin, elementOffset + c * componentSize, accessor, value, error))
+					{
+						out.clear();
+						return false;
+					}
+					out.push_back(value);
+				}
+			}
+			TC_ASSERT(out.size() == static_cast<size_t>(accessor.count) * components);
+			return true;
+		}
+
+		Mat4 identityMatrix()
+		{
+			Mat4 m = {};
+			m[0] = 1.0;
+			m[5] = 1.0;
+			m[10] = 1.0;
+			m[15] = 1.0;
+			return m;
+		}
+
+		Mat4 multiplyMatrices(const Mat4& a, const Mat4& b)
+		{
+			Mat4 result = {};
+			for (size_t column = 0; column < 4; ++column)
+			{
+				for (size_t row = 0; row < 4; ++row)
+				{
+					double sum = 0.0;
+					for (size_t k = 0; k < 4; ++k)
+					{
+						sum += a[k * 4 + row] * b[column * 4 + k];
+					}
+					result[column * 4 + row] = sum;
+				}
+			}
+			return result;
+		}
+
+		bool buildLocalMatrix(const GltfNode& node, Mat4& out, std::string& error)
+		{
+			Mat4 local = identityMatrix();
+			if (node.matrix.has_value())
+			{
+				local = *node.matrix;
+			}
+			else
+			{
+				const std::array<double, 3> translation = node.translation.value_or(std::array<double, 3>{ 0.0, 0.0, 0.0 });
+				const std::array<double, 3> scale = node.scale.value_or(std::array<double, 3>{ 1.0, 1.0, 1.0 });
+				std::array<double, 4> q = node.rotation.value_or(std::array<double, 4>{ 0.0, 0.0, 0.0, 1.0 });
+				const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+				if (!std::isfinite(length) || length <= MIN_QUATERNION_LENGTH)
+				{
+					error = "node rotation quaternion is degenerate";
+					return false;
+				}
+				for (double& component : q)
+				{
+					component /= length;
+				}
+				const double x = q[0];
+				const double y = q[1];
+				const double z = q[2];
+				const double w = q[3];
+
+				local[0] = (1.0 - 2.0 * (y * y + z * z)) * scale[0];
+				local[1] = (2.0 * (x * y + z * w)) * scale[0];
+				local[2] = (2.0 * (x * z - y * w)) * scale[0];
+				local[4] = (2.0 * (x * y - z * w)) * scale[1];
+				local[5] = (1.0 - 2.0 * (x * x + z * z)) * scale[1];
+				local[6] = (2.0 * (y * z + x * w)) * scale[1];
+				local[8] = (2.0 * (x * z + y * w)) * scale[2];
+				local[9] = (2.0 * (y * z - x * w)) * scale[2];
+				local[10] = (1.0 - 2.0 * (x * x + y * y)) * scale[2];
+				local[12] = translation[0];
+				local[13] = translation[1];
+				local[14] = translation[2];
+			}
+			if (!std::ranges::all_of(local, [](const double value) { return std::isfinite(value); }))
+			{
+				error = "node transform contains a non-finite value";
+				return false;
+			}
+			out = local;
+			return true;
+		}
+
+		bool buildNodeTransform(const Mat4& world, NodeTransform& out, std::string& error)
+		{
+			auto a = [&world](const size_t row, const size_t column) { return world[column * 4 + row]; };
+			Mat3 cofactor = {};
+			cofactor[0] = a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1);
+			cofactor[1] = -(a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0));
+			cofactor[2] = a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0);
+			cofactor[3] = -(a(0, 1) * a(2, 2) - a(0, 2) * a(2, 1));
+			cofactor[4] = a(0, 0) * a(2, 2) - a(0, 2) * a(2, 0);
+			cofactor[5] = -(a(0, 0) * a(2, 1) - a(0, 1) * a(2, 0));
+			cofactor[6] = a(0, 1) * a(1, 2) - a(0, 2) * a(1, 1);
+			cofactor[7] = -(a(0, 0) * a(1, 2) - a(0, 2) * a(1, 0));
+			cofactor[8] = a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0);
+			const double determinant = a(0, 0) * cofactor[0] + a(0, 1) * cofactor[1] + a(0, 2) * cofactor[2];
+			if (!std::isfinite(determinant) || !std::ranges::all_of(world, [](const double value) { return std::isfinite(value); }))
+			{
+				error = "accumulated node transform is not finite";
+				return false;
+			}
+			out.world = world;
+			out.cofactor = cofactor;
+			out.determinantSign = determinant < 0.0 ? -1.0 : 1.0;
+			return true;
+		}
+
+		Vec3d transformPoint(const Mat4& m, const Vec3d& p)
+		{
+			return Vec3d{ m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14] };
+		}
+
+		Vec3d transformNormal(const NodeTransform& transform, const Vec3d& n)
+		{
+			const Mat3& c = transform.cofactor;
+			const double s = transform.determinantSign;
+			return Vec3d{ s * (c[0] * n.x + c[1] * n.y + c[2] * n.z), s * (c[3] * n.x + c[4] * n.y + c[5] * n.z), s * (c[6] * n.x + c[7] * n.y + c[8] * n.z) };
+		}
+
+		uint32_t textureSetOf(const std::optional<GltfTextureRef>& texture, const uint32_t fallback)
+		{
+			return texture.has_value() ? texture->texCoord : fallback;
+		}
+
+		uint32_t uvSetForMaterial(const GltfMaterial& material)
+		{
+			if (material.pbrMetallicRoughness.has_value() && material.pbrMetallicRoughness->baseColorTexture.has_value())
+			{
+				return material.pbrMetallicRoughness->baseColorTexture->texCoord;
+			}
+			if (material.pbrMetallicRoughness.has_value() && material.pbrMetallicRoughness->metallicRoughnessTexture.has_value())
+			{
+				return material.pbrMetallicRoughness->metallicRoughnessTexture->texCoord;
+			}
+			if (material.normalTexture.has_value())
+			{
+				return textureSetOf(material.normalTexture, 0);
+			}
+			if (material.occlusionTexture.has_value())
+			{
+				return textureSetOf(material.occlusionTexture, 0);
+			}
+			return textureSetOf(material.emissiveTexture, 0);
+		}
+
+		const uint32_t* findAttribute(const GltfPrimitive& primitive, const std::string& name)
+		{
+			const auto it = primitive.attributes.find(name);
+			return it == primitive.attributes.end() ? nullptr : &it->second;
+		}
+
+		bool readTexcoords(const GltfDocument& doc, const std::string_view bin, const GltfPrimitive& primitive, const size_t vertexCount, std::vector<double>& out, std::string& error)
+		{
+			uint32_t set = 0;
+			if (primitive.material.has_value())
+			{
+				if (*primitive.material >= doc.materials.size())
+				{
+					error = std::format("primitive material index {} is out of range", *primitive.material);
+					return false;
+				}
+				set = uvSetForMaterial(doc.materials[*primitive.material]);
+			}
+
+			const uint32_t* accessorIndex = findAttribute(primitive, "TEXCOORD_" + std::to_string(set));
+			if (accessorIndex == nullptr)
+			{
+				accessorIndex = findAttribute(primitive, "TEXCOORD_0");
+			}
+			if (accessorIndex == nullptr)
+			{
+				out.assign(vertexCount * 2, 0.0);
+				return true;
+			}
+			if (!readAccessor(doc, bin, *accessorIndex, "VEC2", AccessorKind::Texcoord, out, error))
+			{
+				return false;
+			}
+			if (out.size() != vertexCount * 2)
+			{
+				error = "TEXCOORD accessor count differs from POSITION count";
+				return false;
+			}
+			return true;
+		}
+
+		bool appendPrimitive(const GltfDocument& doc, const std::string_view bin, const GltfPrimitive& primitive, const NodeTransform& transform, GlbAccumulator& accumulator, std::string& error)
+		{
+			if (primitive.mode != GLTF_MODE_TRIANGLES)
+			{
+				error = std::format("primitive mode {} is not supported; only triangle lists are", primitive.mode);
+				return false;
+			}
+			const uint32_t* positionAccessor = findAttribute(primitive, "POSITION");
+			if (positionAccessor == nullptr)
+			{
+				error = "primitive has no POSITION attribute";
+				return false;
+			}
+
+			std::vector<double> positionValues;
+			if (!readAccessor(doc, bin, *positionAccessor, "VEC3", AccessorKind::Float, positionValues, error))
+			{
+				return false;
+			}
+			const size_t vertexCount = positionValues.size() / 3;
+
+			std::vector<double> normalValues;
+			const uint32_t* normalAccessor = findAttribute(primitive, "NORMAL");
+			const bool hasNormals = normalAccessor != nullptr;
+			if (hasNormals)
+			{
+				if (!readAccessor(doc, bin, *normalAccessor, "VEC3", AccessorKind::Float, normalValues, error))
+				{
+					return false;
+				}
+				if (normalValues.size() != positionValues.size())
+				{
+					error = "NORMAL accessor count differs from POSITION count";
+					return false;
+				}
+			}
+
+			std::vector<double> uvValues;
+			if (!readTexcoords(doc, bin, primitive, vertexCount, uvValues, error))
+			{
+				return false;
+			}
+
+			std::vector<double> indexValues;
+			size_t indexCount = vertexCount;
+			if (primitive.indices.has_value())
+			{
+				if (!readAccessor(doc, bin, *primitive.indices, "SCALAR", AccessorKind::Index, indexValues, error))
+				{
+					return false;
+				}
+				indexCount = indexValues.size();
+			}
+			if (indexCount == 0)
+			{
+				return true;
+			}
+			if (indexCount % TRIANGLE_VERTEX_COUNT != 0)
+			{
+				error = std::format("primitive index count {} is not a multiple of 3", indexCount);
+				return false;
+			}
+
+			PlyMesh& mesh = accumulator.mesh;
+			const size_t baseVertex = mesh.positions.size();
+			if (baseVertex + vertexCount > MAX_PLY_ELEMENT_COUNT || mesh.triangles.size() + indexCount / TRIANGLE_VERTEX_COUNT > MAX_PLY_ELEMENT_COUNT)
+			{
+				error = std::format("glb exceeds the element limit {}", MAX_PLY_ELEMENT_COUNT);
+				return false;
+			}
+
+			std::vector<Triangle> triangles;
+			triangles.reserve(indexCount / TRIANGLE_VERTEX_COUNT);
+			for (size_t t = 0; t < indexCount / TRIANGLE_VERTEX_COUNT; ++t)
+			{
+				std::array<uint32_t, TRIANGLE_VERTEX_COUNT> corner = {};
+				for (size_t k = 0; k < TRIANGLE_VERTEX_COUNT; ++k)
+				{
+					const size_t slot = t * TRIANGLE_VERTEX_COUNT + k;
+					const double raw = primitive.indices.has_value() ? indexValues[slot] : static_cast<double>(slot);
+					if (!(raw >= 0.0) || raw >= static_cast<double>(vertexCount))
+					{
+						error = std::format("primitive index {} is out of range (vertex count {})", raw, vertexCount);
+						return false;
+					}
+					corner[k] = static_cast<uint32_t>(raw) + static_cast<uint32_t>(baseVertex);
+				}
+				if (transform.determinantSign < 0.0)
+				{
+					std::swap(corner[1], corner[2]);
+				}
+				triangles.push_back(Triangle{ corner[0], corner[1], corner[2] });
+			}
+
+			for (size_t v = 0; v < vertexCount; ++v)
+			{
+				mesh.positions.push_back(transformPoint(transform.world, Vec3d{ positionValues[v * 3], positionValues[v * 3 + 1], positionValues[v * 3 + 2] }));
+				mesh.texcoords.push_back(Vec2d{ uvValues[v * 2], uvValues[v * 2 + 1] });
+			}
+			if (hasNormals && accumulator.allHaveNormals)
+			{
+				for (size_t v = 0; v < vertexCount; ++v)
+				{
+					mesh.normals.push_back(transformNormal(transform, Vec3d{ normalValues[v * 3], normalValues[v * 3 + 1], normalValues[v * 3 + 2] }));
+				}
+			}
+			else
+			{
+				accumulator.allHaveNormals = false;
+			}
+			mesh.triangles.insert(mesh.triangles.end(), triangles.begin(), triangles.end());
+
+			TC_ASSERT(mesh.texcoords.size() == mesh.positions.size());
+			return true;
+		}
+
+		bool collectSceneRoots(const GltfDocument& doc, std::vector<uint32_t>& roots, std::string& error)
+		{
+			roots.clear();
+			if (!doc.scenes.empty())
+			{
+				const uint32_t sceneIndex = doc.scene.value_or(0u);
+				if (sceneIndex >= doc.scenes.size())
+				{
+					error = std::format("scene index {} is out of range", sceneIndex);
+					return false;
+				}
+				roots = doc.scenes[sceneIndex].nodes;
+				return true;
+			}
+
+			std::vector<uint8_t> isChild(doc.nodes.size(), 0);
+			for (const GltfNode& node : doc.nodes)
+			{
+				for (const uint32_t child : node.children)
+				{
+					if (child >= doc.nodes.size())
+					{
+						error = std::format("child node index {} is out of range", child);
+						return false;
+					}
+					isChild[child] = 1;
+				}
+			}
+			for (uint32_t i = 0; i < doc.nodes.size(); ++i)
+			{
+				if (isChild[i] == 0)
+				{
+					roots.push_back(i);
+				}
+			}
+			return true;
+		}
+
+		bool collectPrimitives(const GltfDocument& doc, const std::string_view bin, GlbAccumulator& accumulator, std::string& error)
+		{
+			std::vector<uint32_t> roots;
+			if (!collectSceneRoots(doc, roots, error))
+			{
+				return false;
+			}
+
+			std::vector<PendingNode> stack;
+			for (auto it = roots.rbegin(); it != roots.rend(); ++it)
+			{
+				stack.push_back(PendingNode{ *it, identityMatrix(), 0 });
+			}
+
+			std::vector<uint8_t> visited(doc.nodes.size(), 0);
+			while (!stack.empty())
+			{
+				const PendingNode pending = stack.back();
+				stack.pop_back();
+				if (pending.index >= doc.nodes.size())
+				{
+					error = std::format("node index {} is out of range", pending.index);
+					return false;
+				}
+				if (pending.depth > MAX_NODE_DEPTH)
+				{
+					error = std::format("node hierarchy is deeper than {}", MAX_NODE_DEPTH);
+					return false;
+				}
+				if (visited[pending.index] != 0)
+				{
+					error = std::format("node {} is reachable more than once", pending.index);
+					return false;
+				}
+				visited[pending.index] = 1;
+
+				const GltfNode& node = doc.nodes[pending.index];
+				Mat4 local = {};
+				if (!buildLocalMatrix(node, local, error))
+				{
+					return false;
+				}
+				const Mat4 world = multiplyMatrices(pending.parentWorld, local);
+
+				if (node.mesh.has_value())
+				{
+					if (*node.mesh >= doc.meshes.size())
+					{
+						error = std::format("node {} mesh index {} is out of range", pending.index, *node.mesh);
+						return false;
+					}
+					NodeTransform transform;
+					if (!buildNodeTransform(world, transform, error))
+					{
+						return false;
+					}
+					for (const GltfPrimitive& primitive : doc.meshes[*node.mesh].primitives)
+					{
+						if (!appendPrimitive(doc, bin, primitive, transform, accumulator, error))
+						{
+							return false;
+						}
+					}
+				}
+
+				for (auto it = node.children.rbegin(); it != node.children.rend(); ++it)
+				{
+					stack.push_back(PendingNode{ *it, world, pending.depth + 1 });
+				}
+			}
+			return true;
+		}
 	}
 
 	bool parsePly(const std::string_view text, PlyMesh& out, std::string& error)
@@ -536,6 +1414,44 @@ namespace meshrecon
 			return false;
 		}
 		out = std::move(result);
+		return true;
+	}
+
+	bool parseGlb(const std::string_view bytes, PlyMesh& out, std::string& error)
+	{
+		out = PlyMesh{};
+		error.clear();
+
+		std::string_view json;
+		std::string_view bin;
+		if (!splitGlbChunks(bytes, json, bin, error))
+		{
+			return false;
+		}
+
+		GltfDocument doc;
+		if (!parseGltfJson(json, doc, error))
+		{
+			return false;
+		}
+
+		GlbAccumulator accumulator;
+		if (!collectPrimitives(doc, bin, accumulator, error))
+		{
+			return false;
+		}
+		if (accumulator.mesh.triangles.empty())
+		{
+			error = "glb contains no triangle primitives";
+			return false;
+		}
+		if (!accumulator.allHaveNormals)
+		{
+			accumulator.mesh.normals.clear();
+		}
+		TC_ASSERT(accumulator.mesh.texcoords.size() == accumulator.mesh.positions.size());
+		TC_ASSERT(accumulator.mesh.normals.empty() || accumulator.mesh.normals.size() == accumulator.mesh.positions.size());
+		out = std::move(accumulator.mesh);
 		return true;
 	}
 
@@ -565,6 +1481,17 @@ namespace meshrecon
 		error.clear();
 
 		const size_t vertexCount = mesh.positions.size();
+		if (!mesh.normals.empty() && mesh.normals.size() != vertexCount)
+		{
+			error = std::format("normal count {} differs from vertex count {}", mesh.normals.size(), vertexCount);
+			return false;
+		}
+		if (!mesh.texcoords.empty() && mesh.texcoords.size() != vertexCount)
+		{
+			error = std::format("texcoord count {} differs from vertex count {}", mesh.texcoords.size(), vertexCount);
+			return false;
+		}
+
 		std::vector<uint8_t> used(vertexCount, 0);
 		for (const Triangle& triangle : mesh.triangles)
 		{
@@ -581,6 +1508,8 @@ namespace meshrecon
 
 		std::vector<uint32_t> remap(vertexCount, 0);
 		std::vector<Vec3d> kept;
+		std::vector<Vec3d> keptNormals;
+		std::vector<Vec2d> keptTexcoords;
 		kept.reserve(vertexCount);
 		for (size_t i = 0; i < vertexCount; ++i)
 		{
@@ -588,6 +1517,14 @@ namespace meshrecon
 			if (used[i] != 0)
 			{
 				kept.push_back(mesh.positions[i]);
+				if (!mesh.normals.empty())
+				{
+					keptNormals.push_back(mesh.normals[i]);
+				}
+				if (!mesh.texcoords.empty())
+				{
+					keptTexcoords.push_back(mesh.texcoords[i]);
+				}
 			}
 		}
 
@@ -598,6 +1535,10 @@ namespace meshrecon
 			triangle.i2 = remap[triangle.i2];
 		}
 		mesh.positions = std::move(kept);
+		mesh.normals = std::move(keptNormals);
+		mesh.texcoords = std::move(keptTexcoords);
+		TC_ASSERT(mesh.normals.empty() || mesh.normals.size() == mesh.positions.size());
+		TC_ASSERT(mesh.texcoords.empty() || mesh.texcoords.size() == mesh.positions.size());
 
 		std::vector<uint8_t> referenced(mesh.positions.size(), 0);
 		for (const Triangle& triangle : mesh.triangles)
@@ -714,6 +1655,7 @@ namespace meshrecon
 		PreparedMesh result;
 		result.extentLength = centerOnBoundsMidpoint(mesh.positions);
 		result.normals = computeVertexNormals(mesh.positions, mesh.triangles);
+		applyAuthoredNormals(mesh.normals, result.normals);
 
 		const bool centeredFinite = std::ranges::all_of(mesh.positions, isFiniteVec) && isFiniteVec(result.extentLength);
 		if (!centeredFinite)
@@ -724,7 +1666,9 @@ namespace meshrecon
 
 		result.positions = std::move(mesh.positions);
 		result.triangles = std::move(mesh.triangles);
+		result.texcoords = std::move(mesh.texcoords);
 		TC_ASSERT(result.positions.size() == result.normals.size());
+		TC_ASSERT(result.texcoords.empty() || result.texcoords.size() == result.positions.size());
 		out = std::move(result);
 		return true;
 	}
